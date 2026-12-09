@@ -17,17 +17,52 @@ import simd
 final class MetalInkRenderer {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "MetalInkRenderer")
 
+    private static let maxFramesInFlight = 3
+
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let shaders: InkShaderLibrary
     let tileCache: TileCache
 
-    // Reusable dynamic GPU buffers for zero-allocation 120Hz rendering
-    private var tileVertexBuffer: MTLBuffer?
-    private var activeVertexBuffer: MTLBuffer?
-    private var predictedVertexBuffer: MTLBuffer?
-    private var overlayVertexBuffer: MTLBuffer?
-    private var lassoPointBuffer: MTLBuffer?
+    // Triple-buffered per-frame linear bump arena so every draw call in flight reads an
+    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races).
+    private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
+    private var frameRingIndex: Int = 0
+    private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
+
+    // Dedicated 512x512 private scratch texture for non-compounding max-alpha highlighter tiles.
+    private let highlighterAccumTexture: MTLTexture
+
+    /// Per-frame linear bump allocator over a single shared MTLBuffer slot.
+    private struct FrameVertexArena {
+        var buffer: MTLBuffer?
+        var offset: Int = 0
+
+        mutating func write(
+            bytes: UnsafeRawPointer,
+            count: Int,
+            device: MTLDevice
+        ) -> (MTLBuffer, Int)? {
+            guard count > 0 else { return nil }
+            let alignedOffset = (offset + 15) & ~15
+            if let existing = buffer, alignedOffset + count <= existing.length {
+                existing.contents().advanced(by: alignedOffset).copyMemory(from: bytes, byteCount: count)
+                offset = alignedOffset + count
+                return (existing, alignedOffset)
+            }
+            // Grow into a new MTLBuffer; earlier draw calls in this command buffer remain
+            // backed by the previous MTLBuffer (retained by MTLRenderCommandEncoder until commit).
+            let currentLen = buffer?.length ?? 0
+            let nextLen = max(count, max(currentLen * 2, 256 * 1024))
+            guard let newBuf = device.makeBuffer(length: nextLen, options: .storageModeShared) else {
+                return nil
+            }
+            newBuf.contents().copyMemory(from: bytes, byteCount: count)
+            buffer = newBuf
+            offset = count
+            return (newBuf, 0)
+        }
+    }
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -37,12 +72,26 @@ final class MetalInkRenderer {
             return nil
         }
 
+        let hlDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: TileCache.tilePixelSize,
+            height: TileCache.tilePixelSize,
+            mipmapped: false
+        )
+        hlDesc.usage = [.renderTarget, .shaderRead]
+        hlDesc.storageMode = .private
+
         do {
             let shaders = try InkShaderLibrary(device: device, pixelFormat: .bgra8Unorm)
+            guard let hlTex = device.makeTexture(descriptor: hlDesc) else {
+                Self.logger.error("Failed to allocate highlighter accumulation scratch texture.")
+                return nil
+            }
             self.device = device
             self.commandQueue = queue
             self.shaders = shaders
             self.tileCache = TileCache(device: device)
+            self.highlighterAccumTexture = hlTex
         } catch {
             Self.logger.error("Failed to compile Notator Metal shaders: \(error.localizedDescription, privacy: .public)")
             return nil
@@ -69,6 +118,18 @@ final class MetalInkRenderer {
               let commandBuffer = commandQueue.makeCommandBuffer()
         else { return }
         commandBuffer.label = "Notator.Frame"
+
+        inFlightSemaphore.wait()
+        let ringSlot = frameRingIndex
+        frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
+        var arena = FrameVertexArena(buffer: frameArenas[ringSlot])
+        var committed = false
+        defer {
+            frameArenas[ringSlot] = arena.buffer
+            if !committed {
+                inFlightSemaphore.signal()
+            }
+        }
 
         tileCache.beginFrame()
 
@@ -114,7 +175,8 @@ final class MetalInkRenderer {
                             tile,
                             commandBuffer: commandBuffer,
                             page: state.page,
-                            bridge: state.bridge
+                            bridge: state.bridge,
+                            arena: &arena
                         )
                         tile.isDirty = false
                     }
@@ -192,7 +254,7 @@ final class MetalInkRenderer {
             group.vertices.withUnsafeBufferPointer { buf in
                 encodeVertices(
                     buf,
-                    isHighlighter: false,
+                    pipeline: shaders.inkPipeline,
                     encoder: encoder,
                     viewProj: viewProj,
                     page: state.page,
@@ -204,25 +266,26 @@ final class MetalInkRenderer {
                         NotatorTokens.scribbleWashRGBA.z,
                         0.55 * opacity
                     ),
-                    reusableBuffer: &overlayVertexBuffer
+                    arena: &arena
                 )
             }
         }
 
         // Layer 2: Active in-progress stroke
         let activeIsHL = state.bridge.activeStrokeIsHighlighter()
+        let activePipeline = activeIsHL ? shaders.highlighterPipeline : shaders.inkPipeline
         state.bridge.withActiveVertices { activeBuf in
             guard !activeBuf.isEmpty else { return }
             encodeVertices(
                 activeBuf,
-                isHighlighter: activeIsHL,
+                pipeline: activePipeline,
                 encoder: encoder,
                 viewProj: viewProj,
                 page: state.page,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: .zero,
-                reusableBuffer: &activeVertexBuffer
+                arena: &arena
             )
         }
 
@@ -231,14 +294,14 @@ final class MetalInkRenderer {
             guard !predBuf.isEmpty else { return }
             encodeVertices(
                 predBuf,
-                isHighlighter: activeIsHL,
+                pipeline: activePipeline,
                 encoder: encoder,
                 viewProj: viewProj,
                 page: state.page,
                 zoom: zoomF,
                 opacityScale: 0.94,
                 overrideColor: .zero,
-                reusableBuffer: &predictedVertexBuffer
+                arena: &arena
             )
         }
 
@@ -247,14 +310,14 @@ final class MetalInkRenderer {
             guard !scribbleBuf.isEmpty else { return }
             encodeVertices(
                 scribbleBuf,
-                isHighlighter: false,
+                pipeline: shaders.inkPipeline,
                 encoder: encoder,
                 viewProj: viewProj,
                 page: state.page,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: NotatorTokens.scribbleWashRGBA,
-                reusableBuffer: &overlayVertexBuffer
+                arena: &arena
             )
         }
 
@@ -272,20 +335,26 @@ final class MetalInkRenderer {
                 guard !hitBuf.isEmpty else { return }
                 encodeVertices(
                     hitBuf,
-                    isHighlighter: false,
+                    pipeline: shaders.inkPipeline,
                     encoder: encoder,
                     viewProj: viewProj,
                     page: state.page,
                     zoom: zoomF,
                     opacityScale: 1.0,
                     overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
-                    reusableBuffer: &overlayVertexBuffer
+                    arena: &arena
                 )
             }
         }
 
         // Layer 3D: Lasso outline / selected bounds marquee
-        encodeLassoOverlay(encoder: encoder, viewProj: viewProj, bridge: state.bridge, time: state.currentTime)
+        encodeLassoOverlay(
+            encoder: encoder,
+            viewProj: viewProj,
+            bridge: state.bridge,
+            time: state.currentTime,
+            arena: &arena
+        )
 
         // Layer 3E: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
         if state.hoverState.isVisible {
@@ -293,18 +362,57 @@ final class MetalInkRenderer {
         }
 
         encoder.endEncoding()
+        let sem = inFlightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            sem.signal()
+        }
+        committed = true
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
-    // MARK: - Tile Rasterization (Paper + Behind-Ink Highlighters + Ink)
+    // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
 
     private func rasterizeTile(
         _ tile: CachedTile,
         commandBuffer: MTLCommandBuffer,
         page: PageSummary,
-        bridge: NotatorBridge
+        bridge: NotatorBridge,
+        arena: inout FrameVertexArena
     ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
+
+        // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
+        //    so overlapping highlighter strokes never self-darken before compositing onto paper.
+        var hasHighlighters = false
+        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
+            guard hlBuf.count >= 3 else { return }
+            let hlRpd = MTLRenderPassDescriptor()
+            hlRpd.colorAttachments[0].texture = highlighterAccumTexture
+            hlRpd.colorAttachments[0].loadAction = .clear
+            hlRpd.colorAttachments[0].storeAction = .store
+            hlRpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+            guard let hlEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: hlRpd) else { return }
+            hlEncoder.label = "Notator.TileHighlighterAccum.\(tile.key.tileX)_\(tile.key.tileY)"
+            encodeVertices(
+                hlBuf,
+                pipeline: shaders.highlighterAccumPipeline,
+                encoder: hlEncoder,
+                viewProj: tileProj,
+                page: page,
+                zoom: pixelsPerPoint,
+                opacityScale: 1.0,
+                overrideColor: .zero,
+                arena: &arena
+            )
+            hlEncoder.endEncoding()
+            hasHighlighters = true
+        }
+
+        // 2. Main tile render pass: Paper -> Accumulated Highlighter (behind ink) -> Pen & Pencil
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -313,9 +421,7 @@ final class MetalInkRenderer {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
         encoder.label = "Notator.TileRaster.\(tile.key.tileX)_\(tile.key.tileY)"
 
-        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-
-        // 1. Procedural vector paper template
+        // 2a. Procedural vector paper template
         encoder.setRenderPipelineState(shaders.paperPipeline)
         var paperU = PaperUniforms(
             fillColor: page.paperSurface.fillRGBA,
@@ -331,38 +437,34 @@ final class MetalInkRenderer {
         encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
-        let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
-
-        // 2. Highlighters FIRST (behind ink)
-        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
-            guard !hlBuf.isEmpty else { return }
-            encodeVertices(
-                hlBuf,
-                isHighlighter: true,
-                encoder: encoder,
-                viewProj: tileProj,
-                page: page,
-                zoom: pixelsPerPoint,
-                opacityScale: 1.0,
-                overrideColor: .zero,
-                reusableBuffer: &tileVertexBuffer
+        // 2b. Composite accumulated highlighters ONCE onto paper (behind ink, zero self-darkening)
+        if hasHighlighters {
+            encoder.setRenderPipelineState(shaders.premulBlitPipeline)
+            encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+            var blitU = TileBlitUniforms(
+                clipOrigin: SIMD2<Float>(-1.0, 1.0),
+                clipSize: SIMD2<Float>(2.0, 2.0),
+                alpha: 1.0
             )
+            encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(highlighterAccumTexture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        // 3. Pen & Graphite Pencil ON TOP of highlighters
+        // 2c. Pen & Graphite Pencil ON TOP of highlighters
         bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
             guard !inkBuf.isEmpty else { return }
             encodeVertices(
                 inkBuf,
-                isHighlighter: false,
+                pipeline: shaders.inkPipeline,
                 encoder: encoder,
                 viewProj: tileProj,
                 page: page,
                 zoom: pixelsPerPoint,
                 opacityScale: 1.0,
                 overrideColor: .zero,
-                reusableBuffer: &tileVertexBuffer
+                arena: &arena
             )
         }
 
@@ -371,21 +473,20 @@ final class MetalInkRenderer {
 
     private func encodeVertices(
         _ buffer: UnsafeBufferPointer<NotatorInkVertex>,
-        isHighlighter: Bool,
+        pipeline: MTLRenderPipelineState,
         encoder: MTLRenderCommandEncoder,
         viewProj: simd_float4x4,
         page: PageSummary,
         zoom: Float,
         opacityScale: Float,
         overrideColor: SIMD4<Float>,
-        reusableBuffer: inout MTLBuffer?
+        arena: inout FrameVertexArena
     ) {
         guard let base = buffer.baseAddress, buffer.count >= 3 else { return }
         let byteCount = buffer.count * MemoryLayout<NotatorInkVertex>.stride
-        guard let vb = ensureBuffer(&reusableBuffer, minBytes: byteCount) else { return }
-        vb.contents().copyMemory(from: base, byteCount: byteCount)
+        guard let (vb, offset) = arena.write(bytes: base, count: byteCount, device: device) else { return }
 
-        encoder.setRenderPipelineState(isHighlighter ? shaders.highlighterPipeline : shaders.inkPipeline)
+        encoder.setRenderPipelineState(pipeline)
 
         var uniforms = InkPassUniforms(
             viewProj: viewProj,
@@ -395,7 +496,7 @@ final class MetalInkRenderer {
             overrideColor: overrideColor,
             paperIsDark: page.paperSurface.isDark ? 1 : 0
         )
-        encoder.setVertexBuffer(vb, offset: 0, index: 0)
+        encoder.setVertexBuffer(vb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffer.count)
@@ -405,7 +506,8 @@ final class MetalInkRenderer {
         encoder: MTLRenderCommandEncoder,
         viewProj: simd_float4x4,
         bridge: NotatorBridge,
-        time: CFTimeInterval
+        time: CFTimeInterval,
+        arena: inout FrameVertexArena
     ) {
         var pts: [SIMD2<Float>] = []
         bridge.withLassoOutlinePoints { buf in
@@ -426,12 +528,13 @@ final class MetalInkRenderer {
         }
         guard pts.count >= 2 else { return }
         let byteCount = pts.count * MemoryLayout<SIMD2<Float>>.stride
-        guard let pb = ensureBuffer(&lassoPointBuffer, minBytes: byteCount) else { return }
+        var slice: (MTLBuffer, Int)?
         pts.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
-                pb.contents().copyMemory(from: base, byteCount: byteCount)
+                slice = arena.write(bytes: base, count: byteCount, device: device)
             }
         }
+        guard let (pb, offset) = slice else { return }
 
         encoder.setRenderPipelineState(shaders.lassoLinePipeline)
         var uniforms = LassoUniforms(
@@ -439,7 +542,7 @@ final class MetalInkRenderer {
             color: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.90),
             phase: Float(time * 8.0)
         )
-        encoder.setVertexBuffer(pb, offset: 0, index: 0)
+        encoder.setVertexBuffer(pb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: pts.count)
@@ -510,17 +613,6 @@ final class MetalInkRenderer {
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-    }
-
-    private func ensureBuffer(_ existing: inout MTLBuffer?, minBytes: Int) -> MTLBuffer? {
-        if let buf = existing, buf.length >= minBytes {
-            return buf
-        }
-        let allocSize = max(minBytes, 32 * 1024)
-        let nextPow2 = max(allocSize, (existing?.length ?? 0) * 2)
-        let buf = device.makeBuffer(length: nextPow2, options: .storageModeShared)
-        existing = buf
-        return buf
     }
 
     // MARK: - Orthographic Projections (Top-Left Page Origin -> Metal NDC)

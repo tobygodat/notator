@@ -320,7 +320,8 @@ pub struct NotatorBrushConfig {
     pub tilt_sensitivity: f32,
     pub scribble_to_erase_enabled: u8,
     pub hold_to_snap_enabled: u8,
-    pub _pad: [u8; 2],
+    pub eraser_highlighter_only: u8,
+    pub _pad: u8,
 }
 
 impl Default for NotatorBrushConfig {
@@ -337,7 +338,8 @@ impl Default for NotatorBrushConfig {
             tilt_sensitivity: 0.65,
             scribble_to_erase_enabled: 1,
             hold_to_snap_enabled: 1,
-            _pad: [0; 2],
+            eraser_highlighter_only: 0,
+            _pad: 0,
         }
     }
 }

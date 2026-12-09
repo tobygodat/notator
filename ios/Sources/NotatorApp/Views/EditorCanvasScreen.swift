@@ -60,7 +60,7 @@ struct EditorCanvasScreen: View {
                         onExportPDF: { triggerPDFExport() }
                     )
                     .opacity(chromeOpacity)
-                    .allowsHitTesting(!store.focusMode)
+                    .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
 
                     // Top-anchored popovers (Page Settings / Page Info)
                     if store.activePopover == .pageSettings || store.activePopover == .pageInfo {
@@ -83,7 +83,7 @@ struct EditorCanvasScreen: View {
                 // 5. Draggable Edge-Snapping Floating Pen Dock + Anchored Tool/Color/Size Popovers
                 dockAndPopoverLayer(containerSize: geo.size)
                     .opacity(chromeOpacity)
-                    .allowsHitTesting(!store.focusMode)
+                    .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
 
                 // 6. Focus Mode subtle restore pill in top-right corner when fully hidden
                 if store.focusMode {

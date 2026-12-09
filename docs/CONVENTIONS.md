@@ -13,9 +13,9 @@ Prefix Cargo commands with `export PATH="$HOME/.cargo/bin:$PATH"` in non-login s
 
 ## Layout and naming
 
-- **Rust (`crates/notator-core`)**: Standard `snake_case` modules, functions, and fields; `PascalCase` types and enum variants. Keep one responsibility per module (`filter.rs`, `spline.rs`, `tessellate.rs`, `scribble.rs`, `shape.rs`, `spatial.rs`, `document.rs`, `storage.rs`, `ffi.rs`).
+- **Rust (`crates/notator-core`)**: Standard `snake_case` modules, functions, and fields; `PascalCase` types and enum variants. Keep one responsibility per module (`types.rs`, `filter.rs`, `spline.rs`, `tessellate.rs`, `scribble.rs`, `shape.rs`, `spatial.rs`, `codec.rs`, `sqlite.rs`, `storage.rs`, `document.rs`, `ffi.rs`).
 - **C ABI (`notator_core.h`)**: Prefix all exported types and enums with `Notator` (`NotatorEngine`, `NotatorInputSample`, `NotatorInkVertex`, `NotatorRect`) and all exported functions with `notator_` (`notator_engine_new`, `notator_stroke_begin`, `notator_string_free`).
-- **Swift 6 (`ios/Sources/NotatorApp`)**: Standard Swift API Design Guidelines (`PascalCase` types, `camelCase` members). Enable Swift 6 strict concurrency. Annotate UI, canvas, and bridge controllers with `@MainActor`. Group files by layer (`App/`, `Theme/`, `Metal/`, `Views/`, `Export/`).
+- **Swift 6 (`ios/Sources/NotatorApp`)**: Standard Swift API Design Guidelines (`PascalCase` types, `camelCase` members). Enable Swift 6 strict concurrency. Annotate UI, canvas, and bridge controllers with `@MainActor`. Group files by layer (`App/`, `Models/`, `Theme/`, `Metal/`, `Views/`, `Export/`).
 - **Generated binaries**: Never commit `ios/Vendor/*.a`, `.xcframework`, `.ipa`, or `.metallib` artifacts.
 
 ## FFI safety and zero-alloc hot path
@@ -31,8 +31,8 @@ Prefix Cargo commands with `export PATH="$HOME/.cargo/bin:$PATH"` in non-login s
 ## Errors
 
 - **Rust internal code**: Return typed `Result<T, NotatorError>` values. Never call `unwrap()` or `expect()` on runtime or FFI inputs.
-- **C ABI boundary**: Return explicit integer status codes (`0` for success, negative values for invalid arguments, storage errors, or caught panics) or null pointers for fallible constructors.
-- **Swift shell**: Translate FFI error codes into typed Swift `Error` values in `NotatorBridge` and surface recoverable storage or export failures to the user without crashing the canvas.
+- **C ABI boundary**: Return `bool` (`false` on failure) or `NULL` pointers for fallible operations and constructors, recording diagnostic text retrievable via `notator_last_error()`.
+- **Swift shell**: Check `bool`/optional results from `NotatorBridge`, inspect `lastError()` when needed, and surface recoverable storage or export failures to the user without crashing the canvas.
 
 ## Tests
 

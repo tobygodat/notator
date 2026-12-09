@@ -57,8 +57,10 @@ public final class NotatorBridge {
     // MARK: - Folders
 
     public func createFolder(name: String) -> String? {
-        guard let engine else { return nil }
-        return name.withCString { takeString(notator_folder_create(engine, $0)) }
+        guard let engine,
+              let json = name.withCString({ takeString(notator_folder_create(engine, $0)) })
+        else { return nil }
+        return decode(FolderItem.self, from: json)?.id
     }
 
     @discardableResult
@@ -85,8 +87,10 @@ public final class NotatorBridge {
     // MARK: - Tags
 
     public func createTag(name: String) -> String? {
-        guard let engine else { return nil }
-        return name.withCString { takeString(notator_tag_create(engine, $0)) }
+        guard let engine,
+              let json = name.withCString({ takeString(notator_tag_create(engine, $0)) })
+        else { return nil }
+        return decode(TagItem.self, from: json)?.id
     }
 
     @discardableResult
@@ -131,11 +135,12 @@ public final class NotatorBridge {
         guard let engine else { return nil }
         let cSurface = NotatorPaperSurface(rawValue: UInt32(surface.rawValue))
         let cTemplate = NotatorPaperTemplate(rawValue: UInt32(template.rawValue))
-        return title.withCString { cTitle in
+        guard let json = title.withCString({ cTitle in
             withOptionalCString(folderId) { cFolder in
                 takeString(notator_notebook_create(engine, cTitle, cFolder, cSurface, cTemplate))
             }
-        }
+        }) else { return nil }
+        return decode(NotebookItem.self, from: json)?.id
     }
 
     public func listNotebooks(
@@ -192,8 +197,10 @@ public final class NotatorBridge {
     }
 
     public func duplicateNotebook(id: String) -> String? {
-        guard let engine else { return nil }
-        return id.withCString { takeString(notator_notebook_duplicate(engine, $0)) }
+        guard let engine,
+              let json = id.withCString({ takeString(notator_notebook_duplicate(engine, $0)) })
+        else { return nil }
+        return decode(NotebookItem.self, from: json)?.id
     }
 
     @discardableResult
@@ -214,9 +221,10 @@ public final class NotatorBridge {
         guard let engine else { return nil }
         let cSurface = NotatorPaperSurface(rawValue: UInt32(surface.rawValue))
         let cTemplate = NotatorPaperTemplate(rawValue: UInt32(template.rawValue))
-        return notebookId.withCString { cid in
+        guard let json = notebookId.withCString({ cid in
             takeString(notator_page_add(engine, cid, cSurface, cTemplate, widthPt, heightPt))
-        }
+        }) else { return nil }
+        return decode(PageSummary.self, from: json)?.id
     }
 
     @discardableResult

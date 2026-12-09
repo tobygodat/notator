@@ -222,7 +222,8 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             tilt_sensitivity: tiltSensitivity,
             scribble_to_erase_enabled: scribbleToEraseEnabled ? 1 : 0,
             hold_to_snap_enabled: holdSnap ? 1 : 0,
-            _pad: (0, 0)
+            eraser_highlighter_only: eraserHighlighterOnly ? 1 : 0,
+            _pad: 0
         )
     }
 }

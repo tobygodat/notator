@@ -370,9 +370,21 @@ public final class NotatorStore {
         syncBrush()
     }
 
+    public func autoDeselectEraserIfNeeded() {
+        guard toolSettings.activeTool == .eraser && toolSettings.eraserAutoDeselect else { return }
+        toolSettings.activeTool = toolSettings.previousDrawingTool
+        activePopover = .none
+        syncBrush()
+    }
+
     public func selectQuickColorSlot(_ slot: Int) {
         guard (0..<3).contains(slot) else { return }
-        if toolSettings.selectedQuickColorSlot == slot && toolSettings.activeTool != .eraser {
+        let isAlreadySelected: Bool = if toolSettings.activeTool == .highlighter {
+            toolSettings.selectedHighlighterIndex == slot
+        } else {
+            toolSettings.selectedQuickColorSlot == slot
+        }
+        if isAlreadySelected && toolSettings.activeTool != .eraser {
             if case .colorPalette(let openSlot) = activePopover, openSlot == slot {
                 activePopover = .none
             } else {

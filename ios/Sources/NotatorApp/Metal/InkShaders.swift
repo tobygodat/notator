@@ -72,7 +72,9 @@ final class InkShaderLibrary {
     let paperPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
     let highlighterPipeline: MTLRenderPipelineState
+    let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
+    let premulBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
     let hoverCursorPipeline: MTLRenderPipelineState
     let tileSampler: MTLSamplerState
@@ -120,7 +122,7 @@ final class InkShaderLibrary {
         inkDesc.binaryArchives = archives
         self.inkPipeline = try device.makeRenderPipelineState(descriptor: inkDesc)
 
-        // 3. Highlighter behind-ink pipeline (max-alpha prevents overlapping self-darkening)
+        // 3a. Live active highlighter preview pipeline (straight alpha onto main drawable)
         let hlDesc = MTLRenderPipelineDescriptor()
         hlDesc.label = "Notator.Highlighter"
         hlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
@@ -129,15 +131,33 @@ final class InkShaderLibrary {
         hlDesc.colorAttachments[0].pixelFormat = pixelFormat
         hlDesc.colorAttachments[0].isBlendingEnabled = true
         hlDesc.colorAttachments[0].rgbBlendOperation = .add
-        hlDesc.colorAttachments[0].alphaBlendOperation = .max
+        hlDesc.colorAttachments[0].alphaBlendOperation = .add
         hlDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         hlDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         hlDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         hlDesc.binaryArchives = archives
         self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
 
-        // 4. Tile Blit pipeline
+        // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
+        //     texture so overlapping highlighter passes never self-darken before compositing on paper)
+        let hlAccumDesc = MTLRenderPipelineDescriptor()
+        hlAccumDesc.label = "Notator.HighlighterAccum"
+        hlAccumDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        hlAccumDesc.fragmentFunction = library.makeFunction(name: "highlighter_accum_frag")
+        hlAccumDesc.vertexDescriptor = inkVertexDescriptor
+        hlAccumDesc.colorAttachments[0].pixelFormat = pixelFormat
+        hlAccumDesc.colorAttachments[0].isBlendingEnabled = true
+        hlAccumDesc.colorAttachments[0].rgbBlendOperation = .max
+        hlAccumDesc.colorAttachments[0].alphaBlendOperation = .max
+        hlAccumDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        hlAccumDesc.binaryArchives = archives
+        self.highlighterAccumPipeline = try device.makeRenderPipelineState(descriptor: hlAccumDesc)
+
+        // 4a. Tile Blit pipeline (straight alpha)
         let blitDesc = MTLRenderPipelineDescriptor()
         blitDesc.label = "Notator.TileBlit"
         blitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
@@ -150,6 +170,20 @@ final class InkShaderLibrary {
         blitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         blitDesc.binaryArchives = archives
         self.tileBlitPipeline = try device.makeRenderPipelineState(descriptor: blitDesc)
+
+        // 4b. Premultiplied Blit pipeline (composites accumulated highlighter texture once onto paper)
+        let premulBlitDesc = MTLRenderPipelineDescriptor()
+        premulBlitDesc.label = "Notator.PremulBlit"
+        premulBlitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        premulBlitDesc.fragmentFunction = library.makeFunction(name: "tile_blit_frag")
+        premulBlitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        premulBlitDesc.colorAttachments[0].isBlendingEnabled = true
+        premulBlitDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        premulBlitDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        premulBlitDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        premulBlitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        premulBlitDesc.binaryArchives = archives
+        self.premulBlitPipeline = try device.makeRenderPipelineState(descriptor: premulBlitDesc)
 
         // 5. Lasso outline / selection marquee pipeline
         let lassoDesc = MTLRenderPipelineDescriptor()
@@ -181,7 +215,7 @@ final class InkShaderLibrary {
 
         // Persist pipeline binaries to Library/Caches/notator_shaders.metallib
         if let archive {
-            for desc in [paperDesc, inkDesc, hlDesc, blitDesc, lassoDesc, hoverDesc] {
+            for desc in [paperDesc, inkDesc, hlDesc, hlAccumDesc, blitDesc, premulBlitDesc, lassoDesc, hoverDesc] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
             }
             if let archiveURL {
@@ -504,6 +538,18 @@ final class InkShaderLibrary {
         float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
         float targetAlpha = baseColor.a * coverage * u.opacityScale;
         return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
+    }
+
+    fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
+                                           constant InkPassUniforms& u [[buffer(1)]]) {
+        float aa = max(fwidth(in.edgeDist) * 0.95, 0.004);
+        float coverage = smoothstep(-aa, aa, in.edgeDist);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
+        return float4(baseColor.rgb * targetAlpha, targetAlpha);
     }
 
     // -------------------------------------------------------------------------

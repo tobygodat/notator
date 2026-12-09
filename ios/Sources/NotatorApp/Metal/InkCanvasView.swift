@@ -17,6 +17,7 @@ struct InkCanvasCallbacks {
     var onPencilSqueeze: (_ viewLocation: CGPoint) -> Void
     var onZoomChanged: (_ zoom: CGFloat) -> Void
     var onLassoSelectionChanged: (_ count: UInt32, _ screenBounds: CGRect?) -> Void
+    var onEraserStrokeEnded: () -> Void
 }
 
 /// Weak-target proxy that breaks the `CADisplayLink` retain cycle.
@@ -72,6 +73,7 @@ final class MetalInkCanvasUIView: UIView {
     var toolSettings: ToolSettings {
         didSet {
             if oldValue != toolSettings {
+                panGesture?.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
                 syncBrushToCore()
                 if hoverState.isVisible {
                     requestRedraw()
@@ -102,6 +104,8 @@ final class MetalInkCanvasUIView: UIView {
     private var didSnapCurrentStroke: Bool = false
     private var holdSnapWorkItem: DispatchWorkItem?
     private var scribbleSnapshotVertices: [NotatorInkVertex] = []
+    private var coalescedScratch: [NotatorInputSample] = []
+    private var predictedScratch: [NotatorInputSample] = []
 
     // Dissolve animations (140ms ease-out after Scribble-to-Erase lift)
     private var dissolvingGroups: [DissolvingVertices] = []
@@ -139,6 +143,9 @@ final class MetalInkCanvasUIView: UIView {
         isMultipleTouchEnabled = true
         isOpaque = true
         contentMode = .redraw
+        coalescedScratch.reserveCapacity(32)
+        predictedScratch.reserveCapacity(16)
+        scribbleSnapshotVertices.reserveCapacity(512)
 
         configureMetalLayer()
         configureGestures()
@@ -302,10 +309,10 @@ final class MetalInkCanvasUIView: UIView {
     // MARK: - Gesture Recognizers (Palm Rejection, Pan, Pinch Zoom, 2/3-Finger Undo/Redo, 120Hz Hover)
 
     private func configureGestures() {
-        // 1-finger pan (direct touch only — never steals Apple Pencil strokes!)
+        // Pan (direct touch only — 1 finger by default, 2 fingers when "Draw with Finger" is ON)
         panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         panGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        panGesture.minimumNumberOfTouches = 1
+        panGesture.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
         panGesture.maximumNumberOfTouches = 2
         panGesture.delegate = self
         addGestureRecognizer(panGesture)
@@ -570,19 +577,24 @@ final class MetalInkCanvasUIView: UIView {
             return
         }
 
-        // Capture full 240Hz coalesced samples
-        let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
-        var samples: [NotatorInputSample] = []
-        samples.reserveCapacity(coalesced.count)
-        for cTouch in coalesced {
-            samples.append(makeInputSample(from: cTouch, isPredicted: false))
+        // Capture full 240Hz coalesced samples (reusing pre-allocated scratch buffer -> 0 heap allocs)
+        coalescedScratch.removeAll(keepingCapacity: true)
+        if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
+            for cTouch in coalesced {
+                coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
+            }
+        } else {
+            coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
-        let res = bridge.strokeAppend(samples)
+        let res = bridge.strokeAppend(coalescedScratch)
 
         // Capture ephemeral predicted touches for zero-lag tail overlay
+        predictedScratch.removeAll(keepingCapacity: true)
         if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            let predSamples = predicted.map { makeInputSample(from: $0, isPredicted: true) }
-            _ = bridge.strokeSetPredicted(predSamples)
+            for pTouch in predicted {
+                predictedScratch.append(makeInputSample(from: pTouch, isPredicted: true))
+            }
+            _ = bridge.strokeSetPredicted(predictedScratch)
         } else {
             _ = bridge.strokeSetPredicted([])
         }
@@ -597,9 +609,14 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
 
-        // Snapshot scribble highlight geometry while active so we can dissolve it smoothly on lift
+        // Snapshot scribble highlight geometry in-place while active so we can dissolve it smoothly on lift
         if res.scribble_active != 0 {
-            scribbleSnapshotVertices = bridge.snapshotScribbleHighlightVertices()
+            bridge.withScribbleHighlightVertices { buf in
+                scribbleSnapshotVertices.removeAll(keepingCapacity: true)
+                if !buf.isEmpty {
+                    scribbleSnapshotVertices.append(contentsOf: buf)
+                }
+            }
         }
 
         handleStrokeUpdate(res, viewPoint: viewPt)
@@ -660,8 +677,11 @@ final class MetalInkCanvasUIView: UIView {
 
         // Flush final coalesced tail sample before committing
         if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
-            let tail = coalesced.map { makeInputSample(from: $0, isPredicted: false) }
-            _ = bridge.strokeAppend(tail)
+            coalescedScratch.removeAll(keepingCapacity: true)
+            for cTouch in coalesced {
+                coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
+            }
+            _ = bridge.strokeAppend(coalescedScratch)
         }
 
         let res = bridge.strokeEnd()
@@ -691,6 +711,8 @@ final class MetalInkCanvasUIView: UIView {
 
         if toolSettings.activeTool == .lasso {
             notifyLassoBounds()
+        } else if toolSettings.activeTool == .eraser && toolSettings.eraserAutoDeselect {
+            callbacks.onEraserStrokeEnded()
         }
     }
 
@@ -913,6 +935,9 @@ struct InkCanvasRepresentable: UIViewRepresentable {
             onLassoSelectionChanged: { count, screenBounds in
                 store.lassoSelectedCount = count
                 store.lassoSelectionScreenRect = screenBounds
+            },
+            onEraserStrokeEnded: {
+                store.autoDeselectEraserIfNeeded()
             }
         )
     }

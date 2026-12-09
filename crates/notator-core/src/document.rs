@@ -905,6 +905,7 @@ impl NotatorEngine {
         }
         let candidate_set: HashSet<u64> = candidates.into_iter().collect();
         let is_precision = self.brush.tool == NotatorToolKind::EraserPrecision;
+        let highlighter_only = self.brush.eraser_highlighter_only != 0;
 
         let mut dirty = NotatorRect::EMPTY;
         let mut new_strokes = Vec::with_capacity(page.strokes.len());
@@ -913,7 +914,7 @@ impl NotatorEngine {
 
         let old_strokes = std::mem::take(&mut page.strokes);
         for (idx, st) in old_strokes.into_iter().enumerate() {
-            if !candidate_set.contains(&st.id) {
+            if !candidate_set.contains(&st.id) || (highlighter_only && !st.style.tool.is_highlighter()) {
                 new_strokes.push(st);
                 continue;
             }
@@ -1028,9 +1029,10 @@ impl NotatorEngine {
         };
         let r = radius_pt.max(3.0);
         let candidates: HashSet<u64> = page.spatial.query_point(x, y, r + 4.0).into_iter().collect();
+        let highlighter_only = self.brush.eraser_highlighter_only != 0;
         // Top-most stroke under the hovered nib wins.
         for st in page.strokes.iter().rev() {
-            if !candidates.contains(&st.id) {
+            if !candidates.contains(&st.id) || (highlighter_only && !st.style.tool.is_highlighter()) {
                 continue;
             }
             if polyline_hits_circle(&st.points, x, y, r + st.style.width_pt * 0.5) {
@@ -1639,5 +1641,60 @@ mod tests {
         });
         assert!(!dirty.is_empty());
         assert!(dirty.min_x <= 40.0 && dirty.max_x >= 40.0);
+    }
+
+    #[test]
+    fn eraser_highlighter_only_skips_ink_and_erases_only_highlighters() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook(
+                "HLFilter",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+
+        // Draw one pen stroke and one overlapping highlighter stroke along y = 100.
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.5,
+            ..Default::default()
+        });
+        engine.stroke_begin(NotatorInputSample { x: 20.0, y: 100.0, timestamp: 0.0, ..Default::default() });
+        engine.stroke_append(&[NotatorInputSample { x: 120.0, y: 100.0, timestamp: 0.02, ..Default::default() }]);
+        engine.stroke_end();
+
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Highlighter,
+            width_pt: 14.0,
+            color_a: 0.35,
+            ..Default::default()
+        });
+        engine.stroke_begin(NotatorInputSample { x: 20.0, y: 100.0, timestamp: 0.1, ..Default::default() });
+        engine.stroke_append(&[NotatorInputSample { x: 120.0, y: 100.0, timestamp: 0.12, ..Default::default() }]);
+        engine.stroke_end();
+        assert_eq!(engine.page_stroke_count(), 2);
+
+        // Enable highlighter-only stroke eraser.
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserStroke,
+            width_pt: 16.0,
+            eraser_highlighter_only: 1,
+            ..Default::default()
+        });
+        assert!(!engine.hover_hit_vertices(70.0, 100.0, 10.0).is_empty());
+        engine.stroke_begin(NotatorInputSample { x: 70.0, y: 100.0, timestamp: 0.2, ..Default::default() });
+        engine.stroke_end();
+
+        // Highlighter was erased; pen stroke remains untouched and is ignored by hover hit.
+        assert_eq!(engine.page_stroke_count(), 1);
+        assert!(engine.hover_hit_vertices(70.0, 100.0, 10.0).is_empty());
+        let ink_verts = engine.query_rect_vertices(
+            NotatorRect::new(0.0, 0.0, 200.0, 200.0),
+            NotatorRenderPass::Ink,
+        );
+        assert!(!ink_verts.is_empty());
     }
 }

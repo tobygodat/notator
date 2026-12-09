@@ -127,7 +127,8 @@ typedef struct NotatorBrushConfig {
     float           tilt_sensitivity;          /* [0.0, 1.0] */
     uint8_t         scribble_to_erase_enabled; /* 1 = enabled, 0 = disabled */
     uint8_t         hold_to_snap_enabled;      /* 1 = enabled, 0 = disabled */
-    uint8_t         _pad[2];                   /* reserved padding; set to 0 */
+    uint8_t         eraser_highlighter_only;   /* 1 = eraser affects only highlighter strokes */
+    uint8_t         _pad;                      /* reserved padding; set to 0 */
 } NotatorBrushConfig;
 
 typedef struct NotatorStrokeUpdateResult {

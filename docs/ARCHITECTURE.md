@@ -22,14 +22,16 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 - `crates/notator-core/src/shape.rs`: Sub-0.2ms Hold-to-Snap geometric fitter for lines, arrows, circles, ellipses, rectangles, and triangles.
 - `crates/notator-core/src/spatial.rs`: Uniform 2D spatial hash grid (`64 pt` cells) for O(1) eraser hit-testing, precision stroke splitting, lasso selection, Scribble target lookup, and dirty-tile stroke queries.
 - `crates/notator-core/src/document.rs`: In-memory page state, atomic command undo/redo stack, and vector stroke export.
-- `crates/notator-core/src/storage.rs`: Compact quantized delta stroke codec (`i16` 0.05 pt deltas, `u8` dynamics) and SQLite WAL persistence linked against system `libsqlite3`.
+- `crates/notator-core/src/codec.rs`: Compact quantized delta stroke codec (`NTR3`, `i16` 0.05 pt deltas, `u8` dynamics, LZ4 compression).
+- `crates/notator-core/src/sqlite.rs` and `crates/notator-core/src/storage.rs`: Safe SQLite3 C wrapper and SQLite WAL persistence linked against system `libsqlite3`.
 - `crates/notator-core/src/ffi.rs`: Panic-safe (`catch_unwind`), null-checked C ABI entry points over an opaque `NotatorEngine*` handle.
 
 ### iPadOS shell (`ios/`)
 
 - `ios/Package.swift` and `ios/xtool.yml`: SwiftPM targets (`CNotatorCore`, `NotatorApp`), linker flags (`-lnotator_core`, `-lsqlite3`), and iPadOS bundle configuration (`CADisableMinimumFrameDurationOnPhone: true`).
 - `ios/Sources/CNotatorCore/`: C modulemap and synced `include/notator_core.h`.
-- `ios/Sources/NotatorApp/App/`: `NotatorApp.swift` lifecycle entry point and `@MainActor` `NotatorBridge.swift` wrapping the C ABI.
+- `ios/Sources/NotatorApp/App/`: `NotatorApp.swift` lifecycle entry point, `@MainActor` `NotatorBridge.swift` wrapping the C ABI, and `@Observable` `NotatorStore.swift` application state.
+- `ios/Sources/NotatorApp/Models/NotatorModels.swift`: Domain models (`FolderItem`, `TagItem`, `NotebookItem`, `NotebookDetail`, `PageSummary`, `ToolSettings`) matching the `notator_core.h` JSON and POD schemas.
 - `ios/Sources/NotatorApp/Theme/NotatorTokens.swift`: Color tokens, paper finishes, adaptive ink swatches, typography styles, and Fluid spring constants.
 - `ios/Sources/NotatorApp/Metal/InkShaders.swift`: Runtime-compiled MSL shaders (SDF anti-aliased ink, pencil paper grain, behind-ink highlighter, procedural paper templates, tile blit, scribble wash, hover cursor) persisted in `Library/Caches/notator_shaders.metallib` via `MTLBinaryArchive`.
 - `ios/Sources/NotatorApp/Metal/TileCache.swift`: `512x512` `bgra8Unorm` LRU Metal texture cache capped at 64 MB with memory-warning eviction.
@@ -48,7 +50,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 
 ### 240Hz to 120Hz ink pipeline
 
-1. **Input capture (240Hz)**: `InkCanvasView` filters `.stylus` touches for drawing and routes finger touches to pan, zoom, and tap undo/redo. On every `touchesBegan` and `touchesMoved`, it drains `event.coalescedTouches(for:)` (recording `x`, `y`, `timestamp`, `force`, `altitudeAngle`, `azimuthUnitVector`, `rollAngle`, and `estimationUpdateIndex`) into binary `NotatorInputSample` structs.
+1. **Input capture (240Hz)**: `InkCanvasView` filters `.pencil` touches for drawing (or finger touches when Draw with Finger is enabled) and routes finger touches to pan, zoom, and tap undo/redo. On every `touchesBegan` and `touchesMoved`, it drains `event.coalescedTouches(for:)` (recording `x`, `y`, `timestamp`, `force`, `altitudeAngle`, `azimuthUnitVector`, `rollAngle`, and `estimationUpdateIndex`) into binary `NotatorInputSample` structs.
 2. **Late estimation patch**: When Bluetooth force or tilt packets arrive 1 to 2 frames late via `touchesEstimatedPropertiesUpdated(_:)`, `NotatorBridge` passes the updated values by `estimation_id` to Rust. `filter.rs` patches the stored point in place, re-tessellates only the affected segment window, and returns a tight `NotatorRect` dirty region.
 3. **Ephemeral prediction**: `event.predictedTouches(for:)` are tessellated into a separate ephemeral buffer in Rust and discarded every frame before the next real sample arrives.
 4. **3-layer Metal compositing (120Hz ProMotion)**: `CAMetalLayer` runs with `presentsWithTransaction = false`, `maximumDrawableCount = 2`, and `framebufferOnly = true`. `CADisplayLink` requests `80` to `120 Hz` (preferred `120 Hz`) only while drawing, scrolling, or animating, and pauses (`isPaused = true`) immediately on idle for 0% GPU usage.
@@ -58,7 +60,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 
 ### Storage and memory budget
 
-- **Database**: Local SQLite in WAL mode stored at `Application Support/notator.sqlite`. Tables hold `notebooks`, `folders`, `tags`, `notebook_tags`, `pages`, and `page_strokes_blob`.
+- **Database**: Local SQLite in WAL mode stored at `Application Support/Notator/notator.sqlite`. Tables hold `notebooks`, `folders`, `tags`, `notebook_tags`, `pages`, and `page_strokes_blob`.
 - **Stroke encoding**: Positions quantize to `i16` fixed-point deltas (`0.05 pt` precision) with `u8` dynamics and compact lossless compression, averaging `5` to `15 KB` per dense handwritten page.
 - **Memory budget**: Only the active page and its immediate neighbors (`±1` page) remain decoded in RAM (under `2 MB`). Combined with the `64 MB` Metal tile cache cap (evicted on `UIApplication.didReceiveMemoryWarningNotification`), total memory stays under `80 MB` even in 200-page notebooks.
 
