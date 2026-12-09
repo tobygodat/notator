@@ -266,7 +266,7 @@ NotatorRect notator_stroke_cancel(NotatorEngine *engine);
 const NotatorInkVertex *notator_active_vertices(const NotatorEngine *engine, size_t *out_count);
 bool                    notator_active_is_highlighter(const NotatorEngine *engine);
 const NotatorInkVertex *notator_predicted_vertices(const NotatorEngine *engine, size_t *out_count);
-const NotatorInkVertex *notator_scribble_highlight_vertices(NotatorEngine *engine, size_t *out_count);
+const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine *engine, size_t *out_count);
 
 /* Queries all committed strokes intersecting `rect` in z-order for the requested render pass. */
 const NotatorInkVertex *notator_query_rect_vertices(

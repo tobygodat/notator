@@ -9,6 +9,26 @@
 extern "C" {
 #endif
 
+/* ============================================================================
+ * Notator Core C ABI (libnotator_core.a)
+ *
+ * Linker flags: -lnotator_core -lsqlite3
+ *
+ * Threading:
+ *   NotatorEngine is NOT internally synchronized; call all functions for a
+ *   given engine instance from one serialized actor/thread (e.g. @MainActor).
+ *
+ * Memory Ownership:
+ *   - Strings returned as `char *` are heap-allocated by Rust; free them with
+ *     `notator_string_free`.
+ *   - Vertex/point pointers returned as `const NotatorInkVertex *` or
+ *     `const NotatorPoint2D *` borrow internal engine scratch buffers and stay
+ *     valid until the next call on the same engine.
+ *   - Geometry is always a flat triangle list (every 3 vertices = 1 triangle,
+ *     matching MTLPrimitiveType.triangle) for zero degenerate-strip artifacts
+ *     and direct multi-stroke batching.
+ * ============================================================================ */
+
 typedef struct NotatorEngine NotatorEngine;
 
 typedef enum NotatorToolKind {
@@ -122,13 +142,26 @@ typedef struct NotatorStrokeUpdateResult {
     uint8_t          _pad;
 } NotatorStrokeUpdateResult;
 
-/* Lifecycle & Error Handling */
-NotatorEngine *notator_engine_new(const char *db_path);
-void           notator_engine_free(NotatorEngine *engine);
-void           notator_string_free(char *ptr);
-char          *notator_last_error(const NotatorEngine *engine);
+/* ============================================================================
+ * Lifecycle & Error Handling
+ * ============================================================================ */
 
-/* Library CRUD (Folders, Tags, Notebooks, Pages) — JSON Metadata */
+/* Opens or creates a SQLite WAL database at `db_path` (or ":memory:"). Returns NULL on error. */
+NotatorEngine *notator_engine_new(const char *db_path);
+
+/* Flushes any unsaved active page and frees the engine. Safe to pass NULL. */
+void notator_engine_free(NotatorEngine *engine);
+
+/* Frees a UTF-8 C string returned by any `notator_*` function. Safe to pass NULL. */
+void notator_string_free(char *ptr);
+
+/* Returns the last error message as a newly allocated string (free with notator_string_free), or NULL. */
+char *notator_last_error(const NotatorEngine *engine);
+
+/* ============================================================================
+ * Library CRUD (Folders, Tags, Notebooks, Pages) — JSON Metadata
+ * ============================================================================ */
+
 /* Folder JSON: {"id":"...","name":"...","created_at":0,"updated_at":0,"notebook_count":0} */
 char *notator_folder_create(NotatorEngine *engine, const char *name);
 bool  notator_folder_rename(NotatorEngine *engine, const char *folder_id, const char *new_name);
@@ -143,7 +176,7 @@ bool  notator_notebook_add_tag(NotatorEngine *engine, const char *notebook_id, c
 bool  notator_notebook_remove_tag(NotatorEngine *engine, const char *notebook_id, const char *tag_id);
 
 /* NotebookSummary JSON:
- * {"id":"...","title":"...","folder_id":null|"...","is_pinned":false,
+ * {"id":"...","title":"...","folder_id":null|"...", "is_pinned":false,
  *  "created_at":0,"updated_at":0,"page_count":1,"first_page_id":"...",
  *  "first_page_surface":0,"first_page_template":1,"tags":[{"id":"...","name":"..."}]} */
 char *notator_notebook_create(
@@ -153,6 +186,8 @@ char *notator_notebook_create(
     NotatorPaperSurface  surface,
     NotatorPaperTemplate template_kind
 );
+
+/* Lists notebooks filtered by optional folder_id, tag_id, pinned_only, and case-insensitive search_query. */
 char *notator_notebook_list_json(
     NotatorEngine *engine,
     const char    *folder_id_nullable,
@@ -160,6 +195,7 @@ char *notator_notebook_list_json(
     bool           pinned_only,
     const char    *search_query_nullable
 );
+
 /* NotebookDetail JSON: NotebookSummary fields + "pages": [PageInfo, ...] */
 char *notator_notebook_get_json(NotatorEngine *engine, const char *notebook_id);
 bool  notator_notebook_rename(NotatorEngine *engine, const char *notebook_id, const char *new_title);
@@ -190,26 +226,77 @@ bool  notator_page_open(NotatorEngine *engine, const char *page_id);
 bool  notator_page_save(NotatorEngine *engine);
 char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
 
-/* 240Hz Ink, Smoothing, Prediction, Estimation Patch & Gestures */
-void                      notator_set_brush(NotatorEngine *engine, NotatorBrushConfig brush);
-NotatorStrokeUpdateResult notator_stroke_begin(NotatorEngine *engine, NotatorInputSample sample);
-NotatorStrokeUpdateResult notator_stroke_append(NotatorEngine *engine, const NotatorInputSample *samples, size_t count);
-NotatorStrokeUpdateResult notator_stroke_set_predicted(NotatorEngine *engine, const NotatorInputSample *samples, size_t count);
-NotatorRect               notator_update_estimated_sample(NotatorEngine *engine, NotatorInputSample sample);
-NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);
-NotatorStrokeUpdateResult notator_stroke_end(NotatorEngine *engine);
-NotatorRect               notator_stroke_cancel(NotatorEngine *engine);
+/* ============================================================================
+ * 240Hz Ink, Smoothing, Prediction, Estimation Patch & Gestures
+ * ============================================================================ */
 
-/* Zero-Copy Vertex Buffer Queries (Flat Triangle List) */
+void notator_set_brush(NotatorEngine *engine, NotatorBrushConfig brush);
+
+NotatorStrokeUpdateResult notator_stroke_begin(NotatorEngine *engine, NotatorInputSample sample);
+
+NotatorStrokeUpdateResult notator_stroke_append(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
+
+/* Sets ephemeral predicted samples (pass count = 0 to clear). Never mutates committed stroke state. */
+NotatorStrokeUpdateResult notator_stroke_set_predicted(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
+
+/* Late Apple Pencil estimation patch by estimation_id; returns tight dirty rect of re-tessellated region. */
+NotatorRect notator_update_estimated_sample(NotatorEngine *engine, NotatorInputSample sample);
+
+/* Hold-to-Snap: fits Line/Arrow/Circle/Ellipse/Rectangle/Triangle on active stroke (<0.2ms). */
+NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);
+
+/* Ends active stroke/eraser/scribble/lasso gesture, commits atomic undo entry, updates spatial index. */
+NotatorStrokeUpdateResult notator_stroke_end(NotatorEngine *engine);
+
+/* Cancels in-progress stroke without committing; returns dirty rect to clear. */
+NotatorRect notator_stroke_cancel(NotatorEngine *engine);
+
+/* ============================================================================
+ * Zero-Copy Vertex Buffer Queries (Flat Triangle List)
+ * ============================================================================ */
+
 const NotatorInkVertex *notator_active_vertices(const NotatorEngine *engine, size_t *out_count);
 bool                    notator_active_is_highlighter(const NotatorEngine *engine);
 const NotatorInkVertex *notator_predicted_vertices(const NotatorEngine *engine, size_t *out_count);
 const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine *engine, size_t *out_count);
-const NotatorInkVertex *notator_query_rect_vertices(NotatorEngine *engine, NotatorRect rect, NotatorRenderPass pass_kind, size_t *out_count);
-const NotatorInkVertex *notator_hover_hit_vertices(NotatorEngine *engine, float x, float y, float radius_pt, size_t *out_count);
-const NotatorInkVertex *notator_page_thumbnail_vertices(NotatorEngine *engine, const char *page_id, NotatorRenderPass pass_kind, size_t *out_count);
 
-/* Lasso Selection */
+/* Queries all committed strokes intersecting `rect` in z-order for the requested render pass. */
+const NotatorInkVertex *notator_query_rect_vertices(
+    NotatorEngine    *engine,
+    NotatorRect       rect,
+    NotatorRenderPass pass_kind,
+    size_t           *out_count
+);
+
+/* Returns vertices of the stroke currently hovered under (x, y) within `radius_pt` (for Stroke Eraser hover). */
+const NotatorInkVertex *notator_hover_hit_vertices(
+    NotatorEngine *engine,
+    float          x,
+    float          y,
+    float          radius_pt,
+    size_t        *out_count
+);
+
+/* Loads & tessellates any page's strokes for library thumbnail rendering without disturbing the active page. */
+const NotatorInkVertex *notator_page_thumbnail_vertices(
+    NotatorEngine    *engine,
+    const char       *page_id,
+    NotatorRenderPass pass_kind,
+    size_t           *out_count
+);
+
+/* ============================================================================
+ * Lasso Selection
+ * ============================================================================ */
+
 const NotatorPoint2D *notator_lasso_outline_points(const NotatorEngine *engine, size_t *out_count);
 uint32_t              notator_lasso_selected_count(const NotatorEngine *engine);
 NotatorRect           notator_lasso_selected_bounds(const NotatorEngine *engine);
@@ -218,18 +305,23 @@ bool                  notator_lasso_commit_transform(NotatorEngine *engine);
 NotatorRect           notator_lasso_delete_selected(NotatorEngine *engine);
 void                  notator_lasso_clear(NotatorEngine *engine);
 
-/* Undo / Redo, Page Utilities & PDF Vector Export */
+/* ============================================================================
+ * Undo / Redo, Page Utilities & PDF Vector Export
+ * ============================================================================ */
+
 bool        notator_can_undo(const NotatorEngine *engine);
 bool        notator_can_redo(const NotatorEngine *engine);
 NotatorRect notator_undo(NotatorEngine *engine);
 NotatorRect notator_redo(NotatorEngine *engine);
+
 NotatorRect notator_page_clear(NotatorEngine *engine);
 uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
 uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
 
-/* Export JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
- *               "strokes":[{"tool":0,"r":0.1,"g":0.1,"b":0.1,"a":1.0,"width_pt":2.0,
- *                           "is_highlighter":false,"points":[{"x":10.0,"y":20.0,"w":2.1},...]}]} */
+/* Exports vector stroke paths for crisp PDF rendering (caller frees via notator_string_free).
+ * JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
+ *        "strokes":[{"tool":0,"r":0.1,"g":0.1,"b":0.1,"a":1.0,"width_pt":2.0,
+ *                    "is_highlighter":false,"points":[{"x":10.0,"y":20.0,"w":2.1},...]}]} */
 char *notator_page_export_strokes_json(NotatorEngine *engine, const char *page_id);
 
 #ifdef __cplusplus

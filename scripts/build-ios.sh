@@ -8,8 +8,32 @@ TARGET_MODE="${1:-device}" # device | simulator
 
 # 1. Build the Rust staticlib (libnotator_core.a) and place it in ios/Vendor/
 if [ -x "$ROOT_DIR/scripts/build-rust-ios.sh" ]; then
-    echo "==> Building Rust core ($TARGET_MODE)..."
-    "$ROOT_DIR/scripts/build-rust-ios.sh" "$TARGET_MODE"
+    RUST_FLAGS=()
+    case "$TARGET_MODE" in
+        device)
+            ;;
+        simulator)
+            RUST_FLAGS+=(--sim-only)
+            ;;
+        *)
+            echo "error: unsupported target mode '$TARGET_MODE' (expected 'device' or 'simulator')" >&2
+            exit 1
+            ;;
+    esac
+    case "$CONFIGURATION" in
+        debug)
+            RUST_FLAGS+=(--debug)
+            ;;
+        release)
+            RUST_FLAGS+=(--release)
+            ;;
+        *)
+            echo "error: unsupported CONFIGURATION '$CONFIGURATION' (expected 'release' or 'debug')" >&2
+            exit 1
+            ;;
+    esac
+    echo "==> Building Rust core ($TARGET_MODE, $CONFIGURATION)..."
+    "$ROOT_DIR/scripts/build-rust-ios.sh" "${RUST_FLAGS[@]}"
 else
     echo "error: scripts/build-rust-ios.sh not found or not executable" >&2
     exit 1

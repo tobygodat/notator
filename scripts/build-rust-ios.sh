@@ -106,6 +106,70 @@ if [ "$BUILD_SIM" -eq 1 ]; then
   build_target "aarch64-apple-ios-sim"
 fi
 
+strip_clang_rt_duplicates() {
+  local archive="$1"
+  local rt_name="$2" # libclang_rt.ios.a | libclang_rt.iossim.a
+  local ar_bin nm_bin rt_lib=""
+
+  ar_bin="$(command -v llvm-ar || command -v ar)"
+  nm_bin="$(command -v llvm-nm || command -v nm)"
+
+  # Locate Clang's runtime archive so we prune only compiler-rt objects already provided by Clang.
+  # xtool (and Xcode targets using -all_load) force-load every member of libnotator_core.a, which
+  # otherwise causes Rust's bundled C/asm compiler_builtins objects to collide with libclang_rt.
+  local candidates=(
+    "$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/lib/darwin/$rt_name"
+  )
+  if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
+    local clang_res
+    clang_res="$(xcrun clang -print-resource-dir 2>/dev/null || true)"
+    if [ -n "$clang_res" ]; then
+      candidates+=("$clang_res/lib/darwin/$rt_name")
+    fi
+  fi
+
+  for cand in "${candidates[@]}"; do
+    if [ -f "$cand" ]; then
+      rt_lib="$cand"
+      break
+    fi
+  done
+
+  local to_delete=""
+  if [ -n "$rt_lib" ] && [ -n "$nm_bin" ]; then
+    to_delete="$(
+      awk '
+        FNR == NR {
+          if (NF >= 3 && $(NF-1) != "U" && $(NF-1) != "W") rt[$NF] = 1
+          next
+        }
+        NF >= 3 && $(NF-1) != "U" && $(NF-1) != "W" {
+          n = split($1, a, ":")
+          if (n >= 2) {
+            member = a[2]
+            if (member !~ /\.rcgu\.o$/ && ($NF in rt)) {
+              dup[member] = 1
+            }
+          }
+        }
+        END {
+          for (m in dup) print m
+        }
+      ' \
+      <("$nm_bin" --defined-only -g -A "$rt_lib" 2>/dev/null) \
+      <("$nm_bin" --defined-only -g -A "$archive" 2>/dev/null)
+    )"
+  else
+    # Fallback when libclang_rt cannot be inspected directly: strip non-Rust compiler-rt C/asm builtins.
+    to_delete="$("$ar_bin" t "$archive" | grep -v '\.rcgu\.o$' || true)"
+  fi
+
+  if [ -n "$to_delete" ]; then
+    printf '%s\n' "$to_delete" | xargs "$ar_bin" d "$archive"
+    "$ar_bin" s "$archive"
+  fi
+}
+
 if [ "$SYNC_IOS" -eq 1 ] && [ -d "$REPO_ROOT/ios" ]; then
   HEADER_SRC="$REPO_ROOT/crates/notator-core/include/notator_core.h"
   HEADER_DST="$REPO_ROOT/ios/Sources/CNotatorCore/include/notator_core.h"
@@ -116,15 +180,18 @@ if [ "$SYNC_IOS" -eq 1 ] && [ -d "$REPO_ROOT/ios" ]; then
 
   if [ "$BUILD_DEVICE" -eq 1 ]; then
     cp "$REPO_ROOT/target/aarch64-apple-ios/$PROFILE/libnotator_core.a" "$VENDOR_DIR/libnotator_core.a"
+    strip_clang_rt_duplicates "$VENDOR_DIR/libnotator_core.a" "libclang_rt.ios.a"
     echo "Synced device staticlib -> $VENDOR_DIR/libnotator_core.a"
   elif [ "$BUILD_SIM" -eq 1 ]; then
     cp "$REPO_ROOT/target/aarch64-apple-ios-sim/$PROFILE/libnotator_core.a" "$VENDOR_DIR/libnotator_core.a"
+    strip_clang_rt_duplicates "$VENDOR_DIR/libnotator_core.a" "libclang_rt.iossim.a"
     echo "Synced simulator staticlib -> $VENDOR_DIR/libnotator_core.a"
   fi
 
   if [ "$BUILD_DEVICE" -eq 1 ] && [ "$BUILD_SIM" -eq 1 ]; then
     mkdir -p "$VENDOR_DIR/sim"
     cp "$REPO_ROOT/target/aarch64-apple-ios-sim/$PROFILE/libnotator_core.a" "$VENDOR_DIR/sim/libnotator_core.a"
+    strip_clang_rt_duplicates "$VENDOR_DIR/sim/libnotator_core.a" "libclang_rt.iossim.a"
     echo "Synced simulator staticlib -> $VENDOR_DIR/sim/libnotator_core.a"
   fi
 
