@@ -90,9 +90,14 @@ final class InkShaderLibrary {
         }
         let library = try device.makeLibrary(source: Self.mslSource, options: options)
 
+        #if !targetEnvironment(simulator)
         let archiveURL = Self.binaryArchiveCacheURL()
         let archive = Self.openOrCreateBinaryArchive(device: device, url: archiveURL)
         let archives: [MTLBinaryArchive] = archive.map { [$0] } ?? []
+        #else
+        // MTLSimDriver has no target architecture and calls abort() inside MTLBinaryArchive.serialize(to:).
+        let archives: [MTLBinaryArchive] = []
+        #endif
 
         let inkVertexDescriptor = Self.makeNotatorInkVertexDescriptor()
 
@@ -213,7 +218,8 @@ final class InkShaderLibrary {
         hoverDesc.binaryArchives = archives
         self.hoverCursorPipeline = try device.makeRenderPipelineState(descriptor: hoverDesc)
 
-        // Persist pipeline binaries to Library/Caches/notator_shaders.metallib
+        #if !targetEnvironment(simulator)
+        // Persist pipeline binaries to Library/Caches/notator_shaders.metallib on physical devices.
         if let archive {
             for desc in [paperDesc, inkDesc, hlDesc, hlAccumDesc, blitDesc, premulBlitDesc, lassoDesc, hoverDesc] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
@@ -222,6 +228,7 @@ final class InkShaderLibrary {
                 try? archive.serialize(to: archiveURL)
             }
         }
+        #endif
 
         let samplerDesc = MTLSamplerDescriptor()
         samplerDesc.minFilter = .linear
@@ -264,6 +271,7 @@ final class InkShaderLibrary {
         return vd
     }
 
+    #if !targetEnvironment(simulator)
     private static func binaryArchiveCacheURL() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
@@ -284,6 +292,7 @@ final class InkShaderLibrary {
             return try? device.makeBinaryArchive(descriptor: desc)
         }
     }
+    #endif
 
     // MARK: - Complete Metal Shading Language Source
 
@@ -510,6 +519,15 @@ final class InkShaderLibrary {
         }
 
         float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        if (u.overrideColor.a <= 0.001) {
+            float luma = dot(baseColor.rgb, float3(0.2126, 0.7152, 0.0722));
+            float chroma = max(baseColor.r, max(baseColor.g, baseColor.b)) - min(baseColor.r, min(baseColor.g, baseColor.b));
+            if (u.paperIsDark != 0u && luma < 0.25 && chroma < 0.08) {
+                baseColor.rgb = float3(0.949, 0.941, 0.910); // Warm Ivory (#F2F0E8)
+            } else if (u.paperIsDark == 0u && luma > 0.85 && chroma < 0.08) {
+                baseColor.rgb = float3(0.102, 0.098, 0.094); // Obsidian Ink (#1A1918)
+            }
+        }
         float alpha = baseColor.a * coverage * u.opacityScale;
 
         // Procedural graphite paper-tooth grain when grain > 0 (Pencil tool)

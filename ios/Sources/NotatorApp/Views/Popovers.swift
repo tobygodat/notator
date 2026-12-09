@@ -1,7 +1,292 @@
 import CNotatorCore
 import SwiftUI
+import UIKit
 
-// MARK: - Live Vector Page Thumbnail View (Paper Surface + Template + Rust Stroke Vertices)
+// MARK: - Bounded Raster Thumbnail Cache (Color-Batched CGMutablePath -> UIImage)
+
+@MainActor
+final class PageThumbnailCache {
+    static let shared = PageThumbnailCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+    private var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        cache.countLimit = 64
+        cache.totalCostLimit = 24 * 1024 * 1024 // 24 MB cap
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateAll()
+            }
+        }
+    }
+
+    func invalidateAll() {
+        cache.removeAllObjects()
+    }
+
+    func thumbnail(
+        bridge: NotatorBridge,
+        pageId: String?,
+        surface: NotatorTokens.PaperSurface,
+        template: NotatorTokens.PaperTemplate,
+        widthPt: Float,
+        heightPt: Float,
+        revision: Int,
+        pointSize: CGSize,
+        displayScale: CGFloat
+    ) -> UIImage {
+        let w = max(Int(round(pointSize.width)), 16)
+        let h = max(Int(round(pointSize.height)), 16)
+        let scale = min(max(displayScale, 1.0), 2.0)
+        let pixelW = Int(round(CGFloat(w) * scale))
+        let pixelH = Int(round(CGFloat(h) * scale))
+
+        let key = "\(pageId ?? "empty")|\(revision)|\(surface.rawValue)|\(template.rawValue)|\(pixelW)x\(pixelH)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+
+        let size = CGSize(width: w, height: h)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let image = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            cg.setFillColor(surface.fillUIColor.cgColor)
+            cg.fill(rect)
+
+            let scaleX = size.width / CGFloat(max(widthPt, 1))
+            let scaleY = size.height / CGFloat(max(heightPt, 1))
+            let uniformScale = min(scaleX, scaleY)
+
+            drawMiniTemplate(
+                in: cg,
+                size: size,
+                scale: uniformScale,
+                surface: surface,
+                template: template
+            )
+
+            if let pageId {
+                // 1. Highlighters behind ink (color-batched CGMutablePath per color run)
+                let hlVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_HIGHLIGHTER)
+                if hlVerts.count >= 3 {
+                    cg.saveGState()
+                    cg.setBlendMode(surface.isDark ? .screen : .multiply)
+                    drawBatchedTriangles(
+                        hlVerts,
+                        in: cg,
+                        scaleX: scaleX,
+                        scaleY: scaleY,
+                        paperIsDark: surface.isDark,
+                        adaptNeutralInk: false
+                    )
+                    cg.restoreGState()
+                }
+
+                // 2. Pen & Graphite Pencil on top (with adaptive Obsidian <-> Warm Ivory transform)
+                let inkVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_INK)
+                if inkVerts.count >= 3 {
+                    drawBatchedTriangles(
+                        inkVerts,
+                        in: cg,
+                        scaleX: scaleX,
+                        scaleY: scaleY,
+                        paperIsDark: surface.isDark,
+                        adaptNeutralInk: true
+                    )
+                }
+            }
+        }
+
+        cache.setObject(image, forKey: key, cost: pixelW * pixelH * 4)
+        return image
+    }
+
+    private func drawMiniTemplate(
+        in cg: CGContext,
+        size: CGSize,
+        scale: CGFloat,
+        surface: NotatorTokens.PaperSurface,
+        template: NotatorTokens.PaperTemplate
+    ) {
+        let sp = CGFloat(template.spacingPoints) * scale
+        guard template != .blank, sp >= 2.5 else { return }
+
+        cg.saveGState()
+        let ruleCG = surface.ruleUIColor.cgColor
+        let marginCG = surface.marginUIColor.cgColor
+
+        switch template {
+        case .blank:
+            break
+        case .dotted:
+            let path = CGMutablePath()
+            let step = max(sp, 6)
+            var y = step
+            while y < size.height - step * 0.5 {
+                var x = step
+                while x < size.width - step * 0.5 {
+                    path.addEllipse(in: CGRect(x: x - 0.6, y: y - 0.6, width: 1.2, height: 1.2))
+                    x += step
+                }
+                y += step
+            }
+            cg.setFillColor(ruleCG)
+            cg.addPath(path)
+            cg.fillPath()
+        case .ruledNarrow, .ruledStandard:
+            let rules = CGMutablePath()
+            let top = max(64 * scale, 10)
+            let step = max(sp, 4)
+            var y = top
+            while y < size.height - 6 {
+                rules.move(to: CGPoint(x: 0, y: y))
+                rules.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            cg.setStrokeColor(ruleCG)
+            cg.setLineWidth(0.5)
+            cg.addPath(rules)
+            cg.strokePath()
+
+            let mx = 68 * scale
+            cg.setStrokeColor(marginCG)
+            cg.setLineWidth(0.6)
+            cg.move(to: CGPoint(x: mx, y: 0))
+            cg.addLine(to: CGPoint(x: mx, y: size.height))
+            cg.strokePath()
+        case .grid:
+            let grid = CGMutablePath()
+            let step = max(sp, 5)
+            var x = step
+            while x < size.width {
+                grid.move(to: CGPoint(x: x, y: 0))
+                grid.addLine(to: CGPoint(x: x, y: size.height))
+                x += step
+            }
+            var y = step
+            while y < size.height {
+                grid.move(to: CGPoint(x: 0, y: y))
+                grid.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            cg.setStrokeColor(ruleCG)
+            cg.setLineWidth(0.45)
+            cg.addPath(grid)
+            cg.strokePath()
+        case .cornell:
+            let headerY = 76 * scale
+            let summaryY = size.height - 126 * scale
+            let cueX = min(176 * scale, size.width * 0.29)
+            let step = max(sp, 4)
+            let rules = CGMutablePath()
+            var y = headerY + step
+            while y < size.height - 4 {
+                let startX = y >= summaryY ? 0 : cueX
+                rules.move(to: CGPoint(x: startX, y: y))
+                rules.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            cg.setStrokeColor(ruleCG)
+            cg.setLineWidth(0.45)
+            cg.addPath(rules)
+            cg.strokePath()
+
+            let div = CGMutablePath()
+            div.move(to: CGPoint(x: 0, y: headerY))
+            div.addLine(to: CGPoint(x: size.width, y: headerY))
+            div.move(to: CGPoint(x: 0, y: summaryY))
+            div.addLine(to: CGPoint(x: size.width, y: summaryY))
+            div.move(to: CGPoint(x: cueX, y: headerY))
+            div.addLine(to: CGPoint(x: cueX, y: summaryY))
+            cg.setStrokeColor(marginCG)
+            cg.setLineWidth(0.6)
+            cg.addPath(div)
+            cg.strokePath()
+        }
+
+        cg.restoreGState()
+    }
+
+    /// Batches contiguous same-color triangles into a single `CGMutablePath` per color run
+    /// (one CoreGraphics fill call per stroke/color instead of one per triangle).
+    private func drawBatchedTriangles(
+        _ verts: [NotatorInkVertex],
+        in cg: CGContext,
+        scaleX: CGFloat,
+        scaleY: CGFloat,
+        paperIsDark: Bool,
+        adaptNeutralInk: Bool
+    ) {
+        guard verts.count >= 3 else { return }
+
+        var batchPath = CGMutablePath()
+        var currentKey: UInt32 = 0
+        var currentRGBA: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        var hasActiveBatch = false
+
+        func flush() {
+            guard hasActiveBatch else { return }
+            cg.setFillColor(
+                red: currentRGBA.0,
+                green: currentRGBA.1,
+                blue: currentRGBA.2,
+                alpha: currentRGBA.3
+            )
+            cg.addPath(batchPath)
+            cg.fillPath()
+            batchPath = CGMutablePath()
+            hasActiveBatch = false
+        }
+
+        var i = 0
+        while i + 2 < verts.count {
+            let v0 = verts[i]
+            let v1 = verts[i + 1]
+            let v2 = verts[i + 2]
+
+            let rgb: (r: Float, g: Float, b: Float) = adaptNeutralInk
+                ? NotatorTokens.adaptInkRGB(r: v0.r, g: v0.g, b: v0.b, paperIsDark: paperIsDark)
+                : (v0.r, v0.g, v0.b)
+
+            let r8 = UInt32(min(max(Int(round(rgb.r * 255.0)), 0), 255))
+            let g8 = UInt32(min(max(Int(round(rgb.g * 255.0)), 0), 255))
+            let b8 = UInt32(min(max(Int(round(rgb.b * 255.0)), 0), 255))
+            let a8 = UInt32(min(max(Int(round(v0.a * 255.0)), 0), 255))
+            let key = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
+
+            if !hasActiveBatch {
+                currentKey = key
+                currentRGBA = (CGFloat(rgb.r), CGFloat(rgb.g), CGFloat(rgb.b), CGFloat(v0.a))
+                hasActiveBatch = true
+            } else if key != currentKey {
+                flush()
+                currentKey = key
+                currentRGBA = (CGFloat(rgb.r), CGFloat(rgb.g), CGFloat(rgb.b), CGFloat(v0.a))
+                hasActiveBatch = true
+            }
+
+            batchPath.move(to: CGPoint(x: CGFloat(v0.x) * scaleX, y: CGFloat(v0.y) * scaleY))
+            batchPath.addLine(to: CGPoint(x: CGFloat(v1.x) * scaleX, y: CGFloat(v1.y) * scaleY))
+            batchPath.addLine(to: CGPoint(x: CGFloat(v2.x) * scaleX, y: CGFloat(v2.y) * scaleY))
+            batchPath.closeSubpath()
+
+            i += 3
+        }
+        flush()
+    }
+}
+
+// MARK: - Cached Raster Page Thumbnail View (Paper Surface + Template + Rust Stroke Vertices)
 
 struct PageVectorThumbnailView: View {
     let bridge: NotatorBridge
@@ -12,126 +297,28 @@ struct PageVectorThumbnailView: View {
     let heightPt: Float
     var revision: Int = 0
 
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
-        Canvas { context, size in
-            let rect = CGRect(origin: .zero, size: size)
-            context.fill(Path(rect), with: .color(surface.fillColor))
-
-            let scaleX = size.width / CGFloat(max(widthPt, 1))
-            let scaleY = size.height / CGFloat(max(heightPt, 1))
-            let scale = min(scaleX, scaleY)
-
-            // Draw scaled procedural template lines/dots
-            drawMiniTemplate(in: &context, size: size, scale: scale)
-
-            // Draw real vector ink & highlighter triangles from Rust core
-            if let pageId {
-                let hlVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_HIGHLIGHTER)
-                drawTriangles(hlVerts, in: &context, scaleX: scaleX, scaleY: scaleY)
-
-                let inkVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_INK)
-                drawTriangles(inkVerts, in: &context, scaleX: scaleX, scaleY: scaleY)
+        GeometryReader { geo in
+            if geo.size.width >= 4 && geo.size.height >= 4 {
+                let image = PageThumbnailCache.shared.thumbnail(
+                    bridge: bridge,
+                    pageId: pageId,
+                    surface: surface,
+                    template: template,
+                    widthPt: widthPt,
+                    heightPt: heightPt,
+                    revision: revision,
+                    pointSize: geo.size,
+                    displayScale: displayScale
+                )
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+            } else {
+                surface.fillColor
             }
-        }
-        .id("\(pageId ?? "empty")-\(surface.rawValue)-\(template.rawValue)-\(revision)")
-    }
-
-    private func drawMiniTemplate(in context: inout GraphicsContext, size: CGSize, scale: CGFloat) {
-        let sp = CGFloat(template.spacingPoints) * scale
-        guard template != .blank, sp >= 2.5 else { return }
-
-        switch template {
-        case .blank:
-            break
-        case .dotted:
-            let step = max(sp, 6)
-            var y = step
-            while y < size.height - step * 0.5 {
-                var x = step
-                while x < size.width - step * 0.5 {
-                    let dot = CGRect(x: x - 0.6, y: y - 0.6, width: 1.2, height: 1.2)
-                    context.fill(Path(ellipseIn: dot), with: .color(surface.ruleColor))
-                    x += step
-                }
-                y += step
-            }
-        case .ruledNarrow, .ruledStandard:
-            var path = Path()
-            let top = max(64 * scale, 10)
-            var y = top
-            while y < size.height - 6 {
-                path.move(to: CGPoint(x: 0, y: y))
-                path.addLine(to: CGPoint(x: size.width, y: y))
-                y += max(sp, 4)
-            }
-            context.stroke(path, with: .color(surface.ruleColor), lineWidth: 0.5)
-
-            var margin = Path()
-            let mx = 68 * scale
-            margin.move(to: CGPoint(x: mx, y: 0))
-            margin.addLine(to: CGPoint(x: mx, y: size.height))
-            context.stroke(margin, with: .color(surface.marginColor), lineWidth: 0.6)
-        case .grid:
-            var path = Path()
-            let step = max(sp, 5)
-            var x = step
-            while x < size.width {
-                path.move(to: CGPoint(x: x, y: 0))
-                path.addLine(to: CGPoint(x: x, y: size.height))
-                x += step
-            }
-            var y = step
-            while y < size.height {
-                path.move(to: CGPoint(x: 0, y: y))
-                path.addLine(to: CGPoint(x: size.width, y: y))
-                y += step
-            }
-            context.stroke(path, with: .color(surface.ruleColor), lineWidth: 0.45)
-        case .cornell:
-            let headerY = 76 * scale
-            let summaryY = size.height - 126 * scale
-            let cueX = min(176 * scale, size.width * 0.29)
-            var rules = Path()
-            var y = headerY + max(sp, 4)
-            while y < size.height - 4 {
-                let startX = y >= summaryY ? 0 : cueX
-                rules.move(to: CGPoint(x: startX, y: y))
-                rules.addLine(to: CGPoint(x: size.width, y: y))
-                y += max(sp, 4)
-            }
-            context.stroke(rules, with: .color(surface.ruleColor), lineWidth: 0.45)
-
-            var div = Path()
-            div.move(to: CGPoint(x: 0, y: headerY))
-            div.addLine(to: CGPoint(x: size.width, y: headerY))
-            div.move(to: CGPoint(x: 0, y: summaryY))
-            div.addLine(to: CGPoint(x: size.width, y: summaryY))
-            div.move(to: CGPoint(x: cueX, y: headerY))
-            div.addLine(to: CGPoint(x: cueX, y: summaryY))
-            context.stroke(div, with: .color(surface.marginColor), lineWidth: 0.6)
-        }
-    }
-
-    private func drawTriangles(
-        _ verts: [NotatorInkVertex],
-        in context: inout GraphicsContext,
-        scaleX: CGFloat,
-        scaleY: CGFloat
-    ) {
-        guard verts.count >= 3 else { return }
-        var i = 0
-        while i + 2 < verts.count {
-            let v0 = verts[i]
-            let v1 = verts[i + 1]
-            let v2 = verts[i + 2]
-            var tri = Path()
-            tri.move(to: CGPoint(x: CGFloat(v0.x) * scaleX, y: CGFloat(v0.y) * scaleY))
-            tri.addLine(to: CGPoint(x: CGFloat(v1.x) * scaleX, y: CGFloat(v1.y) * scaleY))
-            tri.addLine(to: CGPoint(x: CGFloat(v2.x) * scaleX, y: CGFloat(v2.y) * scaleY))
-            tri.closeSubpath()
-            let col = Color(.sRGB, red: Double(v0.r), green: Double(v0.g), blue: Double(v0.b), opacity: Double(v0.a))
-            context.fill(tri, with: .color(col))
-            i += 3
         }
     }
 }
@@ -460,7 +647,7 @@ struct PageSettingsPopover: View {
                                         template: page.template,
                                         widthPt: page.widthPoints,
                                         heightPt: page.heightPoints,
-                                        revision: store.canvasRevision
+                                        revision: store.thumbnailRevision
                                     )
                                     .frame(width: 56, height: 72)
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -532,7 +719,7 @@ struct PageSettingsPopover: View {
                                                 lineWidth: selected ? 2 : 1
                                             )
                                     )
-                                Text(surface.displayName.split(separator: " ").first.map(String.init) ?? surface.displayName)
+                                Text(surface.shortName)
                                     .font(.caption2)
                                     .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
                                     .lineLimit(1)

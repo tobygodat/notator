@@ -180,7 +180,7 @@ struct LibraryGridView: View {
                         template: notebook.coverTemplate,
                         widthPt: 612,
                         heightPt: 792,
-                        revision: store.canvasRevision
+                        revision: store.thumbnailRevision
                     )
                     .aspectRatio(612.0 / 792.0, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous))
@@ -238,7 +238,7 @@ struct LibraryGridView: View {
                                 template: notebook.coverTemplate,
                                 widthPt: 612,
                                 heightPt: 792,
-                                revision: store.canvasRevision
+                                revision: store.thumbnailRevision
                             )
                             .frame(width: 36, height: 46)
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))

@@ -61,10 +61,60 @@ case "$(uname -s)" in
     Darwin)
         cd "$IOS_DIR"
         if command -v xcodebuild >/dev/null 2>&1; then
-            DEST="generic/platform=iOS"
-            [ "$TARGET_MODE" = "simulator" ] && DEST="generic/platform=iOS Simulator"
-            echo "==> Building NotatorApp via xcodebuild ($DEST)..."
-            xcodebuild -scheme NotatorApp -destination "$DEST" -configuration "$(echo "$CONFIGURATION" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')" build
+            CONFIG_CAP="$(echo "$CONFIGURATION" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
+            if [ "$TARGET_MODE" = "simulator" ]; then
+                DERIVED_DIR="$IOS_DIR/build/DerivedData"
+                APP_BUNDLE="$IOS_DIR/build/NotatorApp.app"
+                echo "==> Building NotatorApp via xcodebuild (generic/platform=iOS Simulator, $CONFIG_CAP)..."
+                xcodebuild \
+                    -scheme NotatorApp \
+                    -destination "generic/platform=iOS Simulator" \
+                    -configuration "$CONFIG_CAP" \
+                    -derivedDataPath "$DERIVED_DIR" \
+                    build
+
+                PRODUCTS_DIR="$DERIVED_DIR/Build/Products/$CONFIG_CAP-iphonesimulator"
+                OBJ_FILES=()
+                for obj in "$PRODUCTS_DIR/NotatorApp.o" "$PRODUCTS_DIR/CNotatorCore.o"; do
+                    if [ -f "$obj" ]; then
+                        OBJ_FILES+=("$obj")
+                    fi
+                done
+                if [ "${#OBJ_FILES[@]}" -eq 0 ]; then
+                    echo "error: expected SwiftPM .o products in $PRODUCTS_DIR" >&2
+                    exit 1
+                fi
+
+                HOST_ARCH="$(uname -m)"
+                SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+                rm -rf "$APP_BUNDLE"
+                mkdir -p "$APP_BUNDLE"
+
+                echo "==> Linking simulator app bundle ($APP_BUNDLE)..."
+                xcrun -sdk iphonesimulator swiftc \
+                    -target "${HOST_ARCH}-apple-ios17.0-simulator" \
+                    -sdk "$SDK_PATH" \
+                    "${OBJ_FILES[@]}" \
+                    "$IOS_DIR/Vendor/libnotator_core.a" \
+                    -lsqlite3 \
+                    -framework UIKit \
+                    -framework SwiftUI \
+                    -framework Metal \
+                    -framework QuartzCore \
+                    -framework CoreGraphics \
+                    -framework UniformTypeIdentifiers \
+                    -Xlinker -rpath -Xlinker /usr/lib/swift \
+                    -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+                    -o "$APP_BUNDLE/NotatorApp"
+
+                cp "$IOS_DIR/Info.plist" "$APP_BUNDLE/Info.plist"
+                printf 'APPL????' > "$APP_BUNDLE/PkgInfo"
+                codesign --force --sign - "$APP_BUNDLE"
+                echo "==> Built simulator app bundle: $APP_BUNDLE"
+            else
+                echo "==> Building NotatorApp via xcodebuild (generic/platform=iOS, $CONFIG_CAP)..."
+                xcodebuild -scheme NotatorApp -destination "generic/platform=iOS" -configuration "$CONFIG_CAP" build
+            fi
         else
             echo "==> Building NotatorApp via swift build..."
             swift build -c "$CONFIGURATION"

@@ -62,14 +62,15 @@ struct FloatingTopBar: View {
                     isEditingTitle = true
                     titleFieldFocused = true
                 } label: {
-                    Text(store.activeNotebook?.title ?? "Untitled Note")
-                        .font(NotatorTokens.Typography.noteTitlePill)
-                        .foregroundStyle(NotatorTokens.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(minWidth: 110, maxWidth: isCompactWidth ? 160 : 280, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .frame(height: NotatorTokens.Layout.topPillHeight)
+                    CappedWidthLayout(maxWidth: isCompactWidth ? 160 : 280) {
+                        Text(store.activeNotebook?.title ?? "Untitled Note")
+                            .font(NotatorTokens.Typography.noteTitlePill)
+                            .foregroundStyle(NotatorTokens.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: NotatorTokens.Layout.topPillHeight)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Note Title, tap to rename")
@@ -239,5 +240,25 @@ struct FloatingTopBar: View {
         if let id = store.activeNotebook?.id {
             store.renameNotebook(id: id, newTitle: draftTitle)
         }
+    }
+}
+
+/// Proposes at most `maxWidth` to its child while hugging the child's intrinsic width when shorter.
+private struct CappedWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let cappedWidth = min(proposal.width ?? maxWidth, maxWidth)
+        return child.sizeThatFits(ProposedViewSize(width: cappedWidth, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
     }
 }

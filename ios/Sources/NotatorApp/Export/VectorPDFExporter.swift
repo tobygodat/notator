@@ -48,13 +48,13 @@ public enum VectorPDFExporter {
                 cg.saveGState()
                 cg.setBlendMode(page.paperSurface.isDark ? .screen : .multiply)
                 for stroke in page.strokes where stroke.isHighlighter {
-                    drawExportStroke(stroke, in: cg)
+                    drawExportStroke(stroke, in: cg, paperIsDark: page.paperSurface.isDark)
                 }
                 cg.restoreGState()
 
-                // 3. Pen & pencil strokes on top
+                // 3. Pen & pencil strokes on top (adapting neutral Obsidian <-> Warm Ivory to paper surface)
                 for stroke in page.strokes where !stroke.isHighlighter {
-                    drawExportStroke(stroke, in: cg)
+                    drawExportStroke(stroke, in: cg, paperIsDark: page.paperSurface.isDark)
                 }
             }
         }
@@ -161,11 +161,14 @@ public enum VectorPDFExporter {
     }
 
     /// Renders a smooth variable-width vector stroke from Rust's resampled centerline points.
-    public static func drawExportStroke(_ stroke: ExportStroke, in cg: CGContext) {
+    public static func drawExportStroke(_ stroke: ExportStroke, in cg: CGContext, paperIsDark: Bool = false) {
+        let rgb: (r: Float, g: Float, b: Float) = stroke.isHighlighter
+            ? (stroke.r, stroke.g, stroke.b)
+            : NotatorTokens.adaptInkRGB(r: stroke.r, g: stroke.g, b: stroke.b, paperIsDark: paperIsDark)
         let color = UIColor(
-            red: CGFloat(stroke.r),
-            green: CGFloat(stroke.g),
-            blue: CGFloat(stroke.b),
+            red: CGFloat(rgb.r),
+            green: CGFloat(rgb.g),
+            blue: CGFloat(rgb.b),
             alpha: CGFloat(stroke.a)
         )
         cg.saveGState()

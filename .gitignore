@@ -7,6 +7,7 @@
 .swiftpm/
 .bsp/
 ios/.build/
+ios/build/
 ios/.swiftpm/
 ios/.bsp/
 xtool/

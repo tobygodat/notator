@@ -146,7 +146,8 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_pages_notebook ON pages(notebook_id, page_index);
             CREATE INDEX IF NOT EXISTS idx_notebooks_folder ON notebooks(folder_id);
-            CREATE INDEX IF NOT EXISTS idx_notebooks_updated ON notebooks(is_pinned DESC, updated_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_notebooks_updated ON notebooks(is_pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notebook_tags_tag_id ON notebook_tags(tag_id);",
         )?;
 
         Ok(Self { db })

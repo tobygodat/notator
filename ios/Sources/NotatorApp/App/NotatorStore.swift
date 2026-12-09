@@ -53,6 +53,7 @@ public final class NotatorStore {
     public var canRedo: Bool = false
     public var currentRelativeZoom: CGFloat = 1.0
     public var canvasRevision: Int = 0
+    public var thumbnailRevision: Int = 0
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
@@ -180,6 +181,7 @@ public final class NotatorStore {
 
     public func closeActiveNotebookToLibrary() {
         _ = bridge.saveActivePage()
+        markThumbnailsDirty()
         activeNotebook = nil
         activePopover = .none
         isSqueezePaletteVisible = false
@@ -323,6 +325,7 @@ public final class NotatorStore {
         activeNotebook = nb
         syncBrush()
         canvasView?.invalidateAllTiles()
+        markThumbnailsDirty()
         reloadLibrary()
     }
 
@@ -330,6 +333,7 @@ public final class NotatorStore {
         let dirty = bridge.clearPage()
         _ = bridge.saveActivePage()
         canvasView?.invalidateDirtyRect(dirty)
+        markThumbnailsDirty()
         refreshUndoRedoState()
     }
 
@@ -458,6 +462,12 @@ public final class NotatorStore {
     public func refreshUndoRedoState() {
         canUndo = bridge.canUndo()
         canRedo = bridge.canRedo()
+        markThumbnailsDirty()
+    }
+
+    public func markThumbnailsDirty() {
+        thumbnailRevision &+= 1
+        PageThumbnailCache.shared.invalidateAll()
     }
 
     public func handleCanvasStrokeActivity(isDrawing: Bool, nearChrome: Bool) {

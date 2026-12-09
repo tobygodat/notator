@@ -125,6 +125,15 @@ public enum NotatorTokens {
             }
         }
 
+        public var shortName: String {
+            switch self {
+            case .warmAlabaster: "Alabaster"
+            case .purePaper: "Pure"
+            case .sepia: "Sepia"
+            case .warmCharcoalDark: "Charcoal"
+            }
+        }
+
         public var isDark: Bool {
             self == .warmCharcoalDark
         }
@@ -167,6 +176,25 @@ public enum NotatorTokens {
         public var fillUIColor: UIColor { UIColor(hex: fillHex) }
         public var ruleUIColor: UIColor { UIColor(hex: ruleHex) }
         public var marginUIColor: UIColor { UIColor(hex: marginHex) }
+    }
+
+    /// Symmetrically adapts neutral Obsidian Ink <-> Warm Ivory when paper surface polarity flips.
+    /// Matches `ink_stroke_frag` in `InkShaders.swift` so Canvas, Thumbnails, and PDFs stay in lockstep.
+    public static func adaptInkRGB(
+        r: Float,
+        g: Float,
+        b: Float,
+        paperIsDark: Bool
+    ) -> (r: Float, g: Float, b: Float) {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+        if paperIsDark && luma < 0.25 && chroma < 0.08 {
+            return (0.949, 0.941, 0.910) // Warm Ivory (#F2F0E8)
+        }
+        if !paperIsDark && luma > 0.85 && chroma < 0.08 {
+            return (0.102, 0.098, 0.094) // Obsidian Ink (#1A1918)
+        }
+        return (r, g, b)
     }
 
     // MARK: - Paper Templates
