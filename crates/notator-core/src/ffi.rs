@@ -1,0 +1,1268 @@
+//! Panic-safe, null-checked C ABI matching `include/notator_core.h`.
+
+use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+
+use serde::Serialize;
+
+use crate::document::NotatorEngine;
+use crate::types::{
+    NotatorBrushConfig, NotatorInkVertex, NotatorInputSample, NotatorPaperSurface,
+    NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
+    NotatorStrokeUpdateResult,
+};
+
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn string_to_c(s: String) -> *mut c_char {
+    // Strip any stray interior NULs so CString::new never fails unexpectedly.
+    let sanitized = if s.as_bytes().contains(&0) {
+        s.replace('\0', "")
+    } else {
+        s
+    };
+    CString::new(sanitized)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+fn to_json_c<T: Serialize>(engine: &mut NotatorEngine, val: Result<T, String>) -> *mut c_char {
+    match val {
+        Ok(v) => match serde_json::to_string(&v) {
+            Ok(s) => string_to_c(s),
+            Err(e) => {
+                engine.set_error(format!("json encode failed: {e}"));
+                ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            engine.set_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+fn guarded<T, F>(default: T, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
+// ============================================================================
+// Lifecycle & Error Handling
+// ============================================================================
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_engine_new(db_path: *const c_char) -> *mut NotatorEngine {
+    guarded(ptr::null_mut(), || {
+        let Some(path) = (unsafe { cstr_to_str(db_path) }) else {
+            return ptr::null_mut();
+        };
+        match NotatorEngine::new(path) {
+            Ok(engine) => Box::into_raw(Box::new(engine)),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_engine_free(engine: *mut NotatorEngine) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !engine.is_null() {
+            unsafe {
+                drop(Box::from_raw(engine));
+            }
+        }
+    }));
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_string_free(ptr: *mut c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            unsafe {
+                drop(CString::from_raw(ptr));
+            }
+        }
+    }));
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_last_error(engine: *const NotatorEngine) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        engine
+            .last_error()
+            .map(|e| string_to_c(e.to_string()))
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+// ============================================================================
+// Library CRUD
+// ============================================================================
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_folder_create(
+    engine: *mut NotatorEngine,
+    name: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(name) = (unsafe { cstr_to_str(name) }) else {
+            engine.set_error("invalid folder name");
+            return ptr::null_mut();
+        };
+        let res = engine.create_folder(name);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_folder_rename(
+    engine: *mut NotatorEngine,
+    folder_id: *const c_char,
+    new_name: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let (Some(fid), Some(name)) =
+            (unsafe { cstr_to_str(folder_id) }, unsafe { cstr_to_str(new_name) })
+        else {
+            engine.set_error("invalid folder_id or new_name");
+            return false;
+        };
+        match engine.rename_folder(fid, name) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_folder_delete(
+    engine: *mut NotatorEngine,
+    folder_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(fid) = (unsafe { cstr_to_str(folder_id) }) else {
+            engine.set_error("invalid folder_id");
+            return false;
+        };
+        match engine.delete_folder(fid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_folders_list_json(engine: *mut NotatorEngine) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let res = engine.list_folders();
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_tag_create(
+    engine: *mut NotatorEngine,
+    name: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(name) = (unsafe { cstr_to_str(name) }) else {
+            engine.set_error("invalid tag name");
+            return ptr::null_mut();
+        };
+        let res = engine.create_tag(name);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_tag_delete(
+    engine: *mut NotatorEngine,
+    tag_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(tid) = (unsafe { cstr_to_str(tag_id) }) else {
+            engine.set_error("invalid tag_id");
+            return false;
+        };
+        match engine.delete_tag(tid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_tags_list_json(engine: *mut NotatorEngine) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let res = engine.list_tags();
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_add_tag(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    tag_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let (Some(nid), Some(tid)) =
+            (unsafe { cstr_to_str(notebook_id) }, unsafe { cstr_to_str(tag_id) })
+        else {
+            engine.set_error("invalid notebook_id or tag_id");
+            return false;
+        };
+        match engine.add_notebook_tag(nid, tid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_remove_tag(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    tag_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let (Some(nid), Some(tid)) =
+            (unsafe { cstr_to_str(notebook_id) }, unsafe { cstr_to_str(tag_id) })
+        else {
+            engine.set_error("invalid notebook_id or tag_id");
+            return false;
+        };
+        match engine.remove_notebook_tag(nid, tid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_create(
+    engine: *mut NotatorEngine,
+    title: *const c_char,
+    folder_id_nullable: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let title = unsafe { cstr_to_str(title) }.unwrap_or("Untitled Note");
+        let folder_id = unsafe { cstr_to_str(folder_id_nullable) };
+        let res = engine.create_notebook(title, folder_id, surface, template_kind);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_list_json(
+    engine: *mut NotatorEngine,
+    folder_id_nullable: *const c_char,
+    tag_id_nullable: *const c_char,
+    pinned_only: bool,
+    search_query_nullable: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let folder_id = unsafe { cstr_to_str(folder_id_nullable) };
+        let tag_id = unsafe { cstr_to_str(tag_id_nullable) };
+        let search = unsafe { cstr_to_str(search_query_nullable) };
+        let res = engine.list_notebooks(folder_id, tag_id, pinned_only, search);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_get_json(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return ptr::null_mut();
+        };
+        match engine.get_notebook(nid) {
+            Ok(Some(detail)) => to_json_c(engine, Ok(detail)),
+            Ok(None) => {
+                engine.set_error("notebook not found");
+                ptr::null_mut()
+            }
+            Err(e) => {
+                engine.set_error(e);
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_rename(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    new_title: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let (Some(nid), Some(title)) = (
+            unsafe { cstr_to_str(notebook_id) },
+            unsafe { cstr_to_str(new_title) },
+        ) else {
+            engine.set_error("invalid notebook_id or new_title");
+            return false;
+        };
+        match engine.rename_notebook(nid, title) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_set_pinned(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    pinned: bool,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        match engine.set_notebook_pinned(nid, pinned) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_move_folder(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    folder_id_nullable: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        let fid = unsafe { cstr_to_str(folder_id_nullable) };
+        match engine.move_notebook_folder(nid, fid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_duplicate(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return ptr::null_mut();
+        };
+        let res = engine.duplicate_notebook(nid);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_delete(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        match engine.delete_notebook(nid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_add(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+    width_pt: f32,
+    height_pt: f32,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return ptr::null_mut();
+        };
+        let res = engine.add_page(nid, surface, template_kind, width_pt, height_pt);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_delete(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        match engine.delete_page(pid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_set_appearance(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        match engine.set_page_appearance(pid, surface, template_kind) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_open(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        match engine.open_page(pid) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_save(engine: *mut NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        match engine.save_active_page() {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_info_json(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return ptr::null_mut();
+        };
+        match engine.get_page_info(pid) {
+            Ok(Some(info)) => to_json_c(engine, Ok(info)),
+            Ok(None) => {
+                engine.set_error("page not found");
+                ptr::null_mut()
+            }
+            Err(e) => {
+                engine.set_error(e);
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+// ============================================================================
+// 240Hz Ink Pipeline
+// ============================================================================
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_set_brush(engine: *mut NotatorEngine, brush: NotatorBrushConfig) {
+    guarded((), || {
+        if let Some(engine) = unsafe { engine.as_mut() } {
+            engine.set_brush(brush);
+        }
+    });
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_begin(
+    engine: *mut NotatorEngine,
+    sample: NotatorInputSample,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        engine.stroke_begin(sample)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_append(
+    engine: *mut NotatorEngine,
+    samples: *const NotatorInputSample,
+    count: usize,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        if samples.is_null() || count == 0 {
+            return NotatorStrokeUpdateResult::default();
+        }
+        let slice = unsafe { std::slice::from_raw_parts(samples, count) };
+        engine.stroke_append(slice)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_set_predicted(
+    engine: *mut NotatorEngine,
+    samples: *const NotatorInputSample,
+    count: usize,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        let slice = if samples.is_null() || count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(samples, count) }
+        };
+        engine.stroke_set_predicted(slice)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_update_estimated_sample(
+    engine: *mut NotatorEngine,
+    sample: NotatorInputSample,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.update_estimated_sample(sample)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_hold_snap(
+    engine: *mut NotatorEngine,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        engine.stroke_hold_snap()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_end(
+    engine: *mut NotatorEngine,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        engine.stroke_end()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_cancel(engine: *mut NotatorEngine) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.stroke_cancel()
+    })
+}
+
+// ============================================================================
+// Zero-Copy Vertex Buffers
+// ============================================================================
+
+fn write_slice_ptr<T>(slice: &[T], out_count: *mut usize) -> *const T {
+    if !out_count.is_null() {
+        unsafe {
+            *out_count = slice.len();
+        }
+    }
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        slice.as_ptr()
+    }
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_active_vertices(
+    engine: *const NotatorEngine,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        write_slice_ptr(engine.active_vertices(), out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_active_is_highlighter(engine: *const NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return false;
+        };
+        engine.active_is_highlighter()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_predicted_vertices(
+    engine: *const NotatorEngine,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        write_slice_ptr(engine.predicted_vertices(), out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_scribble_highlight_vertices(
+    engine: *const NotatorEngine,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        write_slice_ptr(engine.scribble_highlight_vertices(), out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_query_rect_vertices(
+    engine: *mut NotatorEngine,
+    rect: NotatorRect,
+    pass_kind: NotatorRenderPass,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let verts = engine.query_rect_vertices(rect, pass_kind);
+        write_slice_ptr(verts, out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_hover_hit_vertices(
+    engine: *mut NotatorEngine,
+    x: f32,
+    y: f32,
+    radius_pt: f32,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let verts = engine.hover_hit_vertices(x, y, radius_pt);
+        write_slice_ptr(verts, out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_thumbnail_vertices(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    pass_kind: NotatorRenderPass,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let verts = engine.page_thumbnail_vertices(pid, pass_kind);
+        write_slice_ptr(verts, out_count)
+    })
+}
+
+// ============================================================================
+// Lasso Selection
+// ============================================================================
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_outline_points(
+    engine: *const NotatorEngine,
+    out_count: *mut usize,
+) -> *const NotatorPoint2D {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        write_slice_ptr(engine.lasso_outline_points(), out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_selected_count(engine: *const NotatorEngine) -> u32 {
+    guarded(0, || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return 0;
+        };
+        engine.lasso_selected_count()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_selected_bounds(
+    engine: *const NotatorEngine,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_selected_bounds()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_translate(
+    engine: *mut NotatorEngine,
+    dx: f32,
+    dy: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_translate(dx, dy)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_commit_transform(engine: *mut NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        engine.lasso_commit_transform()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_delete_selected(
+    engine: *mut NotatorEngine,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_delete_selected()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_clear(engine: *mut NotatorEngine) {
+    guarded((), || {
+        if let Some(engine) = unsafe { engine.as_mut() } {
+            engine.lasso_clear();
+        }
+    });
+}
+
+// ============================================================================
+// Undo / Redo, Page Utilities & PDF Vector Export
+// ============================================================================
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_can_undo(engine: *const NotatorEngine) -> bool {
+    guarded(false, || {
+        unsafe { engine.as_ref() }.is_some_and(NotatorEngine::can_undo)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_can_redo(engine: *const NotatorEngine) -> bool {
+    guarded(false, || {
+        unsafe { engine.as_ref() }.is_some_and(NotatorEngine::can_redo)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_undo(engine: *mut NotatorEngine) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        unsafe { engine.as_mut() }.map_or(NotatorRect::EMPTY, NotatorEngine::undo)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_redo(engine: *mut NotatorEngine) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        unsafe { engine.as_mut() }.map_or(NotatorRect::EMPTY, NotatorEngine::redo)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_clear(engine: *mut NotatorEngine) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        unsafe { engine.as_mut() }.map_or(NotatorRect::EMPTY, NotatorEngine::page_clear)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_stroke_count(engine: *const NotatorEngine) -> u32 {
+    guarded(0, || {
+        unsafe { engine.as_ref() }.map_or(0, NotatorEngine::page_stroke_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_encoded_byte_size(engine: *const NotatorEngine) -> u64 {
+    guarded(0, || {
+        unsafe { engine.as_ref() }.map_or(0, NotatorEngine::page_encoded_byte_size)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_export_strokes_json(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return ptr::null_mut();
+        };
+        match engine.export_page_strokes_json(pid) {
+            Ok(json) => string_to_c(json),
+            Err(e) => {
+                engine.set_error(e);
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{NotatorShapeKind, NotatorToolKind};
+
+    #[test]
+    fn c_ffi_smoke_test_full_lifecycle() {
+        unsafe {
+            // Null safety check
+            assert!(notator_engine_new(ptr::null()).is_null());
+            assert!(!notator_can_undo(ptr::null()));
+            assert_eq!(notator_page_stroke_count(ptr::null()), 0);
+
+            let mem = CString::new(":memory:").unwrap();
+            let engine = notator_engine_new(mem.as_ptr());
+            assert!(!engine.is_null());
+
+            let title = CString::new("FFI Note").unwrap();
+            let nb_json_ptr = notator_notebook_create(
+                engine,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Dotted5mm,
+            );
+            assert!(!nb_json_ptr.is_null());
+            let nb_json = CStr::from_ptr(nb_json_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_json_ptr);
+
+            let parsed: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            let page_id = CString::new(parsed["first_page_id"].as_str().unwrap()).unwrap();
+            assert!(notator_page_open(engine, page_id.as_ptr()));
+
+            notator_set_brush(
+                engine,
+                NotatorBrushConfig {
+                    tool: NotatorToolKind::FountainPen,
+                    width_pt: 2.4,
+                    ..Default::default()
+                },
+            );
+
+            let s0 = NotatorInputSample {
+                x: 20.0,
+                y: 30.0,
+                timestamp: 0.0,
+                force: 0.4,
+                estimation_id: 77,
+                ..Default::default()
+            };
+            let begin_res = notator_stroke_begin(engine, s0);
+            assert!(begin_res.active_vertex_count > 0);
+
+            let batch = [
+                NotatorInputSample {
+                    x: 50.0,
+                    y: 31.0,
+                    timestamp: 0.01,
+                    force: 0.7,
+                    estimation_id: 78,
+                    ..Default::default()
+                },
+                NotatorInputSample {
+                    x: 85.0,
+                    y: 31.5,
+                    timestamp: 0.02,
+                    force: 0.75,
+                    estimation_id: 79,
+                    ..Default::default()
+                },
+                NotatorInputSample {
+                    x: 120.0,
+                    y: 31.0,
+                    timestamp: 0.03,
+                    force: 0.8,
+                    estimation_id: 80,
+                    ..Default::default()
+                },
+            ];
+            let append_res = notator_stroke_append(engine, batch.as_ptr(), batch.len());
+            assert!(append_res.active_vertex_count > 0);
+
+            // Ephemeral prediction
+            let pred = [NotatorInputSample {
+                x: 140.0,
+                y: 31.0,
+                timestamp: 0.025,
+                force: 0.8,
+                is_predicted: 1,
+                ..Default::default()
+            }];
+            let pred_res = notator_stroke_set_predicted(engine, pred.as_ptr(), pred.len());
+            assert!(pred_res.predicted_vertex_count > 0);
+
+            let mut pred_len = 0usize;
+            let pred_ptr = notator_predicted_vertices(engine, &mut pred_len);
+            assert!(!pred_ptr.is_null() && pred_len == pred_res.predicted_vertex_count as usize);
+
+            // Late estimation patch
+            let patch_rect = notator_update_estimated_sample(
+                engine,
+                NotatorInputSample {
+                    force: 1.0,
+                    altitude: 0.5,
+                    estimation_id: 78,
+                    ..Default::default()
+                },
+            );
+            assert!(!patch_rect.is_empty());
+
+            // Hold-to-snap line
+            let snap_res = notator_stroke_hold_snap(engine);
+            assert_eq!(snap_res.snapped_shape, NotatorShapeKind::Line);
+
+            // End stroke -> commits
+            let end_res = notator_stroke_end(engine);
+            assert_eq!(end_res.committed_changed, 1);
+            assert_eq!(notator_page_stroke_count(engine), 1);
+
+            // Tile query
+            let mut tile_len = 0usize;
+            let tile_ptr = notator_query_rect_vertices(
+                engine,
+                NotatorRect::new(0.0, 0.0, 512.0, 512.0),
+                NotatorRenderPass::Ink,
+                &mut tile_len,
+            );
+            assert!(!tile_ptr.is_null() && tile_len > 0 && tile_len.is_multiple_of(3));
+
+            // Thumbnail query & PDF export
+            let mut thumb_len = 0usize;
+            let thumb_ptr = notator_page_thumbnail_vertices(
+                engine,
+                page_id.as_ptr(),
+                NotatorRenderPass::All,
+                &mut thumb_len,
+            );
+            assert!(!thumb_ptr.is_null() && thumb_len == tile_len);
+
+            assert!(notator_page_save(engine));
+            assert!(notator_page_encoded_byte_size(engine) > 0);
+
+            let exp_ptr = notator_page_export_strokes_json(engine, page_id.as_ptr());
+            assert!(!exp_ptr.is_null());
+            let exp_str = CStr::from_ptr(exp_ptr).to_str().unwrap();
+            assert!(exp_str.contains("\"strokes\":[{"));
+            notator_string_free(exp_ptr);
+
+            notator_engine_free(engine);
+        }
+    }
+}
