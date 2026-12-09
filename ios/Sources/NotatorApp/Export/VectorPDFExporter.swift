@@ -1,0 +1,194 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+/// Crisp vector PDF exporter driven directly by Rust `notator_page_export_strokes_json`
+/// and procedural paper templates via `UIGraphicsPDFRenderer`.
+public enum VectorPDFExporter {
+    /// Exports a multi-page notebook to a temporary PDF file ready for `ShareLink` / `UIActivityViewController`.
+    public static func exportNotebook(
+        title: String,
+        pages: [ExportPageData]
+    ) throws -> URL {
+        let safeName = title
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+        let fileName = (safeName.isEmpty ? "Notator Note" : safeName) + ".pdf"
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+
+        let meta: [String: Any] = [
+            kCGPDFContextCreator as String: "Notator",
+            kCGPDFContextTitle as String: title,
+        ]
+        let format = UIGraphicsPDFRendererFormat()
+        format.documentInfo = meta
+
+        let defaultRect = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let renderer = UIGraphicsPDFRenderer(bounds: defaultRect, format: format)
+
+        try renderer.writePDF(to: outURL) { context in
+            let exportPages: [ExportPageData] = pages.isEmpty
+                ? [ExportPageData(pageId: "empty", widthPt: 612, heightPt: 792, surfaceRaw: 0, templateRaw: 1, strokes: [])]
+                : pages
+
+            for page in exportPages {
+                let pageRect = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: CGFloat(page.widthPt),
+                    height: CGFloat(page.heightPt)
+                )
+                context.beginPage(withBounds: pageRect, pageInfo: [:])
+                let cg = context.cgContext
+
+                // 1. Paper surface + vector template
+                drawPaper(in: cg, rect: pageRect, surface: page.paperSurface, template: page.template)
+
+                // 2. Highlighters first (behind ink)
+                cg.saveGState()
+                cg.setBlendMode(page.paperSurface.isDark ? .screen : .multiply)
+                for stroke in page.strokes where stroke.isHighlighter {
+                    drawExportStroke(stroke, in: cg)
+                }
+                cg.restoreGState()
+
+                // 3. Pen & pencil strokes on top
+                for stroke in page.strokes where !stroke.isHighlighter {
+                    drawExportStroke(stroke, in: cg)
+                }
+            }
+        }
+
+        return outURL
+    }
+
+    /// Shared CoreGraphics vector paper renderer (PDF export & library card previews).
+    public static func drawPaper(
+        in cg: CGContext,
+        rect: CGRect,
+        surface: NotatorTokens.PaperSurface,
+        template: NotatorTokens.PaperTemplate
+    ) {
+        cg.saveGState()
+        cg.setFillColor(surface.fillUIColor.cgColor)
+        cg.fill(rect)
+
+        let sp = CGFloat(template.spacingPoints)
+        guard template != .blank, sp > 0.5 else {
+            cg.restoreGState()
+            return
+        }
+
+        let ruleCG = surface.ruleUIColor.cgColor
+        let marginCG = surface.marginUIColor.cgColor
+        cg.setLineWidth(0.55)
+
+        switch template {
+        case .blank:
+            break
+
+        case .dotted:
+            cg.setFillColor(ruleCG)
+            var y: CGFloat = 32 + sp * 0.5
+            while y <= rect.height - 28 {
+                var x: CGFloat = 24 + sp * 0.5
+                while x <= rect.width - 24 {
+                    cg.fillEllipse(in: CGRect(x: x - 0.85, y: y - 0.85, width: 1.7, height: 1.7))
+                    x += sp
+                }
+                y += sp
+            }
+
+        case .ruledNarrow, .ruledStandard:
+            cg.setStrokeColor(ruleCG)
+            var y: CGFloat = 64
+            while y <= rect.height - 28 {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += sp
+            }
+            cg.strokePath()
+
+            cg.setStrokeColor(marginCG)
+            cg.setLineWidth(0.75)
+            cg.move(to: CGPoint(x: 68, y: 0))
+            cg.addLine(to: CGPoint(x: 68, y: rect.height))
+            cg.strokePath()
+
+        case .grid:
+            cg.setStrokeColor(ruleCG)
+            var x: CGFloat = sp
+            while x < rect.width {
+                cg.move(to: CGPoint(x: x, y: 0))
+                cg.addLine(to: CGPoint(x: x, y: rect.height))
+                x += sp
+            }
+            var y: CGFloat = sp
+            while y < rect.height {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += sp
+            }
+            cg.strokePath()
+
+        case .cornell:
+            let headerY: CGFloat = 76
+            let summaryY: CGFloat = rect.height - 126
+            let cueX: CGFloat = min(176, rect.width * 0.29)
+
+            cg.setStrokeColor(ruleCG)
+            var y = headerY + sp
+            while y <= rect.height - 24 {
+                let startX = y >= summaryY ? 0 : cueX
+                cg.move(to: CGPoint(x: startX, y: y))
+                cg.addLine(to: CGPoint(x: rect.width, y: y))
+                y += sp
+            }
+            cg.strokePath()
+
+            cg.setStrokeColor(marginCG)
+            cg.setLineWidth(0.85)
+            cg.move(to: CGPoint(x: 0, y: headerY))
+            cg.addLine(to: CGPoint(x: rect.width, y: headerY))
+            cg.move(to: CGPoint(x: 0, y: summaryY))
+            cg.addLine(to: CGPoint(x: rect.width, y: summaryY))
+            cg.move(to: CGPoint(x: cueX, y: headerY))
+            cg.addLine(to: CGPoint(x: cueX, y: summaryY))
+            cg.strokePath()
+        }
+
+        cg.restoreGState()
+    }
+
+    /// Renders a smooth variable-width vector stroke from Rust's resampled centerline points.
+    public static func drawExportStroke(_ stroke: ExportStroke, in cg: CGContext) {
+        let color = UIColor(
+            red: CGFloat(stroke.r),
+            green: CGFloat(stroke.g),
+            blue: CGFloat(stroke.b),
+            alpha: CGFloat(stroke.a)
+        )
+        cg.saveGState()
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        cg.setStrokeColor(color.cgColor)
+        cg.setFillColor(color.cgColor)
+
+        if stroke.points.count >= 2 {
+            for i in 0..<(stroke.points.count - 1) {
+                let a = stroke.points[i]
+                let b = stroke.points[i + 1]
+                let width = CGFloat((a.w + b.w) * 0.5)
+                cg.setLineWidth(max(width, 0.35))
+                cg.move(to: CGPoint(x: CGFloat(a.x), y: CGFloat(a.y)))
+                cg.addLine(to: CGPoint(x: CGFloat(b.x), y: CGFloat(b.y)))
+                cg.strokePath()
+            }
+        } else if let p = stroke.points.first {
+            let r = CGFloat(max(p.w * 0.5, 0.5))
+            cg.fillEllipse(in: CGRect(x: CGFloat(p.x) - r, y: CGFloat(p.y) - r, width: r * 2, height: r * 2))
+        }
+
+        cg.restoreGState()
+    }
+}
