@@ -236,15 +236,10 @@ private final class UIUpdateLinkController {
             owner.handleUIUpdatePhase(info: info, isLowLatencyPhase: true, controller: self)
         }
         link.addAction(to: .beforeCATransactionCommit) { [weak self] _, info in
-            guard let self, let owner = self.owner, self.waitingForDrawable,
-                  info.completionDeadlineTime - CACurrentMediaTime() > 0.002 else { return }
-            owner.renderFromUIUpdateLink(
-                controller: self,
-                info: info,
-                frameTimestamp: info.modelTime,
-                usedLowLatencyPhase: false,
-                waitForDrawable: false
-            )
+            self?.retryDrawable(beforeCommit: info, lowLatencyPhase: false)
+        }
+        link.addAction(to: .beforeLowLatencyCATransactionCommit) { [weak self] _, info in
+            self?.retryDrawable(beforeCommit: info, lowLatencyPhase: true)
         }
         link.addAction(to: .afterUpdateComplete) { [weak self] _, _ in
             guard let self, let owner = self.owner else { return }
@@ -271,6 +266,19 @@ private final class UIUpdateLinkController {
         link.wantsImmediatePresentation = true
         link.requiresContinuousUpdates = false
         link.isEnabled = false
+    }
+
+    private func retryDrawable(beforeCommit info: UIUpdateInfo, lowLatencyPhase: Bool) {
+        guard waitingForDrawable, let owner,
+              !lowLatencyPhase || !owner.isCameraMoving,
+              info.completionDeadlineTime - CACurrentMediaTime() > 0.002 else { return }
+        owner.renderFromUIUpdateLink(
+            controller: self,
+            info: info,
+            frameTimestamp: info.modelTime,
+            usedLowLatencyPhase: lowLatencyPhase,
+            waitForDrawable: false
+        )
     }
 
     func activate() {
