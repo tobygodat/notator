@@ -803,7 +803,7 @@ struct PageSettingsPopover: View {
     }
 }
 
-// MARK: - Custom Claude-Grade Anchored Overflow Menu Popover (320pt Card, 48pt Rows)
+// MARK: - Custom Claude-Grade Anchored Overflow Menu Popover (344pt Card, 48pt Rows)
 
 struct OverflowMenuPopover: View {
     @Bindable var store: NotatorStore
@@ -863,7 +863,7 @@ struct OverflowMenuPopover: View {
 
             // Writing & Pencil (inline switches that keep the menu open!)
             menuToggleRow(
-                title: "Handwriting Smoothing",
+                title: "Stroke Smoothing",
                 symbol: "scribble.variable",
                 isOn: $store.toolSettings.cleanInk
             )
@@ -990,7 +990,9 @@ struct OverflowMenuPopover: View {
                     .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .lineLimit(1)
-                Spacer()
+                    .minimumScaleFactor(0.9)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 if let trailingText {
                     Text(trailingText)
                         .font(NotatorTokens.Typography.numericReadout)
@@ -1023,9 +1025,12 @@ struct OverflowMenuPopover: View {
                 .font(NotatorTokens.Typography.menuRow)
                 .foregroundStyle(NotatorTokens.inkPrimary)
                 .lineLimit(1)
-            Spacer()
+                .minimumScaleFactor(0.9)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Toggle("", isOn: isOn)
                 .labelsHidden()
+                .fixedSize()
                 .tint(NotatorTokens.accentPrimary)
         }
         .padding(.horizontal, 14)

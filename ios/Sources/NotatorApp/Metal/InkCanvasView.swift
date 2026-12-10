@@ -43,12 +43,15 @@ final class MetalInkCanvasUIView: UIView {
         didSet {
             if oldValue.id != currentPage.id {
                 hasInitializedCamera = false
+                isStrokeActive = false
+                pendingCommittedDirtyRect = nil
                 fitPageToViewport()
                 renderer?.tileCache.prunePages(keeping: [currentPage.id])
                 requestRedraw()
             } else if oldValue.paperSurface != currentPage.paperSurface ||
                 oldValue.template != currentPage.template
             {
+                pendingCommittedDirtyRect = nil
                 renderer?.tileCache.invalidatePage(currentPage.id)
                 requestRedraw()
             }
@@ -86,6 +89,8 @@ final class MetalInkCanvasUIView: UIView {
 
     // Active touch / stylus state
     private var activeStylusTouch: UITouch?
+    private var isStrokeActive: Bool = false
+    private var pendingCommittedDirtyRect: CGRect?
     private var isDraggingLassoSelection: Bool = false
     private var lastLassoPagePoint: CGPoint = .zero
     private var activeStrokeStartTime: CFTimeInterval = 0
@@ -229,7 +234,48 @@ final class MetalInkCanvasUIView: UIView {
         requestRedraw()
     }
 
+    /// Tracks whether an active stroke is in progress (real stylus or benchmark).
+    /// While active, delayed committed-stroke tile invalidations are coalesced into
+    /// `pendingCommittedDirtyRect` and flushed on pen lift/cancel to keep mid-stroke
+    /// tile rasterization at 0.
+    func setStrokeActive(_ active: Bool) {
+        isStrokeActive = active
+        if !active {
+            flushPendingCommittedDirtyRect()
+        }
+    }
+
+    func handleCommittedDirtyRect(_ rect: NotatorRect, deferIfStrokeActive: Bool = true) {
+        guard !rect.isEmpty else {
+            requestRedraw()
+            return
+        }
+        if deferIfStrokeActive && isStrokeActive {
+            let cg = rect.cgRect
+            if let existing = pendingCommittedDirtyRect {
+                pendingCommittedDirtyRect = existing.union(cg)
+            } else {
+                pendingCommittedDirtyRect = cg
+            }
+            requestRedraw()
+        } else {
+            invalidateDirtyRect(rect)
+        }
+    }
+
+    func flushPendingCommittedDirtyRect() {
+        guard let pending = pendingCommittedDirtyRect else { return }
+        pendingCommittedDirtyRect = nil
+        guard !pending.isNull && !pending.isEmpty else { return }
+        renderer?.tileCache.invalidate(
+            pageId: currentPage.id,
+            dirtyPageRect: pending.insetBy(dx: -8, dy: -8)
+        )
+        requestRedraw()
+    }
+
     func invalidateAllTiles() {
+        pendingCommittedDirtyRect = nil
         renderer?.tileCache.invalidatePage(currentPage.id)
         requestRedraw()
     }
@@ -570,6 +616,7 @@ final class MetalInkCanvasUIView: UIView {
         }
 
         isDraggingLassoSelection = false
+        setStrokeActive(true)
         syncBrushToCore()
 
         let sample = makeInputSample(from: touch, isPredicted: false)
@@ -652,7 +699,7 @@ final class MetalInkCanvasUIView: UIView {
 
         let res = bridge.updateEstimatedSamples(estimatedScratch)
         if res.committed_changed != 0 && !res.dirty_rect.isEmpty {
-            invalidateDirtyRect(res.dirty_rect)
+            handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
         } else if res.active_changed != 0 {
             requestRedraw()
         }
@@ -686,6 +733,7 @@ final class MetalInkCanvasUIView: UIView {
 
         if cancelled {
             let dirty = bridge.strokeCancel()
+            setStrokeActive(false)
             invalidateDirtyRect(dirty)
             scribbleSnapshotVertices.removeAll(keepingCapacity: true)
             return
@@ -701,6 +749,7 @@ final class MetalInkCanvasUIView: UIView {
         }
 
         let res = bridge.strokeEnd()
+        setStrokeActive(false)
 
         // Scribble-to-Erase committed -> trigger 140ms dissolve + soft haptic!
         if res.erased_by_scribble != 0 {

@@ -26,6 +26,7 @@ public struct BenchmarkIterationSummary: Codable, Sendable, Identifiable {
     public let frameDtMs: BenchmarkPercentiles
     public let droppedOver9_5Ms: Int
     public let droppedOver13_0Ms: Int
+    public let droppedForScreenHz: Int
     public let dirtyTilesTotal: Int
     public let dirtyTilesMidStroke: Int
     public let rustAppendUs: BenchmarkPercentiles
@@ -48,6 +49,7 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public let frameDtMs: BenchmarkPercentiles
     public let droppedOver9_5Ms: Int
     public let droppedOver13_0Ms: Int
+    public let droppedForScreenHz: Int
     public let rustAppendUs: BenchmarkPercentiles
     public let rustEstPatchUs: BenchmarkPercentiles
     public let rustPredUs: BenchmarkPercentiles
@@ -462,12 +464,13 @@ final class InkBenchmarkRunner {
 
             // 1. Begin stroke if needed
             if !strokeActive {
+                canvasView.setStrokeActive(true)
                 let firstPt = evalStrokePoint(strokeSpec, index: 0, timestamp: touchNow)
                 let t0 = CACurrentMediaTime()
                 let res = bridge.strokeBegin(firstPt)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
                 if res.committed_changed != 0 {
-                    canvasView.invalidateDirtyRect(res.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
                 }
                 strokeActive = true
                 currentSampleIdx = 1
@@ -500,7 +503,7 @@ final class InkBenchmarkRunner {
                 let res = bridge.strokeAppend(batchScratch)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
                 if res.committed_changed != 0 {
-                    canvasView.invalidateDirtyRect(res.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
                 }
             }
 
@@ -524,7 +527,7 @@ final class InkBenchmarkRunner {
                 let estRes = bridge.updateEstimatedSamples(estScratch)
                 sample.rustEstPatchUs = (CACurrentMediaTime() - t0) * 1_000_000.0
                 if estRes.committed_changed != 0 && !estRes.dirty_rect.isEmpty {
-                    canvasView.invalidateDirtyRect(estRes.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(estRes.dirty_rect, deferIfStrokeActive: true)
                 }
             }
 
@@ -547,6 +550,7 @@ final class InkBenchmarkRunner {
                 sample.isMidStroke = false
                 let t0 = CACurrentMediaTime()
                 let endRes = bridge.strokeEnd()
+                canvasView.setStrokeActive(false)
                 if endRes.committed_changed != 0 {
                     canvasView.invalidateDirtyRect(endRes.dirty_rect)
                 }
@@ -604,8 +608,11 @@ final class InkBenchmarkRunner {
         let frameDts = samplesBuffer.dropFirst().map(\.displayLinkDtMs).filter { $0 > 0 && $0 < 200 }
         let dtStats = Self.percentiles(frameDts)
         let effectiveHz = dtStats.mean > 0 ? (1000.0 / dtStats.mean) : 0
+        let screenMaxFps = max(UIScreen.main.maximumFramesPerSecond, 1)
+        let screenDropThresholdMs = (1000.0 / Double(screenMaxFps)) * 1.15
         let dropped9_5 = frameDts.filter { $0 > 9.5 }.count
         let dropped13_0 = frameDts.filter { $0 > 13.0 }.count
+        let droppedForScreenHz = frameDts.filter { $0 > screenDropThresholdMs }.count
 
         let dirtyTotal = samplesBuffer.reduce(0) { $0 + $1.dirtyTileCount }
         let dirtyMidStroke = samplesBuffer.filter(\.isMidStroke).reduce(0) { $0 + $1.dirtyTileCount }
@@ -640,6 +647,7 @@ final class InkBenchmarkRunner {
                 frameDtMs: iterDtStats,
                 droppedOver9_5Ms: iterDts.filter { $0 > 9.5 }.count,
                 droppedOver13_0Ms: iterDts.filter { $0 > 13.0 }.count,
+                droppedForScreenHz: iterDts.filter { $0 > screenDropThresholdMs }.count,
                 dirtyTilesTotal: slice.reduce(0) { $0 + $1.dirtyTileCount },
                 dirtyTilesMidStroke: slice.filter(\.isMidStroke).reduce(0) { $0 + $1.dirtyTileCount },
                 rustAppendUs: Self.percentiles(slice.map(\.rustAppendUs).filter { $0 > 0 }),
@@ -655,7 +663,7 @@ final class InkBenchmarkRunner {
             timestampISO: formatter.string(from: Date()),
             deviceModel: Self.hardwareModelIdentifier(),
             systemVersion: UIDevice.current.systemVersion,
-            screenMaxFps: UIScreen.main.maximumFramesPerSecond,
+            screenMaxFps: screenMaxFps,
             seededStrokeCount: Self.seededStrokeCount,
             iterationsCompleted: iterSummaries.count,
             totalFrames: samplesBuffer.count,
@@ -663,6 +671,7 @@ final class InkBenchmarkRunner {
             frameDtMs: dtStats,
             droppedOver9_5Ms: dropped9_5,
             droppedOver13_0Ms: dropped13_0,
+            droppedForScreenHz: droppedForScreenHz,
             rustAppendUs: appendStats,
             rustEstPatchUs: estStats,
             rustPredUs: predStats,
@@ -709,6 +718,7 @@ final class InkBenchmarkRunner {
         isRunning = false
         phase = .idle
 
+        canvasView?.setStrokeActive(false)
         canvasView?.setBenchmarkActive(false)
         canvasView?.benchmarkFrameTick = nil
         canvasView?.benchmarkRenderMetricsSink = nil
@@ -899,6 +909,11 @@ struct BenchmarkResultsSheet: View {
 
                         Divider().overlay(NotatorTokens.borderSubtle)
 
+                        let screenBudgetMs = (1000.0 / Double(max(report.screenMaxFps, 1))) * 1.15
+                        statRow(
+                            String(format: "Dropped (%dHz, > %.1f ms)", report.screenMaxFps, screenBudgetMs),
+                            "\(report.droppedForScreenHz) / \(report.totalFrames)"
+                        )
                         statRow("Dropped > 9.5 ms", "\(report.droppedOver9_5Ms) / \(report.totalFrames)")
                         statRow("Dropped > 13.0 ms", "\(report.droppedOver13_0Ms) / \(report.totalFrames)")
                         statRow("Rust stroke_append", formatUs(report.rustAppendUs))
