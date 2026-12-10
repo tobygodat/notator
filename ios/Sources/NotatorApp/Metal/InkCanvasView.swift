@@ -2592,6 +2592,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func endPinchSession(keepPanningIfSingleFinger: Bool) {
+        defer { handleViewportGeometryChangedIfNeeded() }
         lastPinchTouchCount = 0
 
         // Rebase simultaneous pan gesture if 1 finger remains down -> zero teleport
@@ -2831,6 +2832,7 @@ final class MetalInkCanvasUIView: UIView {
             requestRedraw()
 
         case .ended, .cancelled, .failed:
+            defer { handleViewportGeometryChangedIfNeeded() }
             let wasFallbackPinching = isPanFallbackPinching
             isPanning = false
             isPanFallbackPinching = false
@@ -3737,6 +3739,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
+        defer { handleViewportGeometryChangedIfNeeded() }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
