@@ -92,15 +92,27 @@ final class MetalInkCanvasUIView: UIView {
     private var isPinching: Bool = false
     private var isBenchmarkActive: Bool = false
 
-    private enum CameraPhysicsMode: Equatable {
+    private enum AxisMotion: Equatable {
         case idle
-        case decelerating(vx: CGFloat, vy: CGFloat)
-        case springing(
-            targetZoom: CGFloat,
-            targetOffset: CGPoint,
-            zoomVel: CGFloat,
-            offsetVel: CGPoint
-        )
+        case decelerating(velocity: CGFloat)
+        case springing(target: CGFloat, velocity: CGFloat, omega: CGFloat)
+    }
+
+    private enum ZoomMotion: Equatable {
+        case idle
+        case springing(target: CGFloat, velocity: CGFloat)
+    }
+
+    private enum PanAxisLock: Equatable {
+        case undecided
+        case vertical
+        case horizontal
+        case free
+    }
+
+    private struct PanPositionSample {
+        let timestamp: CFTimeInterval
+        let position: CGPoint
     }
 
     private struct OffsetBounds {
@@ -109,21 +121,51 @@ final class MetalInkCanvasUIView: UIView {
         let minY: CGFloat
         let maxY: CGFloat
 
+        var canScrollX: Bool { (maxX - minX) > 1.0 }
+        var canScrollY: Bool { (maxY - minY) > 1.0 }
+
         func clamp(_ p: CGPoint) -> CGPoint {
             CGPoint(x: min(max(p.x, minX), maxX), y: min(max(p.y, minY), maxY))
         }
 
+        func clampX(_ x: CGFloat) -> CGFloat {
+            min(max(x, minX), maxX)
+        }
+
+        func clampY(_ y: CGFloat) -> CGFloat {
+            min(max(y, minY), maxY)
+        }
+
+        func isXOutOfBounds(_ x: CGFloat, tolerance: CGFloat = 0.25) -> Bool {
+            x < minX - tolerance || x > maxX + tolerance
+        }
+
+        func isYOutOfBounds(_ y: CGFloat, tolerance: CGFloat = 0.25) -> Bool {
+            y < minY - tolerance || y > maxY + tolerance
+        }
+
         func isOutOfBounds(_ p: CGPoint, tolerance: CGFloat = 0.25) -> Bool {
-            p.x < minX - tolerance || p.x > maxX + tolerance ||
-                p.y < minY - tolerance || p.y > maxY + tolerance
+            isXOutOfBounds(p.x, tolerance: tolerance) || isYOutOfBounds(p.y, tolerance: tolerance)
         }
     }
 
-    private var cameraPhysicsMode: CameraPhysicsMode = .idle
+    // Apple UIScrollView.DecelerationRate.normal = 0.998 per millisecond -> exact analytical decay constant.
+    private static let scrollDecelK: CGFloat = -1000.0 * log(0.998)
+    private static let maxPanVelocity: CGFloat = 6000.0
+    private static let edgeBounceOmega: CGFloat = 18.0
+    private static let settleSpringOmega: CGFloat = 21.0
+
+    private var xMotion: AxisMotion = .idle
+    private var yMotion: AxisMotion = .idle
+    private var zoomMotion: ZoomMotion = .idle
     private var lastPhysicsTimestamp: CFTimeInterval = 0
 
+    private var isCameraPhysicsActive: Bool {
+        xMotion != .idle || yMotion != .idle || zoomMotion != .idle
+    }
+
     private var isUserInteracting: Bool {
-        activeStylusTouch != nil || isPanning || isPinching || cameraPhysicsMode != .idle
+        activeStylusTouch != nil || isPanning || isPinching || isCameraPhysicsActive
     }
 
     // Optional live benchmark hooks (nil during normal writing)
@@ -149,6 +191,11 @@ final class MetalInkCanvasUIView: UIView {
     private var pinchCentroidVelocity: CGPoint = .zero
     private var lastPinchTouchCount: Int = 0
     private var lastPanTouchCount: Int = 0
+    private var panAxisLock: PanAxisLock = .undecided
+    private var panAccumDelta: CGPoint = .zero
+    private var panPerpAccum: CGFloat = 0
+    private var panEffectiveAccum: CGPoint = .zero
+    private var panVelocitySamples: [PanPositionSample] = []
     private var wasOutsideDetentBand: Bool = true
     private var lastSyncedZoomPercent: Int = 100
 
@@ -209,6 +256,7 @@ final class MetalInkCanvasUIView: UIView {
         predictedScratch.reserveCapacity(16)
         estimatedScratch.reserveCapacity(32)
         scribbleSnapshotVertices.reserveCapacity(512)
+        panVelocitySamples.reserveCapacity(16)
 
         configureMetalLayer()
         configureGestures()
@@ -358,24 +406,25 @@ final class MetalInkCanvasUIView: UIView {
     func fitToWidth(animated: Bool = true, focusViewPoint: CGPoint? = nil) {
         guard bounds.width > 10, bounds.height > 10 else { return }
         let usable = usableViewportRect()
-        let metrics = computeFitMetrics(for: usable)
+        let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
         fitPageZoom = metrics.fitPage
         fitWidthZoom = metrics.fitWidth
 
         let targetZoom = min(max(fitWidthZoom, minAllowedZoom), maxAllowedZoom)
+        let scaledW = CGFloat(currentPage.widthPoints) * targetZoom
+        let scaledH = CGFloat(currentPage.heightPoints) * targetZoom
+        let flushX = (bounds.width - scaledW) * 0.5
         let targetOffset: CGPoint
         if let focus = focusViewPoint {
             let pagePt = camera.screenToPage(focus)
             let raw = CGPoint(
-                x: usable.minX + (usable.width - CGFloat(currentPage.widthPoints) * targetZoom) * 0.5,
+                x: flushX,
                 y: focus.y - pagePt.y * targetZoom
             )
             targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
         } else {
-            let scaledW = CGFloat(currentPage.widthPoints) * targetZoom
-            let scaledH = CGFloat(currentPage.heightPoints) * targetZoom
             let raw = CGPoint(
-                x: usable.minX + (usable.width - scaledW) * 0.5,
+                x: flushX,
                 y: scaledH <= usable.height ? usable.minY + (usable.height - scaledH) * 0.5 : usable.minY
             )
             targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
@@ -427,12 +476,16 @@ final class MetalInkCanvasUIView: UIView {
         return CGRect(x: left, y: top, width: w, height: h)
     }
 
-    private func computeFitMetrics(for usable: CGRect) -> (fitPage: CGFloat, fitWidth: CGFloat) {
+    private func computeFitMetrics(
+        for usable: CGRect,
+        viewportWidth: CGFloat? = nil
+    ) -> (fitPage: CGFloat, fitWidth: CGFloat) {
         let pageW = CGFloat(max(currentPage.widthPoints, 100))
         let pageH = CGFloat(max(currentPage.heightPoints, 100))
-        let fw = usable.width / pageW
-        let fh = usable.height / pageH
-        return (min(fw, fh), fw)
+        let fullW = max(viewportWidth ?? bounds.width, usable.width)
+        let fitPage = min(usable.width / pageW, usable.height / pageH)
+        let fitWidth = fullW / pageW
+        return (fitPage, fitWidth)
     }
 
     private func centeredOffset(for zoom: CGFloat, in usable: CGRect) -> CGPoint {
@@ -447,7 +500,7 @@ final class MetalInkCanvasUIView: UIView {
     private func fitPageToViewport(animated: Bool = false) {
         guard bounds.width > 10, bounds.height > 10 else { return }
         let usable = usableViewportRect()
-        let metrics = computeFitMetrics(for: usable)
+        let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
         fitPageZoom = metrics.fitPage
         fitWidthZoom = metrics.fitWidth
         let targetZoom = fitPageZoom
@@ -461,25 +514,35 @@ final class MetalInkCanvasUIView: UIView {
         animated: Bool,
         initialOffsetVelocity: CGPoint = .zero
     ) {
+        let zoomNeedsAnim = abs(camera.zoom - targetZoom) > 0.001
+        let xNeedsAnim = abs(camera.offset.x - targetOffset.x) > 0.25 || abs(initialOffsetVelocity.x) > 12.0
+        let yNeedsAnim = abs(camera.offset.y - targetOffset.y) > 0.25 || abs(initialOffsetVelocity.y) > 12.0
         let shouldAnimate = animated && !UIAccessibility.isReduceMotionEnabled &&
-            (abs(camera.zoom - targetZoom) > 0.001 ||
-                hypot(camera.offset.x - targetOffset.x, camera.offset.y - targetOffset.y) > 0.5)
+            (zoomNeedsAnim || xNeedsAnim || yNeedsAnim)
 
         if shouldAnimate {
-            if abs(camera.zoom - targetZoom) > 0.001 {
+            if zoomNeedsAnim {
                 lockedTileZoom = lockedTileZoom ?? camera.zoom
                 store?.isZoomInteracting = true
+                zoomMotion = .springing(target: targetZoom, velocity: 0)
+            } else {
+                camera.zoom = targetZoom
+                zoomMotion = .idle
             }
-            cameraPhysicsMode = .springing(
-                targetZoom: targetZoom,
-                targetOffset: targetOffset,
-                zoomVel: 0,
-                offsetVel: initialOffsetVelocity
-            )
-            lastPhysicsTimestamp = CACurrentMediaTime()
+            xMotion = xNeedsAnim
+                ? .springing(target: targetOffset.x, velocity: initialOffsetVelocity.x, omega: Self.settleSpringOmega)
+                : .idle
+            if !xNeedsAnim { camera.offset.x = targetOffset.x }
+            yMotion = yNeedsAnim
+                ? .springing(target: targetOffset.y, velocity: initialOffsetVelocity.y, omega: Self.settleSpringOmega)
+                : .idle
+            if !yNeedsAnim { camera.offset.y = targetOffset.y }
+            lastPhysicsTimestamp = 0
             requestRedraw()
         } else {
-            cameraPhysicsMode = .idle
+            xMotion = .idle
+            yMotion = .idle
+            zoomMotion = .idle
             lockedTileZoom = nil
             camera.zoom = targetZoom
             camera.offset = targetOffset
@@ -523,21 +586,34 @@ final class MetalInkCanvasUIView: UIView {
             dockEdge: lastDockEdge
         )
         let oldFitPageZoom = fitPageZoom
-        let wasAtFit = abs(camera.zoom - oldFitPageZoom) < max(0.02 * oldFitPageZoom, 0.015)
+        let oldFitWidthZoom = fitWidthZoom
+        let wasAtFitPage = abs(camera.zoom - oldFitPageZoom) < max(0.02 * oldFitPageZoom, 0.015)
+        let wasAtFitWidth = !wasAtFitPage &&
+            abs(camera.zoom - oldFitWidthZoom) < max(0.02 * oldFitWidthZoom, 0.015)
 
         recordViewportGeometry()
 
         let newUsable = usableViewportRect()
-        let newMetrics = computeFitMetrics(for: newUsable)
+        let newMetrics = computeFitMetrics(for: newUsable, viewportWidth: bounds.width)
         fitPageZoom = newMetrics.fitPage
         fitWidthZoom = newMetrics.fitWidth
 
         stopCameraPhysics()
         lockedTileZoom = nil
 
-        if wasAtFit {
+        if wasAtFitPage {
             camera.zoom = fitPageZoom
             camera.offset = centeredOffset(for: fitPageZoom, in: newUsable)
+        } else if wasAtFitWidth {
+            let oldCenter = CGPoint(x: oldUsable.midX, y: oldUsable.midY)
+            let centerPage = camera.screenToPage(oldCenter)
+            camera.zoom = min(max(fitWidthZoom, minAllowedZoom), maxAllowedZoom)
+            let scaledW = CGFloat(currentPage.widthPoints) * camera.zoom
+            let anchored = CGPoint(
+                x: (bounds.width - scaledW) * 0.5,
+                y: newUsable.midY - centerPage.y * camera.zoom
+            )
+            camera.offset = clampedOffsetRange(for: camera.zoom).clamp(anchored)
         } else {
             let oldCenter = CGPoint(x: oldUsable.midX, y: oldUsable.midY)
             let centerPage = camera.screenToPage(oldCenter)
@@ -560,8 +636,11 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func stopCameraPhysics() {
-        guard cameraPhysicsMode != .idle else { return }
-        cameraPhysicsMode = .idle
+        guard isCameraPhysicsActive else { return }
+        xMotion = .idle
+        yMotion = .idle
+        zoomMotion = .idle
+        lastPhysicsTimestamp = 0
         if lockedTileZoom != nil && !isPinching {
             lockedTileZoom = nil
             requestRedraw()
@@ -598,6 +677,7 @@ final class MetalInkCanvasUIView: UIView {
 
     private func clampedOffsetRange(for zoom: CGFloat) -> OffsetBounds {
         let u = usableViewportRect()
+        let vw = max(bounds.width, 1)
         let scaledW = CGFloat(currentPage.widthPoints) * zoom
         let scaledH = CGFloat(currentPage.heightPoints) * zoom
 
@@ -607,9 +687,14 @@ final class MetalInkCanvasUIView: UIView {
             let cx = u.minX + (u.width - scaledW) * 0.5
             minX = cx
             maxX = cx
+        } else if scaledW <= vw + 0.5 {
+            // Fit Width (and near-Fit-Width): page borders stay flush/centered against iPad edges with zero horizontal wobble.
+            let cx = (vw - scaledW) * 0.5
+            minX = cx
+            maxX = cx
         } else {
-            minX = u.maxX - scaledW
-            maxX = u.minX
+            minX = vw - scaledW
+            maxX = 0
         }
 
         let minY: CGFloat
@@ -680,97 +765,140 @@ final class MetalInkCanvasUIView: UIView {
         velocity = (velocity - omega * c * dt) * expTerm
     }
 
-    private func stepCameraPhysics(now: CFTimeInterval) {
-        guard cameraPhysicsMode != .idle else { return }
-        let dt: CGFloat = lastPhysicsTimestamp > 0
-            ? CGFloat(min(max(now - lastPhysicsTimestamp, 1.0 / 240.0), 1.0 / 30.0))
-            : (1.0 / 120.0)
-        lastPhysicsTimestamp = now
-
-        switch cameraPhysicsMode {
-        case .idle:
-            break
-
-        case .decelerating(var vx, var vy):
-            let decay = pow(0.996, dt * 1000.0)
-            camera.offset.x += vx * dt
-            camera.offset.y += vy * dt
-            vx *= decay
-            vy *= decay
-
-            let range = clampedOffsetRange(for: camera.zoom)
-            if range.isOutOfBounds(camera.offset) {
-                cameraPhysicsMode = .springing(
-                    targetZoom: camera.zoom,
-                    targetOffset: range.clamp(camera.offset),
-                    zoomVel: 0,
-                    offsetVel: CGPoint(x: vx * 0.65, y: vy * 0.65)
-                )
-            } else if hypot(vx, vy) < 12.0 {
-                cameraPhysicsMode = .idle
-                finishCameraSettle()
-            } else {
-                cameraPhysicsMode = .decelerating(vx: vx, vy: vy)
+    private static func initialAxisMotion(
+        position: CGFloat,
+        velocity: CGFloat,
+        minBound: CGFloat,
+        maxBound: CGFloat
+    ) -> AxisMotion {
+        let tol: CGFloat = 0.25
+        if position < minBound - tol {
+            // If flicking strongly inward enough to clear the boundary, let momentum glide into the page.
+            if velocity > 80.0 && (maxBound - minBound) > 1.0 &&
+                (position + velocity / scrollDecelK) > minBound
+            {
+                return .decelerating(velocity: velocity)
             }
-            if bridge.lassoSelectedCount() > 0 {
-                notifyLassoBounds()
-            }
-            needsRender = true
-
-        case .springing(let targetZoom, let targetOffset, var zoomVel, var offsetVel):
-            let omega: CGFloat = 22.0
-            let zoomActive = abs(camera.zoom - targetZoom) > 0.0005 || abs(zoomVel) > 0.005
-            if zoomActive {
-                Self.stepCriticallyDampedSpring(
-                    value: &camera.zoom,
-                    velocity: &zoomVel,
-                    target: targetZoom,
-                    omega: omega,
-                    dt: dt
-                )
-                syncZoomToStore(quantizedOnly: true)
-            } else {
-                camera.zoom = targetZoom
-                zoomVel = 0
-            }
-
-            Self.stepCriticallyDampedSpring(
-                value: &camera.offset.x,
-                velocity: &offsetVel.x,
-                target: targetOffset.x,
-                omega: omega,
-                dt: dt
-            )
-            Self.stepCriticallyDampedSpring(
-                value: &camera.offset.y,
-                velocity: &offsetVel.y,
-                target: targetOffset.y,
-                omega: omega,
-                dt: dt
-            )
-
-            let zoomSettled = abs(camera.zoom - targetZoom) < 0.0008 && abs(zoomVel) < 0.01
-            let offsetSettled = hypot(camera.offset.x - targetOffset.x, camera.offset.y - targetOffset.y) < 0.25 &&
-                hypot(offsetVel.x, offsetVel.y) < 12.0
-
-            if zoomSettled && offsetSettled {
-                camera.zoom = targetZoom
-                camera.offset = targetOffset
-                cameraPhysicsMode = .idle
-                finishCameraSettle()
-            } else {
-                cameraPhysicsMode = .springing(
-                    targetZoom: targetZoom,
-                    targetOffset: targetOffset,
-                    zoomVel: zoomVel,
-                    offsetVel: offsetVel
-                )
-            }
-            if bridge.lassoSelectedCount() > 0 {
-                notifyLassoBounds()
-            }
-            needsRender = true
+            let vHand = max(min(velocity * 0.50, 2200), -2200)
+            return .springing(target: minBound, velocity: vHand, omega: edgeBounceOmega)
         }
+        if position > maxBound + tol {
+            if velocity < -80.0 && (maxBound - minBound) > 1.0 &&
+                (position + velocity / scrollDecelK) < maxBound
+            {
+                return .decelerating(velocity: velocity)
+            }
+            let vHand = max(min(velocity * 0.50, 2200), -2200)
+            return .springing(target: maxBound, velocity: vHand, omega: edgeBounceOmega)
+        }
+        if abs(velocity) > 25.0 && (maxBound - minBound) > 1.0 {
+            return .decelerating(velocity: velocity)
+        }
+        return .idle
+    }
+
+    private static func stepAxisMotion(
+        motion: AxisMotion,
+        position: inout CGFloat,
+        minBound: CGFloat,
+        maxBound: CGFloat,
+        dt: CGFloat
+    ) -> AxisMotion {
+        switch motion {
+        case .idle:
+            return .idle
+
+        case .decelerating(var velocity):
+            let decay = exp(-scrollDecelK * dt)
+            let step = velocity * (1.0 - decay) / scrollDecelK
+            position += step
+            velocity *= decay
+
+            if position < minBound && velocity <= 0 {
+                let vImpact = max(velocity * 0.48, -2200)
+                return .springing(target: minBound, velocity: vImpact, omega: edgeBounceOmega)
+            }
+            if position > maxBound && velocity >= 0 {
+                let vImpact = min(velocity * 0.48, 2200)
+                return .springing(target: maxBound, velocity: vImpact, omega: edgeBounceOmega)
+            }
+            if abs(velocity) < 8.0 {
+                if position < minBound - 0.25 {
+                    return .springing(target: minBound, velocity: 0, omega: edgeBounceOmega)
+                }
+                if position > maxBound + 0.25 {
+                    return .springing(target: maxBound, velocity: 0, omega: edgeBounceOmega)
+                }
+                return .idle
+            }
+            return .decelerating(velocity: velocity)
+
+        case .springing(let target, var velocity, let omega):
+            stepCriticallyDampedSpring(
+                value: &position,
+                velocity: &velocity,
+                target: target,
+                omega: omega,
+                dt: dt
+            )
+            if abs(position - target) < 0.2 && abs(velocity) < 8.0 {
+                position = target
+                return .idle
+            }
+            return .springing(target: target, velocity: velocity, omega: omega)
+        }
+    }
+
+    private func stepCameraPhysics(targetTimestamp: CFTimeInterval, frameDuration: CFTimeInterval) {
+        guard isCameraPhysicsActive else { return }
+        let rawDt: CFTimeInterval = if lastPhysicsTimestamp > 0 {
+            targetTimestamp - lastPhysicsTimestamp
+        } else {
+            frameDuration > 0 ? frameDuration : (1.0 / 120.0)
+        }
+        let dt = CGFloat(min(max(rawDt, 1.0 / 240.0), 1.0 / 30.0))
+        lastPhysicsTimestamp = targetTimestamp
+
+        if case .springing(let targetZoom, var zoomVel) = zoomMotion {
+            Self.stepCriticallyDampedSpring(
+                value: &camera.zoom,
+                velocity: &zoomVel,
+                target: targetZoom,
+                omega: Self.settleSpringOmega,
+                dt: dt
+            )
+            syncZoomToStore(quantizedOnly: true)
+            if abs(camera.zoom - targetZoom) < 0.0008 && abs(zoomVel) < 0.01 {
+                camera.zoom = targetZoom
+                zoomMotion = .idle
+            } else {
+                zoomMotion = .springing(target: targetZoom, velocity: zoomVel)
+            }
+        }
+
+        let range = clampedOffsetRange(for: camera.zoom)
+        xMotion = Self.stepAxisMotion(
+            motion: xMotion,
+            position: &camera.offset.x,
+            minBound: range.minX,
+            maxBound: range.maxX,
+            dt: dt
+        )
+        yMotion = Self.stepAxisMotion(
+            motion: yMotion,
+            position: &camera.offset.y,
+            minBound: range.minY,
+            maxBound: range.maxY,
+            dt: dt
+        )
+
+        if !isCameraPhysicsActive {
+            finishCameraSettle()
+        }
+        if bridge.lassoSelectedCount() > 0 {
+            notifyLassoBounds()
+        }
+        needsRender = true
     }
 
     func handleDisplayLink(_ link: CADisplayLink) {
@@ -785,8 +913,11 @@ final class MetalInkCanvasUIView: UIView {
             needsRender = true
         }
 
-        // Step 120Hz pan momentum & rubber-band / zoom spring physics
-        stepCameraPhysics(now: now)
+        // Step 120Hz independent X/Y scroll momentum & spring physics using exact VSync presentation timestamps.
+        let frameDur = link.targetTimestamp > link.timestamp
+            ? (link.targetTimestamp - link.timestamp)
+            : link.duration
+        stepCameraPhysics(targetTimestamp: link.targetTimestamp, frameDuration: frameDur)
 
         // Prune finished dissolve animations
         let hadDissolves = !dissolvingGroups.isEmpty
@@ -823,6 +954,7 @@ final class MetalInkCanvasUIView: UIView {
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
+            allowTilePrefetch: !isStrokeActive && !isPinching,
             benchmarkFrameId: benchmarkFrameId
         )
         let metrics = renderer.render(into: metalLayer, state: state)
@@ -909,6 +1041,89 @@ final class MetalInkCanvasUIView: UIView {
         addInteraction(interaction)
     }
 
+    private func resolvePanAxisLock(range: OffsetBounds) {
+        guard panAxisLock == .undecided else { return }
+        let ax = abs(panAccumDelta.x)
+        let ay = abs(panAccumDelta.y)
+        let dist = hypot(ax, ay)
+        guard dist >= 5.0 else { return }
+
+        if !range.canScrollX && range.canScrollY {
+            // Flush Fit Width / non-horizontally-scrollable zoom: strongly prefer pure vertical scrolling
+            // so the page borders remain rock-steady against the iPad bezels.
+            panAxisLock = (ax > ay * 2.2) ? .horizontal : .vertical
+        } else if !range.canScrollY && range.canScrollX {
+            panAxisLock = (ay > ax * 2.2) ? .vertical : .horizontal
+        } else if !range.canScrollX && !range.canScrollY {
+            panAxisLock = (ay >= ax) ? .vertical : .horizontal
+        } else {
+            // Both axes scrollable (zoomed in past Fit Width): generous vertical (~34.5°) and horizontal (~32°)
+            // directional lock cones so downward reading/scrolling stays dead-straight, while deliberate diagonals stay free.
+            if ay >= ax * 1.45 {
+                panAxisLock = .vertical
+            } else if ax >= ay * 1.60 {
+                panAxisLock = .horizontal
+            } else {
+                panAxisLock = .free
+            }
+        }
+    }
+
+    private func recordPanSample(timestamp: CFTimeInterval, effectiveDelta: CGPoint) {
+        panEffectiveAccum.x += effectiveDelta.x
+        panEffectiveAccum.y += effectiveDelta.y
+        panVelocitySamples.append(PanPositionSample(timestamp: timestamp, position: panEffectiveAccum))
+        let cutoff = timestamp - 0.095
+        while panVelocitySamples.count > 2, let first = panVelocitySamples.first, first.timestamp < cutoff {
+            panVelocitySamples.removeFirst()
+        }
+    }
+
+    private func estimatePanReleaseVelocity(now: CFTimeInterval, fallback: CGPoint) -> CGPoint {
+        var vx: CGFloat = 0
+        var vy: CGFloat = 0
+
+        if let last = panVelocitySamples.last {
+            // If finger paused > 65ms before lifting, treat as deliberate stop (zero coast).
+            if (now - last.timestamp) <= 0.065 {
+                let targetWindowStart = last.timestamp - 0.055
+                var anchor = panVelocitySamples[0]
+                for sample in panVelocitySamples {
+                    if sample.timestamp <= targetWindowStart {
+                        anchor = sample
+                    } else {
+                        break
+                    }
+                }
+                let dt = last.timestamp - anchor.timestamp
+                if dt >= 0.008 {
+                    vx = (last.position.x - anchor.position.x) / CGFloat(dt)
+                    vy = (last.position.y - anchor.position.y) / CGFloat(dt)
+                } else {
+                    vx = fallback.x
+                    vy = fallback.y
+                }
+            }
+        } else {
+            vx = fallback.x
+            vy = fallback.y
+        }
+
+        switch panAxisLock {
+        case .vertical:
+            vx = 0
+        case .horizontal:
+            vy = 0
+        case .free, .undecided:
+            break
+        }
+
+        return CGPoint(
+            x: min(max(vx, -Self.maxPanVelocity), Self.maxPanVelocity),
+            y: min(max(vy, -Self.maxPanVelocity), Self.maxPanVelocity)
+        )
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         // When finger drawing is toggled ON, require 2 fingers for panning so 1 finger can draw
         if toolSettings.drawWithFinger && recognizer.numberOfTouches < 2 && recognizer.state == .began {
@@ -920,9 +1135,18 @@ final class MetalInkCanvasUIView: UIView {
         case .began:
             isPanning = true
             lastPanTouchCount = recognizer.numberOfTouches
+            let initial = recognizer.translation(in: self)
+            recognizer.setTranslation(.zero, in: self)
+            panAxisLock = .undecided
+            panAccumDelta = initial
+            panPerpAccum = 0
+            panEffectiveAccum = .zero
+            panVelocitySamples.removeAll(keepingCapacity: true)
+            panVelocitySamples.append(PanPositionSample(timestamp: CACurrentMediaTime(), position: .zero))
             if !isPinching {
                 stopCameraPhysics()
                 rawCameraOffset = camera.offset
+                resolvePanAxisLock(range: clampedOffsetRange(for: camera.zoom))
             }
             store?.dismissPopoverIfNeeded()
 
@@ -940,14 +1164,63 @@ final class MetalInkCanvasUIView: UIView {
                 lastPanTouchCount = touchCount
                 recognizer.setTranslation(.zero, in: self)
                 rawCameraOffset = camera.offset
+                panAxisLock = .undecided
+                panAccumDelta = .zero
+                panPerpAccum = 0
+                panEffectiveAccum = .zero
+                panVelocitySamples.removeAll(keepingCapacity: true)
+                panVelocitySamples.append(PanPositionSample(timestamp: CACurrentMediaTime(), position: .zero))
                 return
             }
 
             let delta = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
-            rawCameraOffset.x += delta.x
-            rawCameraOffset.y += delta.y
             let range = clampedOffsetRange(for: camera.zoom)
+
+            if panAxisLock == .undecided {
+                panAccumDelta.x += delta.x
+                panAccumDelta.y += delta.y
+                resolvePanAxisLock(range: range)
+            } else if panAxisLock == .vertical && range.canScrollX {
+                // Deliberate sideways pull (>42pt perpendicular) breaks vertical lock smoothly without jumping.
+                if abs(delta.x) > abs(delta.y) * 1.35 {
+                    panPerpAccum += delta.x
+                    if abs(panPerpAccum) > 42.0 {
+                        panAxisLock = .free
+                        panPerpAccum = 0
+                    }
+                } else {
+                    panPerpAccum *= 0.85
+                }
+            } else if panAxisLock == .horizontal && range.canScrollY {
+                if abs(delta.y) > abs(delta.x) * 1.35 {
+                    panPerpAccum += delta.y
+                    if abs(panPerpAccum) > 42.0 {
+                        panAxisLock = .free
+                        panPerpAccum = 0
+                    }
+                } else {
+                    panPerpAccum *= 0.85
+                }
+            }
+
+            let effectiveDelta: CGPoint = switch panAxisLock {
+            case .vertical:
+                CGPoint(x: 0, y: delta.y)
+            case .horizontal:
+                CGPoint(x: delta.x, y: 0)
+            case .free:
+                delta
+            case .undecided:
+                // Hold tiny sub-5pt jitter strictly along dominant axis until lock resolves.
+                abs(panAccumDelta.y) >= abs(panAccumDelta.x)
+                    ? CGPoint(x: 0, y: delta.y)
+                    : CGPoint(x: delta.x, y: 0)
+            }
+
+            recordPanSample(timestamp: CACurrentMediaTime(), effectiveDelta: effectiveDelta)
+            rawCameraOffset.x += effectiveDelta.x
+            rawCameraOffset.y += effectiveDelta.y
             camera.offset = rubberBandOffset(rawCameraOffset, in: range)
             if bridge.lassoSelectedCount() > 0 {
                 notifyLassoBounds()
@@ -958,20 +1231,26 @@ final class MetalInkCanvasUIView: UIView {
             isPanning = false
             lastPanTouchCount = 0
             if !isPinching {
-                let rawVel = recognizer.velocity(in: self)
-                let vx = min(max(rawVel.x, -4500), 4500)
-                let vy = min(max(rawVel.y, -4500), 4500)
+                let now = CACurrentMediaTime()
+                let vel = estimatePanReleaseVelocity(now: now, fallback: recognizer.velocity(in: self))
                 let range = clampedOffsetRange(for: camera.zoom)
-                if range.isOutOfBounds(camera.offset) {
-                    animateOrApplyCamera(
-                        targetZoom: camera.zoom,
-                        targetOffset: range.clamp(camera.offset),
-                        animated: true,
-                        initialOffsetVelocity: CGPoint(x: vx * 0.65, y: vy * 0.65)
-                    )
-                } else if hypot(vx, vy) > 35 {
-                    cameraPhysicsMode = .decelerating(vx: vx, vy: vy)
-                    lastPhysicsTimestamp = CACurrentMediaTime()
+
+                xMotion = Self.initialAxisMotion(
+                    position: camera.offset.x,
+                    velocity: vel.x,
+                    minBound: range.minX,
+                    maxBound: range.maxX
+                )
+                yMotion = Self.initialAxisMotion(
+                    position: camera.offset.y,
+                    velocity: vel.y,
+                    minBound: range.minY,
+                    maxBound: range.maxY
+                )
+                zoomMotion = .idle
+
+                if isCameraPhysicsActive {
+                    lastPhysicsTimestamp = 0
                     requestRedraw()
                 } else {
                     rawCameraOffset = camera.offset
@@ -980,6 +1259,10 @@ final class MetalInkCanvasUIView: UIView {
             } else {
                 requestRedraw()
             }
+            panAxisLock = .undecided
+            panAccumDelta = .zero
+            panPerpAccum = 0
+            panVelocitySamples.removeAll(keepingCapacity: true)
 
         default:
             break
@@ -1121,8 +1404,20 @@ final class MetalInkCanvasUIView: UIView {
                 let vx = min(max(recentVel.x, -3500), 3500)
                 let vy = min(max(recentVel.y, -3500), 3500)
                 if !isPanning && hypot(vx, vy) > 40 {
-                    cameraPhysicsMode = .decelerating(vx: vx, vy: vy)
-                    lastPhysicsTimestamp = CACurrentMediaTime()
+                    xMotion = Self.initialAxisMotion(
+                        position: camera.offset.x,
+                        velocity: vx,
+                        minBound: range.minX,
+                        maxBound: range.maxX
+                    )
+                    yMotion = Self.initialAxisMotion(
+                        position: camera.offset.y,
+                        velocity: vy,
+                        minBound: range.minY,
+                        maxBound: range.maxY
+                    )
+                    zoomMotion = .idle
+                    lastPhysicsTimestamp = 0
                     store?.isZoomInteracting = false
                     syncZoomToStore(quantizedOnly: false)
                 } else {
@@ -1228,7 +1523,7 @@ final class MetalInkCanvasUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         // Instant interruption: any touch (Pencil or finger) halts coasting/springing immediately
-        if cameraPhysicsMode != .idle {
+        if isCameraPhysicsActive {
             stopCameraPhysics()
         }
 
@@ -1377,13 +1672,31 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activeStylusTouch, touches.contains(touch) else { return }
-        finishActiveStroke(cancelled: false, touch: touch, event: event)
+        if let touch = activeStylusTouch, touches.contains(touch) {
+            finishActiveStroke(cancelled: false, touch: touch, event: event)
+            return
+        }
+        recoverOutOfBoundsIfIdle()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activeStylusTouch, touches.contains(touch) else { return }
-        finishActiveStroke(cancelled: true, touch: touch, event: event)
+        if let touch = activeStylusTouch, touches.contains(touch) {
+            finishActiveStroke(cancelled: true, touch: touch, event: event)
+            return
+        }
+        recoverOutOfBoundsIfIdle()
+    }
+
+    private func recoverOutOfBoundsIfIdle() {
+        guard !isPanning, !isPinching, activeStylusTouch == nil, !isCameraPhysicsActive else { return }
+        let range = clampedOffsetRange(for: camera.zoom)
+        if range.isOutOfBounds(camera.offset) {
+            animateOrApplyCamera(
+                targetZoom: camera.zoom,
+                targetOffset: range.clamp(camera.offset),
+                animated: true
+            )
+        }
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {

@@ -41,13 +41,14 @@ private final class NotificationToken {
     }
 }
 
-/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (36 MB max; ~36 tiles = ~9.4M px,
-/// >1.6x full 12.9" screen). Evicts stale zoom-bucket tiles immediately on LOD change,
-/// evicts LRU tiles at budget, and purges cleanly on `UIApplication.didReceiveMemoryWarningNotification`.
+/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (96 MB max; ~96 tiles = ~25M px,
+/// holds a full supersampled Fit-Width or zoomed page without thrashing during pan). Evicts stale
+/// zoom-bucket tiles immediately on LOD change, evicts LRU tiles at budget, and purges cleanly
+/// on `UIApplication.didReceiveMemoryWarningNotification`.
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 36 * 1024 * 1024 // 36 MB cap
+    static let maxMemoryBytes: Int = 96 * 1024 * 1024 // 96 MB cap
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
     private let device: MTLDevice
@@ -73,19 +74,24 @@ final class TileCache {
         self.memoryWarningToken = NotificationToken(observer)
     }
 
-    /// Quantize zoom into logarithmic LOD buckets (changes whenever zoom shifts by ~1.5x).
+    /// Quantize zoom into logarithmic LOD buckets using `ceil` at 1.25x steps so tile density
+    /// is ALWAYS 1.00x..1.25x native Retina pixels (zero blurry upscaling of committed ink!).
     /// Returns `(bucketIndex, tileWorldSizeInPagePoints)`.
     static func lodBucket(for zoom: CGFloat, screenScale: CGFloat) -> (bucket: Int, tileWorldPoints: CGFloat) {
-        let effectiveScale = max(zoom * screenScale, 0.5)
-        // Step every ~1.5x zoom so zooming stays sharp without thrashing tile re-renders
-        let bucket = Int(floor(log(Double(effectiveScale)) / log(1.5)))
-        let bucketScale = pow(1.5, Double(bucket))
+        let effectiveScale = max(zoom * screenScale, 1.0)
+        let bucket = Int(ceil(log(Double(effectiveScale)) / log(1.25)))
+        let bucketScale = pow(1.25, Double(bucket))
         let tileWorldPoints = CGFloat(tilePixelSize) / CGFloat(bucketScale)
         return (bucket, tileWorldPoints)
     }
 
     func beginFrame() {
         frameCounter &+= 1
+    }
+
+    func isCachedAndClean(for key: TileKey) -> Bool {
+        guard let existing = tiles[key] else { return false }
+        return !existing.isDirty
     }
 
     func tile(for key: TileKey, pageRect: CGRect) -> CachedTile? {

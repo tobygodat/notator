@@ -2,8 +2,8 @@ use crate::types::StrokePoint;
 
 /// Default fixed arc-length resampling interval in canvas points (~0.75 pt).
 pub const DEFAULT_RESAMPLE_STEP_PT: f32 = 0.75;
-/// Tightest curvature-adaptive step on sharp bends / rapid pressure changes.
-pub const ADAPTIVE_MIN_STEP_PT: f32 = 0.75;
+/// Tightest curvature-adaptive step on sharp bends / small cursive loops / rapid pressure changes.
+pub const ADAPTIVE_MIN_STEP_PT: f32 = 0.45;
 /// Widest curvature-adaptive step on straight / gentle curve segments.
 pub const ADAPTIVE_MAX_STEP_PT: f32 = 2.4;
 /// Minimum Euclidean distance between consecutive deduplicated control points.

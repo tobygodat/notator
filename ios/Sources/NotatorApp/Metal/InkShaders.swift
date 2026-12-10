@@ -276,7 +276,7 @@ final class InkShaderLibrary {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return caches.appendingPathComponent("notator_shaders_v2.metallib")
+        return caches.appendingPathComponent("notator_shaders_v3.metallib")
     }
 
     private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
@@ -416,7 +416,7 @@ final class InkShaderLibrary {
             return color;
         }
 
-        float aa = max(0.55 / max(u.pixelsPerPoint, 0.25), 0.12);
+        float aa = max(0.55 / max(u.pixelsPerPoint, 0.25), 0.04);
         float lineHalf = max(0.36, 0.5 / max(u.pixelsPerPoint, 0.5));
         float sp = u.spacing;
 
@@ -511,9 +511,10 @@ final class InkShaderLibrary {
     fragment float4 ink_stroke_frag(InkVertOut in [[stage_in]],
                                     constant InkPassUniforms& u [[buffer(1)]]) {
         // edgeDist carries rib core half_width (pt); uv.y spans [-1, +1] across core + 0.75pt AA feather.
-        // Screen-space derivative fwidth keeps strokes razor sharp at 50%..500% zoom with zero MSAA.
+        // Isotropic screen-space gradient keeps diagonal & curved handwriting crisp (~1.1px AA) at all zooms.
         float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
-        float aa = max(fwidth(sd) * 0.85, 0.004);
+        float grad = length(float2(dfdx(sd), dfdy(sd)));
+        float aa = max(grad * 0.55, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();
@@ -550,7 +551,8 @@ final class InkShaderLibrary {
     fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
                                      constant InkPassUniforms& u [[buffer(1)]]) {
         float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
-        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float grad = length(float2(dfdx(sd), dfdy(sd)));
+        float aa = max(grad * 0.60, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();
@@ -563,7 +565,8 @@ final class InkShaderLibrary {
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {
         float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
-        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float grad = length(float2(dfdx(sd), dfdy(sd)));
+        float aa = max(grad * 0.60, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();

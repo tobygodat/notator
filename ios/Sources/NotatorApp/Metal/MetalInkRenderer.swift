@@ -191,6 +191,7 @@ final class MetalInkRenderer {
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
         var lockedTileZoom: CGFloat? = nil
+        var allowTilePrefetch: Bool = false
         var benchmarkFrameId: Int = -1
     }
 
@@ -272,6 +273,55 @@ final class MetalInkRenderer {
                         dirtyCount += 1
                     }
                     visibleTilesScratch.append(tile)
+                }
+            }
+
+            // On clean frames (0 visible dirty tiles) outside active strokes/pinches, opportunistically
+            // pre-warm up to 2 adjacent offscreen tiles so incoming scroll rows never hitch at 120Hz.
+            if dirtyCount == 0 && state.allowTilePrefetch {
+                let pageMaxTX = Int(floor(max(pageBounds.maxX - 0.001, 0) / tileWorldPts))
+                let pageMaxTY = Int(floor(max(pageBounds.maxY - 0.001, 0) / tileWorldPts))
+                let prefMinTX = max(0, minTX - 1)
+                let prefMaxTX = min(pageMaxTX, maxTX + 1)
+                let prefMinTY = max(0, minTY - 1)
+                let prefMaxTY = min(pageMaxTY, maxTY + 1)
+                var prefetched = 0
+
+                prefetchLoop: for ty in prefMinTY...prefMaxTY {
+                    for tx in prefMinTX...prefMaxTX {
+                        if tx >= minTX && tx <= maxTX && ty >= minTY && ty <= maxTY {
+                            continue
+                        }
+                        let key = TileKey(
+                            pageId: state.page.id,
+                            tileX: tx,
+                            tileY: ty,
+                            lodBucket: lodBucket
+                        )
+                        if tileCache.isCachedAndClean(for: key) {
+                            continue
+                        }
+                        let tileRect = CGRect(
+                            x: CGFloat(tx) * tileWorldPts,
+                            y: CGFloat(ty) * tileWorldPts,
+                            width: tileWorldPts,
+                            height: tileWorldPts
+                        )
+                        if let tile = tileCache.tile(for: key, pageRect: tileRect), tile.isDirty {
+                            rasterizeTile(
+                                tile,
+                                commandBuffer: commandBuffer,
+                                page: state.page,
+                                bridge: state.bridge,
+                                arena: &arena
+                            )
+                            tile.isDirty = false
+                            prefetched += 1
+                            if prefetched >= 2 {
+                                break prefetchLoop
+                            }
+                        }
+                    }
                 }
             }
         }
