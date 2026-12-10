@@ -690,6 +690,8 @@ impl IncrementalTessellator {
         for v in &self.vertices {
             bounds.include_point(v.x, v.y);
         }
+        // Release Vec doubling slack once on pen-lift commit (never on the 240Hz hot path).
+        self.vertices.shrink_to_fit();
         TessellatedStroke {
             vertices: self.vertices,
             bounds,

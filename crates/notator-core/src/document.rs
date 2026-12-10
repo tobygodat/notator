@@ -188,7 +188,12 @@ impl PageDocument {
         encode_page_strokes(&stored)
     }
 
+    const MAX_UNDO_DEPTH: usize = 100;
+
     fn push_undo(&mut self, cmd: UndoCommand) {
+        if self.undo_stack.len() >= Self::MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(cmd);
         self.redo_stack.clear();
         self.dirty = true;
@@ -468,6 +473,26 @@ impl NotatorEngine {
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
         self.scribble_highlight_vertices.clear();
+        // Shrink oversized scratch buffers on page switch / close so dense pages
+        // never pin multi-MB transient buffers forever.
+        self.query_scratch_vertices.clear();
+        if self.query_scratch_vertices.capacity() > 16_384 {
+            self.query_scratch_vertices.shrink_to(16_384);
+        }
+        self.thumb_scratch_vertices.clear();
+        if self.thumb_scratch_vertices.capacity() > 4_096 {
+            self.thumb_scratch_vertices.shrink_to(4_096);
+        }
+        self.hover_scratch_vertices.clear();
+        if self.hover_scratch_vertices.capacity() > 4_096 {
+            self.hover_scratch_vertices.shrink_to(4_096);
+        }
+        if self.scribble_highlight_vertices.capacity() > 4_096 {
+            self.scribble_highlight_vertices.shrink_to(4_096);
+        }
+        if self.predicted_vertices.capacity() > 1_024 {
+            self.predicted_vertices.shrink_to(1_024);
+        }
     }
 
     // ---- Brush & 240Hz Ink Pipeline ----
@@ -993,7 +1018,9 @@ impl NotatorEngine {
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
         let finalized = active.tess.finalize_into_committed();
-        let committed = CommittedStroke::from_tessellated(id, active.style, active.points, finalized);
+        let mut points = active.points;
+        points.shrink_to_fit();
+        let committed = CommittedStroke::from_tessellated(id, active.style, points, finalized);
         let dirty = active_bounds.union(committed.bounds).union(pred_dirty);
         page.push_stroke(committed.clone());
         page.push_undo(UndoCommand::AddStroke(committed));
@@ -2051,5 +2078,57 @@ mod tests {
             (pred_start_hw - active_tip_hw).abs() < 1e-4,
             "predicted start half_width ({pred_start_hw}) diverged from active tip ({active_tip_hw})"
         );
+    }
+
+    #[test]
+    fn undo_depth_is_bounded_and_scratch_buffers_shrink_on_reopen() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook(
+                "MemoryCap",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+
+        for idx in 0..120 {
+            let y = 20.0 + (idx % 40) as f32 * 10.0;
+            engine.stroke_begin(NotatorInputSample {
+                x: 20.0,
+                y,
+                timestamp: idx as f64,
+                force: 0.5,
+                ..Default::default()
+            });
+            let pts: Vec<NotatorInputSample> = (1..=8)
+                .map(|j| NotatorInputSample {
+                    x: 20.0 + j as f32 * 25.0,
+                    y,
+                    timestamp: idx as f64 + j as f64 / 240.0,
+                    force: 0.5,
+                    ..Default::default()
+                })
+                .collect();
+            engine.stroke_append(&pts);
+            engine.stroke_end();
+        }
+
+        // Undo stack is capped at MAX_UNDO_DEPTH (100) even after 120 strokes.
+        let mut undo_count = 0;
+        while engine.can_undo() {
+            engine.undo();
+            undo_count += 1;
+        }
+        assert_eq!(undo_count, PageDocument::MAX_UNDO_DEPTH);
+        assert_eq!(engine.page_stroke_count(), 20);
+
+        // Grow query_scratch_vertices past 16_384 then reopen -> shrinks cleanly.
+        engine.query_scratch_vertices.reserve(40_000);
+        assert!(engine.query_scratch_vertices.capacity() >= 40_000);
+        engine.save_active_page().unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        assert!(engine.query_scratch_vertices.capacity() <= 16_384);
     }
 }

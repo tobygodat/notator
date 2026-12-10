@@ -13,8 +13,8 @@ final class PageThumbnailCache {
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
-        cache.countLimit = 64
-        cache.totalCostLimit = 24 * 1024 * 1024 // 24 MB cap
+        cache.countLimit = 32
+        cache.totalCostLimit = 12 * 1024 * 1024 // 12 MB cap
         memoryObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,

@@ -166,6 +166,8 @@ final class MetalInkCanvasUIView: UIView {
         ml.pixelFormat = .bgra8Unorm
         ml.framebufferOnly = true
         ml.presentsWithTransaction = false
+        // Keep 3 drawables so scanout overlap never stalls `nextDrawable()`, while
+        // `MetalInkRenderer.maxFramesInFlight = 2` caps in-flight queue depth to 2 frames.
         ml.maximumDrawableCount = 3
         ml.contentsScale = UIScreen.main.scale
     }
@@ -328,6 +330,7 @@ final class MetalInkCanvasUIView: UIView {
         let shouldStayAwake = needsRender || isUserInteracting || isBenchmarkActive || animatingDissolve || hoverState.isVisible
         if !shouldStayAwake {
             link.isPaused = true
+            renderer?.trimIdleMemory()
         }
     }
 
@@ -347,7 +350,6 @@ final class MetalInkCanvasUIView: UIView {
             hoverState: hoverState,
             toolSettings: toolSettings,
             currentTime: now,
-            targetPresentationInterval: 1.0 / 120.0,
             benchmarkFrameId: benchmarkFrameId
         )
         let metrics = renderer.render(into: metalLayer, state: state)

@@ -17,15 +17,18 @@ import simd
 final class MetalInkRenderer {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "MetalInkRenderer")
 
-    private static let maxFramesInFlight = 3
+    private static let maxFramesInFlight = 2
+    nonisolated private static let defaultArenaBytes = 256 * 1024
+    nonisolated private static let maxRetainedArenaBytes = 1024 * 1024
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let shaders: InkShaderLibrary
     let tileCache: TileCache
 
-    // Triple-buffered per-frame linear bump arena so every draw call in flight reads an
-    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races).
+    // Double-buffered per-frame linear bump arena so every draw call in flight reads an
+    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races)
+    // while keeping queue depth <= 2 frames (eliminating 3-frame CAMetalLayer FIFO stall).
     private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
     private var frameRingIndex: Int = 0
     private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
@@ -50,10 +53,21 @@ final class MetalInkRenderer {
     var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
     var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
-    /// Per-frame linear bump allocator over a single shared MTLBuffer slot.
+    /// Per-frame linear bump allocator over a bounded reusable MTLBuffer slot (`<= 1 MB`).
+    /// Burst frames (e.g. full-page dirty tile rasterization) spill into transient overflow chunks
+    /// freed automatically on GPU completion instead of pinning multi-MB buffers forever.
     private struct FrameVertexArena {
-        var buffer: MTLBuffer?
+        var reusableBuffer: MTLBuffer?
+        private var activeBuffer: MTLBuffer?
+        private var usingReusableBuffer: Bool = true
         var offset: Int = 0
+        var totalBytesWritten: Int = 0
+
+        init(reusableBuffer: MTLBuffer?) {
+            self.reusableBuffer = reusableBuffer
+            self.activeBuffer = reusableBuffer
+            self.usingReusableBuffer = true
+        }
 
         mutating func write(
             bytes: UnsafeRawPointer,
@@ -62,22 +76,56 @@ final class MetalInkRenderer {
         ) -> (MTLBuffer, Int)? {
             guard count > 0 else { return nil }
             let alignedOffset = (offset + 15) & ~15
-            if let existing = buffer, alignedOffset + count <= existing.length {
+            if let existing = activeBuffer, alignedOffset + count <= existing.length {
                 existing.contents().advanced(by: alignedOffset).copyMemory(from: bytes, byteCount: count)
                 offset = alignedOffset + count
+                totalBytesWritten += count
                 return (existing, alignedOffset)
             }
-            // Grow into a new MTLBuffer; earlier draw calls in this command buffer remain
-            // backed by the previous MTLBuffer (retained by MTLRenderCommandEncoder until commit).
-            let currentLen = buffer?.length ?? 0
-            let nextLen = max(count, max(currentLen * 2, 256 * 1024))
-            guard let newBuf = device.makeBuffer(length: nextLen, options: .storageModeShared) else {
+
+            // Earlier draw calls in this command buffer remain backed by the previous
+            // MTLBuffer (retained by MTLRenderCommandEncoder until commandBuffer finishes).
+            let reusableLen = reusableBuffer?.length ?? 0
+            if usingReusableBuffer &&
+                reusableLen < MetalInkRenderer.maxRetainedArenaBytes &&
+                count <= MetalInkRenderer.maxRetainedArenaBytes
+            {
+                let grownLen = min(
+                    max(count, max(reusableLen * 2, MetalInkRenderer.defaultArenaBytes)),
+                    MetalInkRenderer.maxRetainedArenaBytes
+                )
+                guard let newBuf = device.makeBuffer(length: grownLen, options: .storageModeShared) else {
+                    return nil
+                }
+                newBuf.contents().copyMemory(from: bytes, byteCount: count)
+                reusableBuffer = newBuf
+                activeBuffer = newBuf
+                offset = count
+                totalBytesWritten += count
+                return (newBuf, 0)
+            }
+
+            // Transient burst overflow chunk: never doubles exponentially and never replaces `reusableBuffer`.
+            let overflowLen = max(count, MetalInkRenderer.maxRetainedArenaBytes)
+            guard let overflowBuf = device.makeBuffer(length: overflowLen, options: .storageModeShared) else {
                 return nil
             }
-            newBuf.contents().copyMemory(from: bytes, byteCount: count)
-            buffer = newBuf
+            overflowBuf.contents().copyMemory(from: bytes, byteCount: count)
+            activeBuffer = overflowBuf
+            usingReusableBuffer = false
             offset = count
-            return (newBuf, 0)
+            totalBytesWritten += count
+            return (overflowBuf, 0)
+        }
+
+        func nextReusableBuffer(device: MTLDevice) -> MTLBuffer? {
+            guard let buf = reusableBuffer else { return nil }
+            if buf.length > MetalInkRenderer.maxRetainedArenaBytes {
+                return totalBytesWritten <= MetalInkRenderer.defaultArenaBytes
+                    ? device.makeBuffer(length: MetalInkRenderer.defaultArenaBytes, options: .storageModeShared)
+                    : nil
+            }
+            return buf
         }
     }
 
@@ -111,9 +159,23 @@ final class MetalInkRenderer {
             self.highlighterAccumTexture = hlTex
             self.visibleTilesScratch.reserveCapacity(32)
             self.lassoPointsScratch.reserveCapacity(128)
+            self.tileCache.onMemoryWarning = { [weak self] in
+                self?.trimIdleMemory()
+            }
         } catch {
             Self.logger.error("Failed to compile Notator Metal shaders: \(error.localizedDescription, privacy: .public)")
             return nil
+        }
+    }
+
+    /// Shrinks any retained arena buffer larger than `defaultArenaBytes` (256 KB) when idle
+    /// or under memory pressure. Safe while GPU work finishes because command buffers retain
+    /// their bound `MTLBuffer`s independently until completion.
+    func trimIdleMemory() {
+        for i in 0..<frameArenas.count {
+            if let buf = frameArenas[i], buf.length > Self.defaultArenaBytes {
+                frameArenas[i] = nil
+            }
         }
     }
 
@@ -128,7 +190,6 @@ final class MetalInkRenderer {
         var hoverState: PencilHoverState
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
-        var targetPresentationInterval: CFTimeInterval = 1.0 / 120.0
         var benchmarkFrameId: Int = -1
     }
 
@@ -144,10 +205,10 @@ final class MetalInkRenderer {
         inFlightSemaphore.wait()
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
-        var arena = FrameVertexArena(buffer: frameArenas[ringSlot])
+        var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot])
         var committed = false
         defer {
-            frameArenas[ringSlot] = arena.buffer
+            frameArenas[ringSlot] = arena.nextReusableBuffer(device: device)
             if !committed {
                 inFlightSemaphore.signal()
             }
@@ -171,6 +232,7 @@ final class MetalInkRenderer {
             for: state.camera.zoom,
             screenScale: state.contentScale
         )
+        tileCache.pruneOtherLodBuckets(for: state.page.id, keeping: lodBucket)
 
         let tileStart = CACurrentMediaTime()
         visibleTilesScratch.removeAll(keepingCapacity: true)
@@ -422,16 +484,9 @@ final class MetalInkRenderer {
         #endif
 
         committed = true
-        #if !targetEnvironment(simulator)
-        let minDuration = state.targetPresentationInterval
-        if minDuration > 0 {
-            commandBuffer.present(drawable, afterMinimumDuration: minDuration)
-        } else {
-            commandBuffer.present(drawable)
-        }
-        #else
+        // Present immediately on the very next VSync instead of queueing drawables behind
+        // `afterMinimumDuration`, eliminating the 3-frame CAMetalLayer FIFO stall.
         commandBuffer.present(drawable)
-        #endif
         commandBuffer.commit()
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics

@@ -204,6 +204,7 @@ final class InkBenchmarkRunner {
     private var previousNotebookId: String?
     private var previousPageIndex: Int = 0
     private var benchmarkNotebookId: String?
+    private var benchmarkPageId: String?
     private var previousToolSettings: ToolSettings?
 
     // Live run state (zero-alloc hot loop)
@@ -232,6 +233,7 @@ final class InkBenchmarkRunner {
         case idle
         case warmup
         case running
+        case interIterationReset
         case finishing
     }
 
@@ -295,6 +297,12 @@ final class InkBenchmarkRunner {
 
         onProgress(0, totalIterations, "Seeding 200 dense strokes…")
         seedDensePage(bridge: store.bridge)
+        if let benchPageId = store.activePage?.id {
+            benchmarkPageId = benchPageId
+            // Re-open the persisted 200-stroke page so seeding does not keep 200 undo entries resident.
+            _ = store.bridge.openPage(id: benchPageId)
+            store.syncBrush()
+        }
         canvasView.invalidateAllTiles()
 
         // Pre-allocate zero-alloc buffers for the full run
@@ -440,8 +448,45 @@ final class InkBenchmarkRunner {
             if warmupRemaining <= 0 {
                 phase = .running
                 prevLinkTimestamp = link.timestamp
-                onProgress?(1, totalIterations, "Iteration 1 / \(totalIterations) · Drawing")
+                onProgress?(
+                    currentIteration + 1,
+                    totalIterations,
+                    "Iteration \(currentIteration + 1) / \(totalIterations) · Drawing"
+                )
             }
+            return nil
+
+        case .interIterationReset:
+            // Reset page back to the clean 200-stroke baseline between iterations so strokes and
+            // undo history do not accumulate across iterations.
+            var resetDirty = NotatorRect(min_x: 0, min_y: 0, max_x: -1, max_y: -1)
+            for _ in 0..<activeStrokePlan.count {
+                let d = bridge.undo()
+                if !d.isEmpty {
+                    if resetDirty.isEmpty {
+                        resetDirty = d
+                    } else {
+                        resetDirty = NotatorRect(
+                            min_x: min(resetDirty.min_x, d.min_x),
+                            min_y: min(resetDirty.min_y, d.min_y),
+                            max_x: max(resetDirty.max_x, d.max_x),
+                            max_y: max(resetDirty.max_y, d.max_y)
+                        )
+                    }
+                }
+            }
+            _ = bridge.saveActivePage()
+            if let benchPageId = benchmarkPageId {
+                _ = bridge.openPage(id: benchPageId)
+                store.syncBrush()
+            }
+            pendingEstimations.removeAll(keepingCapacity: true)
+            if !resetDirty.isEmpty {
+                canvasView.invalidateDirtyRect(resetDirty)
+            }
+            buildIterationPlan(iteration: currentIteration)
+            phase = .warmup
+            warmupRemaining = 4
             return nil
 
         case .running:
@@ -578,12 +623,9 @@ final class InkBenchmarkRunner {
                         }
                         return frameId
                     } else {
-                        buildIterationPlan(iteration: currentIteration)
-                        onProgress?(
-                            currentIteration + 1,
-                            totalIterations,
-                            "Iteration \(currentIteration + 1) / \(totalIterations) · Drawing"
-                        )
+                        samplesBuffer.append(sample)
+                        phase = .interIterationReset
+                        return frameId
                     }
                 }
             }
@@ -725,6 +767,16 @@ final class InkBenchmarkRunner {
         store?.renderer?.onFrameGPUCompleted = nil
         store?.renderer?.onFramePresented = nil
         collector = nil
+        samplesBuffer.removeAll(keepingCapacity: false)
+        pendingEstimations.removeAll(keepingCapacity: false)
+        activeStrokePlan.removeAll(keepingCapacity: false)
+        batchScratch.removeAll(keepingCapacity: false)
+        estScratch.removeAll(keepingCapacity: false)
+        predScratch.removeAll(keepingCapacity: false)
+
+        if let benchPageId = benchmarkPageId {
+            PageThumbnailCache.shared.invalidate(pageId: benchPageId)
+        }
 
         if let store {
             if let prevSettings = previousToolSettings {
@@ -739,8 +791,10 @@ final class InkBenchmarkRunner {
                     store.selectPage(at: previousPageIndex)
                 }
             }
+            store.renderer?.trimIdleMemory()
         }
         benchmarkNotebookId = nil
+        benchmarkPageId = nil
         previousNotebookId = nil
         previousToolSettings = nil
     }
