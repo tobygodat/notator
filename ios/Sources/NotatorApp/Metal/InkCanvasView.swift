@@ -2705,23 +2705,22 @@ final class MetalInkCanvasUIView: UIView {
             store?.dismissPopoverIfNeeded()
 
         case .changed:
-            if isPinching {
+            let touchCount = recognizer.numberOfTouches
+            if isPinching && (touchCount != 1 || toolSettings.drawWithFinger) {
                 // Unified 2-finger pinch owns centroid translation while pinching
                 if isPanFallbackPinching {
                     isPanFallbackPinching = false
                 }
                 recognizer.setTranslation(.zero, in: self)
-                lastPanTouchCount = recognizer.numberOfTouches
                 resetPullToAddIndicator()
+                lastPanTouchCount = touchCount
                 return
             }
 
             // Rebase baseline whenever finger count changes mid-gesture -> zero finger-lift teleport!
-            let touchCount = recognizer.numberOfTouches
             if touchCount != lastPanTouchCount {
-                let wasFallbackPinching = isPanFallbackPinching
+                let wasPinching = isAnyPinching
                 isPanFallbackPinching = false
-                lastPanTouchCount = touchCount
                 recognizer.setTranslation(.zero, in: self)
                 rawCameraOffset = camera.offset
                 panAxisLock = .undecided
@@ -2737,10 +2736,12 @@ final class MetalInkCanvasUIView: UIView {
                     pinchCentroidVelocity = .zero
                 } else {
                     panTwoFingerStartDistance = 0
-                    if wasFallbackPinching {
+                    if wasPinching {
+                        isPinching = false
                         endPinchSession(keepPanningIfSingleFinger: touchCount == 1)
                     }
                 }
+                lastPanTouchCount = touchCount
                 return
             }
 
@@ -2946,7 +2947,8 @@ final class MetalInkCanvasUIView: UIView {
         case .ended, .cancelled, .failed:
             guard isPinching else { return }
             isPinching = false
-            endPinchSession(keepPanningIfSingleFinger: false)
+            let continuingPan = isPanning && panGesture.numberOfTouches == 1 && !toolSettings.drawWithFinger
+            endPinchSession(keepPanningIfSingleFinger: continuingPan)
 
         default:
             break
