@@ -57,3 +57,13 @@ On Linux, Metal shaders compile at first launch via `MTLDevice.makeLibrary(sourc
 
 - **iPad Simulator**: Build and launch from macOS (or a linked Mac over Tailscale) because Linux does not ship an iPadOS simulator.
 - **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install, or upload to TestFlight via `xtool` without UDID registration.
+
+## TestFlight
+
+On macOS, install XcodeGen (`brew install xcodegen`) and add the Apple Distribution identity and the App Store provisioning profile for `com.tobygodat.notator` to Xcode. Run the release script with the next available build number:
+
+```bash
+./scripts/build-testflight.sh 2
+```
+
+The script prints the path to the signed IPA under `ios/build/testflight/`. Set `DEVELOPMENT_TEAM` or `PROVISIONING_PROFILE_SPECIFIER` to use different signing settings. Upload the IPA to the Notator by Toby app record using Transporter or `xcrun altool`, then add the processed build to the Toby internal testing group in App Store Connect.
