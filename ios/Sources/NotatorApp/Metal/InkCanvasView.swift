@@ -2347,6 +2347,8 @@ final class MetalInkCanvasUIView: UIView {
         singleFingerDoubleTap.delegate = self
         addGestureRecognizer(singleFingerDoubleTap)
 
+        singleFingerWakeTap.require(toFail: singleFingerDoubleTap)
+
         // 120Hz Apple Pencil hover preview
         hoverGesture = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
         addGestureRecognizer(hoverGesture)
@@ -2354,16 +2356,21 @@ final class MetalInkCanvasUIView: UIView {
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === singleFingerDoubleTap {
-            guard !toolSettings.drawWithFinger,
-                  activeStylusTouch == nil,
-                  bridge.lassoSelectedCount() == 0,
-                  (store?.activePopover ?? ActiveCanvasPopover.none) == ActiveCanvasPopover.none,
-                  !(store?.isChromeAutoFaded ?? false),
-                  !(store?.focusMode ?? false)
-            else { return false }
-            return true
+            return shouldAcceptDoubleTap()
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    private func shouldAcceptDoubleTap() -> Bool {
+        guard !toolSettings.drawWithFinger,
+              activeStylusTouch == nil,
+              rulerTouches.isEmpty,
+              bridge.lassoSelectedCount() == 0
+        else { return false }
+        if let store, store.activePopover != .none || store.isSqueezePaletteVisible {
+            return false
+        }
+        return true
     }
 
     private func configurePencilInteraction() {
@@ -2947,9 +2954,17 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handleSingleFingerDoubleTap(_ recognizer: UITapGestureRecognizer) {
-        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
+        guard shouldAcceptDoubleTap(), bounds.width > 10, bounds.height > 10 else { return }
+        let usable = usableViewportRect()
+        let metrics = computeFitMetrics(for: usable)
+        fitPageZoom = metrics.fitPage
+        fitWidthZoom = metrics.fitWidth
+        let fitOffset = centeredOffset(for: fitPageZoom, in: usable)
+        let offsetDrift = hypot(camera.offset.x - fitOffset.x, camera.offset.y - fitOffset.y)
         let rel = camera.zoom / max(fitPageZoom, 0.01)
-        if abs(rel - 1.0) > 0.04 {
+        softImpact.impactOccurred(intensity: 0.5)
+
+        if abs(rel - 1.0) > 0.04 || offsetDrift > 8.0 {
             resetZoomToFit(animated: true)
         } else if fitWidthZoom > fitPageZoom * 1.12 {
             fitToWidth(animated: true, focusViewPoint: recognizer.location(in: self))
@@ -3408,6 +3423,8 @@ final class MetalInkCanvasUIView: UIView {
             panGesture.isEnabled = true
             pinchGesture.isEnabled = false
             pinchGesture.isEnabled = true
+            singleFingerDoubleTap.isEnabled = false
+            singleFingerDoubleTap.isEnabled = true
         }
 
         let viewPt = touch.location(in: self)
@@ -3971,6 +3988,10 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
 
         // Never allow finger gestures while an Apple Pencil stroke is actively drawing
         if activeStylusTouch != nil {
+            return false
+        }
+
+        if gestureRecognizer === singleFingerDoubleTap && !shouldAcceptDoubleTap() {
             return false
         }
 

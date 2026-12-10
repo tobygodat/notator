@@ -182,7 +182,7 @@ Single horizontal row (vertical when snapped to Left or Right):
 | Barrel roll (Pencil Pro) | Continuously rotates Fountain Pen nib angle and Highlighter chisel orientation with zero latency. |
 | Scribble-to-Erase | Rapid back-and-forth scribble over existing ink highlights intersected strokes in a muted terracotta wash (`#D97757` at 35%). On lift, strokes dissolve over `140ms` ease-out with a soft haptic tap and commit as one atomic Undo step. The scribble stroke never enters history. Toggleable in the overflow menu. |
 | Hold-to-Snap shapes | Holding the nib still for `350ms` at stroke end morphs lines, arrows, circles, ellipses, rectangles, and triangles into clean geometry with a light haptic tick. Keep dragging before lift to scale or rotate. |
-| Touch gestures | 1-finger pan scrolls the page when Pencil is paired. 2-finger pinch zooms from `50%` to `500%` with a magnetic detent and soft haptic at `100%` fit-width. 2-finger tap triggers Undo. 3-finger tap triggers Redo (shows a subtle whisper toast only when the top pill is hidden). |
+| Touch gestures | 1-finger pan scrolls the page when Pencil is paired. 1-finger double-tap fits the page to the viewport, or zooms in when the page already fits. 2-finger pinch zooms from `50%` to `500%` with a magnetic detent and soft haptic at `100%` fit-width. 2-finger tap triggers Undo. 3-finger tap triggers Redo (shows a subtle whisper toast only when the top pill is hidden). |
 
 ### Rules
 
