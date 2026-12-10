@@ -4,7 +4,9 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::codec::{StoredStroke, decode_page_strokes, encode_page_strokes};
-use crate::filter::{StrokeFilter, patch_estimated_point};
+use crate::filter::{
+    StrokeFilter, patch_estimated_point, smooth_committed_points, trim_endpoint_hooks,
+};
 use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
 use crate::shape::{SnappedShape, adjust_snapped_shape, fit_shape};
 use crate::spatial::{
@@ -98,6 +100,7 @@ enum UndoCommand {
 
 struct ActiveInkStroke {
     style: StrokeStyle,
+    smoothing: f32,
     filter: StrokeFilter,
     points: Vec<StrokePoint>,
     tess: IncrementalTessellator,
@@ -512,7 +515,8 @@ impl NotatorEngine {
             }
             _ => {
                 let style = StrokeStyle::from(self.brush);
-                let mut filter = StrokeFilter::new(self.brush.smoothing);
+                let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
+                let mut filter = StrokeFilter::new(smoothing);
                 let pt = filter.filter_sample(sample);
                 let mut points = Vec::with_capacity(64);
                 points.push(pt);
@@ -521,6 +525,7 @@ impl NotatorEngine {
                 let dirty = tess.bounds();
                 self.active_ink = Some(ActiveInkStroke {
                     style,
+                    smoothing,
                     filter,
                     points,
                     tess,
@@ -986,14 +991,33 @@ impl NotatorEngine {
             };
         }
 
-        // Normal stroke commit: O(tail) finish taper & zero-copy move of active vertices!
+        // Normal stroke commit: suppress involuntary Apple Pencil landing/lift hooks,
+        // apply subtle corner-preserving Clean Ink polish when smoothing is enabled,
+        // and finalize into a committed stroke.
         let id = page.alloc_id();
         let snapped_kind = active
             .snapped
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
-        let finalized = active.tess.finalize_into_committed();
-        let committed = CommittedStroke::from_tessellated(id, active.style, active.points, finalized);
+        let mut points = active.points;
+        let mut needs_retess = false;
+        if snapped_kind == NotatorShapeKind::None
+            && active.style.tool.is_ink_tool()
+            && !active.style.tool.is_highlighter()
+        {
+            if trim_endpoint_hooks(&mut points) {
+                needs_retess = true;
+            }
+            if active.smoothing > 1e-3 && smooth_committed_points(&mut points, active.smoothing) {
+                needs_retess = true;
+            }
+        }
+        let finalized = if needs_retess {
+            tessellate_stroke(&points, active.style, true)
+        } else {
+            active.tess.finalize_into_committed()
+        };
+        let committed = CommittedStroke::from_tessellated(id, active.style, points, finalized);
         let dirty = active_bounds.union(committed.bounds).union(pred_dirty);
         page.push_stroke(committed.clone());
         page.push_undo(UndoCommand::AddStroke(committed));
@@ -2050,6 +2074,80 @@ mod tests {
         assert!(
             (pred_start_hw - active_tip_hw).abs() < 1e-4,
             "predicted start half_width ({pred_start_hw}) diverged from active tip ({active_tip_hw})"
+        );
+    }
+
+    #[test]
+    fn ballpoint_clean_ink_suppresses_lift_hooks_on_commit() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook(
+                "BallpointHooks",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Dotted5mm,
+            )
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Ballpoint,
+            width_pt: 2.27, // 0.8 mm default ballpoint
+            smoothing: 0.20,
+            pressure_sensitivity: 0.72,
+            tilt_sensitivity: 0.0,
+            ..Default::default()
+        });
+
+        let dt = 1.0 / 240.0;
+        engine.stroke_begin(NotatorInputSample {
+            x: 50.0,
+            y: 20.0,
+            timestamp: 0.0,
+            force: 0.35,
+            ..Default::default()
+        });
+        let mut body = Vec::new();
+        for i in 1..=22 {
+            body.push(NotatorInputSample {
+                x: 50.0,
+                y: 20.0 + i as f32 * 1.1,
+                timestamp: i as f64 * dt,
+                force: 0.38,
+                ..Default::default()
+            });
+        }
+        // Apple Pencil lift-off J-hook shooting right-up over final 12ms as force drops.
+        body.push(NotatorInputSample {
+            x: 51.0,
+            y: 43.8,
+            timestamp: 23.0 * dt,
+            force: 0.14,
+            ..Default::default()
+        });
+        body.push(NotatorInputSample {
+            x: 53.6,
+            y: 41.2,
+            timestamp: 24.0 * dt,
+            force: 0.02,
+            ..Default::default()
+        });
+        for chunk in body.chunks(2) {
+            engine.stroke_append(chunk);
+        }
+        let end_res = engine.stroke_end();
+        assert_eq!(end_res.committed_changed, 1);
+
+        let verts = engine.query_rect_vertices(
+            NotatorRect::new(0.0, 0.0, 200.0, 200.0),
+            NotatorRenderPass::Ink,
+        );
+        assert!(!verts.is_empty());
+        let max_x = verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+        // Stem is at x=50, half_width ~1.1pt + AA 0.75pt => max_x should stay well under 52.5 (hook reached 53.6+1.8=55.4).
+        assert!(
+            max_x < 52.6,
+            "committed ballpoint stroke retained lift-off hook: max_x={max_x}"
         );
     }
 }

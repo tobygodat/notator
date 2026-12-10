@@ -7,7 +7,9 @@ pub const ADAPTIVE_MIN_STEP_PT: f32 = 0.75;
 /// Widest curvature-adaptive step on straight / gentle curve segments.
 pub const ADAPTIVE_MAX_STEP_PT: f32 = 2.4;
 /// Minimum Euclidean distance between consecutive deduplicated control points.
-pub const CLEAN_MIN_DIST_PT: f32 = 0.05;
+/// Suppresses sub-pixel 240Hz micro-jitter and rest-decay points that would otherwise
+/// receive equal angular weight in centripetal Catmull-Rom tangents.
+pub const CLEAN_MIN_DIST_PT: f32 = 0.45;
 
 /// A resampled point along a centripetal Catmull-Rom curve ready for brush tessellation.
 #[derive(Debug, Clone, Copy, PartialEq)]

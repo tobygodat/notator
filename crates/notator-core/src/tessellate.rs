@@ -101,11 +101,20 @@ fn evaluate_rib(
             }
         }
         NotatorToolKind::Ballpoint => {
-            // Subtle pressure response, crisp dense line, slight velocity thinning.
-            let pressure_scale = (1.0 - p_sens) + p_sens * (0.82 + 0.34 * f);
+            // Subtle pressure response, crisp dense line, slight velocity thinning & clean lift release.
+            let pressure_scale = (1.0 - p_sens) + p_sens * (0.70 + 0.44 * f.powf(0.85));
             let vel_thin = 1.0 - 0.14 * speed_norm;
-            let half_width = (base_r * pressure_scale * vel_thin).max(0.2);
-            let alpha_mod = (0.88 + 0.12 * f.min(1.0)) * style.color[3];
+            let mut taper = 1.0f32;
+            if is_finished && progress_from_end_pt < 5.0 && sample.speed_pt_per_sec > 140.0 {
+                let tail_t = (progress_from_end_pt / 5.0).clamp(0.0, 1.0);
+                let vel_k = ((sample.speed_pt_per_sec - 140.0) / 800.0).clamp(0.0, 0.38);
+                taper = 1.0 - vel_k * (1.0 - tail_t);
+            }
+            let half_width = (base_r * pressure_scale * vel_thin * taper).max(0.2);
+            // Solid dense ink at normal writing pressure so overlapping strokes/joins never darken;
+            // gentle lightness only on ultra-light grazes.
+            let light_fade = 0.86 + 0.14 * (f / 0.30).clamp(0.0, 1.0);
+            let alpha_mod = light_fade * style.color[3];
             RibProfile {
                 half_width,
                 alpha: alpha_mod.clamp(0.0, 1.0),
@@ -356,6 +365,185 @@ fn emit_semicircle_cap(
     out.len() - start_len
 }
 
+#[derive(Debug, Clone, Copy)]
+enum JointMode {
+    Smooth(f32, f32),
+    Split {
+        d_in: (f32, f32),
+        d_out: (f32, f32),
+    },
+}
+
+#[inline]
+fn segment_dir_len(s0: SplineSample, s1: SplineSample) -> ((f32, f32), f32) {
+    let dx = s1.x - s0.x;
+    let dy = s1.y - s0.y;
+    let d = (dx * dx + dy * dy).sqrt();
+    if d > 1e-4 {
+        ((dx / d, dy / d), d)
+    } else {
+        ((s0.tangent_x, s0.tangent_y), 0.0)
+    }
+}
+
+/// Classifies joint `idx` along a round-nib stroke as either `Smooth` (shared mitered normal)
+/// or `Split` (segment-aligned ribs + outer round join fan) to prevent inner-edge quad folding,
+/// bowties, and sharp spikes at letter corners and retraced stems.
+#[inline]
+fn classify_round_joint(samples: &[SplineSample], ribs: &[RibProfile], idx: usize) -> JointMode {
+    let n = samples.len();
+    if idx == 0 {
+        let (d_out, _) = segment_dir_len(samples[0], samples[1]);
+        return JointMode::Smooth(-d_out.1, d_out.0);
+    }
+    if idx + 1 >= n {
+        let (d_in, _) = segment_dir_len(samples[n - 2], samples[n - 1]);
+        return JointMode::Smooth(-d_in.1, d_in.0);
+    }
+    let (d_in, len_in) = segment_dir_len(samples[idx - 1], samples[idx]);
+    let (d_out, len_out) = segment_dir_len(samples[idx], samples[idx + 1]);
+    let dot = (d_in.0 * d_out.0 + d_in.1 * d_out.1).clamp(-1.0, 1.0);
+    let outer = ribs[idx].half_width + AA_FEATHER_PT;
+    let min_len = len_in.min(len_out);
+
+    let must_split = if dot < 0.96 {
+        true
+    } else {
+        let tan_half = ((1.0 - dot) / (1.0 + dot).max(1e-4)).max(0.0).sqrt();
+        outer * tan_half > min_len * 0.85
+    };
+    if must_split {
+        return JointMode::Split { d_in, d_out };
+    }
+
+    let tx = d_in.0 + d_out.0;
+    let ty = d_in.1 + d_out.1;
+    let td = (tx * tx + ty * ty).sqrt();
+    if td > 1e-4 {
+        JointMode::Smooth(-ty / td, tx / td)
+    } else {
+        JointMode::Split { d_in, d_out }
+    }
+}
+
+/// Emits a zero-overlap outer round-join triangle fan spanning the exterior corner angle
+/// between incoming direction `d_in` and outgoing direction `d_out`.
+fn emit_round_join(
+    out: &mut Vec<NotatorInkVertex>,
+    bounds: &mut NotatorRect,
+    sample: SplineSample,
+    rib: RibProfile,
+    color: [f32; 4],
+    d_in: (f32, f32),
+    d_out: (f32, f32),
+) {
+    let dot = (d_in.0 * d_out.0 + d_in.1 * d_out.1).clamp(-1.0, 1.0);
+    let theta = dot.acos();
+    if theta < 1e-3 {
+        return;
+    }
+    let cross = d_in.0 * d_out.1 - d_in.1 * d_out.0;
+    let n_in = (-d_in.1, d_in.0);
+    if cross.abs() < 1e-4 && dot < 0.0 {
+        let cap_rib = RibProfile {
+            axis_x: n_in.0,
+            axis_y: n_in.1,
+            ..rib
+        };
+        emit_semicircle_cap(out, bounds, sample, cap_rib, color, d_in);
+        return;
+    }
+
+    let (start_angle, sweep) = if cross > 0.0 {
+        ((-n_in.1).atan2(-n_in.0), theta)
+    } else {
+        (n_in.1.atan2(n_in.0), -theta)
+    };
+    let segments = ((theta / std::f32::consts::FRAC_PI_4).ceil() as usize).clamp(1, 6);
+    let outer_r = rib.half_width + AA_FEATHER_PT;
+    let center = make_vertex(
+        (sample.x, sample.y),
+        (sample.arc_len, 0.0),
+        color,
+        rib.alpha,
+        rib.half_width,
+        rib.grain,
+    );
+    let mut prev = None;
+    for s in 0..=segments {
+        let ang = start_angle + sweep * (s as f32 / segments as f32);
+        let v = make_vertex(
+            (sample.x + ang.cos() * outer_r, sample.y + ang.sin() * outer_r),
+            (sample.arc_len, 1.0),
+            color,
+            rib.alpha,
+            rib.half_width,
+            rib.grain,
+        );
+        if let Some(p) = prev {
+            push_tri(out, bounds, center, p, v);
+        }
+        prev = Some(v);
+    }
+}
+
+/// Emits segment `i` (`samples[i] -> samples[i+1]`) plus any round corner join at `samples[i+1]`.
+#[inline]
+fn emit_stroke_segment(
+    out: &mut Vec<NotatorInkVertex>,
+    bounds: &mut NotatorRect,
+    samples: &[SplineSample],
+    ribs: &[RibProfile],
+    i: usize,
+    style: StrokeStyle,
+) {
+    if style.tool == NotatorToolKind::Highlighter {
+        emit_ribbon_quad(
+            out,
+            bounds,
+            samples[i],
+            ribs[i],
+            samples[i + 1],
+            ribs[i + 1],
+            style.color,
+        );
+        return;
+    }
+
+    let (d_seg, _) = segment_dir_len(samples[i], samples[i + 1]);
+    let n_seg = (-d_seg.1, d_seg.0);
+
+    let j0 = classify_round_joint(samples, ribs, i);
+    let j1 = classify_round_joint(samples, ribs, i + 1);
+
+    let (ax0, ay0) = match j0 {
+        JointMode::Smooth(nx, ny) => (nx, ny),
+        JointMode::Split { .. } => n_seg,
+    };
+    let (ax1, ay1) = match j1 {
+        JointMode::Smooth(nx, ny) => (nx, ny),
+        JointMode::Split { .. } => n_seg,
+    };
+
+    let r0 = RibProfile {
+        axis_x: ax0,
+        axis_y: ay0,
+        ..ribs[i]
+    };
+    let r1 = RibProfile {
+        axis_x: ax1,
+        axis_y: ay1,
+        ..ribs[i + 1]
+    };
+    emit_ribbon_quad(out, bounds, samples[i], r0, samples[i + 1], r1, style.color);
+
+    if i + 1 < samples.len() - 1
+        && let JointMode::Split { d_in, d_out } = j1
+    {
+        emit_round_join(out, bounds, samples[i + 1], ribs[i + 1], style.color, d_in, d_out);
+    }
+}
+
 /// Persistent incremental tessellator for an active in-progress stroke.
 ///
 /// Maintains deduplicated control points, spline samples, rib profiles, and flat GPU vertices
@@ -369,9 +557,11 @@ pub(crate) struct IncrementalTessellator {
     /// For each clean segment `i` in `0..clean.len()-1`, the index in `samples` of its first
     /// emitted sample (immediately after `clean[i]`).
     seg_sample_start: Vec<usize>,
+    /// For each emitted spline segment `i` in `0..samples.len()-1`, the vertex offset in `vertices`
+    /// right before segment `i` (and its trailing join at `i+1`).
+    sample_vert_start: Vec<usize>,
     samples: Vec<SplineSample>,
     ribs: Vec<RibProfile>,
-    start_cap_verts: usize,
     vertices: Vec<NotatorInkVertex>,
     bounds: NotatorRect,
 }
@@ -383,9 +573,9 @@ impl IncrementalTessellator {
             clean: Vec::with_capacity(64),
             clean_raw_indices: Vec::with_capacity(64),
             seg_sample_start: Vec::with_capacity(64),
+            sample_vert_start: Vec::with_capacity(128),
             samples: Vec::with_capacity(128),
             ribs: Vec::with_capacity(128),
-            start_cap_verts: 0,
             vertices: Vec::with_capacity(1024),
             bounds: NotatorRect::EMPTY,
         };
@@ -483,9 +673,9 @@ impl IncrementalTessellator {
     fn rebuild_from_segment(&mut self, rebuild_seg: usize, is_finished: bool) -> NotatorRect {
         if self.clean.is_empty() {
             self.seg_sample_start.clear();
+            self.sample_vert_start.clear();
             self.samples.clear();
             self.ribs.clear();
-            self.start_cap_verts = 0;
             self.vertices.clear();
             self.bounds = NotatorRect::EMPTY;
             return NotatorRect::EMPTY;
@@ -493,10 +683,10 @@ impl IncrementalTessellator {
 
         if self.clean.len() == 1 {
             self.seg_sample_start.clear();
+            self.sample_vert_start.clear();
             self.samples.clear();
             self.ribs.clear();
             self.vertices.clear();
-            self.start_cap_verts = 0;
             self.bounds = NotatorRect::EMPTY;
 
             let s0 = make_initial_sample(&self.clean);
@@ -510,15 +700,17 @@ impl IncrementalTessellator {
         let can_incremental = !is_finished
             && rebuild_seg >= 1
             && self.samples.len() >= 2
-            && rebuild_seg < self.seg_sample_start.len();
+            && rebuild_seg < self.seg_sample_start.len()
+            && self.seg_sample_start[rebuild_seg] >= 2
+            && self.seg_sample_start[rebuild_seg] - 2 < self.sample_vert_start.len();
 
         if !can_incremental {
             // Full rebuild reusing existing Vec capacities.
             self.seg_sample_start.clear();
+            self.sample_vert_start.clear();
             self.samples.clear();
             self.ribs.clear();
             self.vertices.clear();
-            self.start_cap_verts = 0;
             self.bounds = NotatorRect::EMPTY;
 
             self.samples.push(make_initial_sample(&self.clean));
@@ -546,44 +738,56 @@ impl IncrementalTessellator {
             }
 
             if self.style.tool != NotatorToolKind::Highlighter {
-                self.start_cap_verts = emit_semicircle_cap(
+                let (d0, _) = segment_dir_len(self.samples[0], self.samples[1]);
+                let start_rib = RibProfile {
+                    axis_x: -d0.1,
+                    axis_y: d0.0,
+                    ..self.ribs[0]
+                };
+                emit_semicircle_cap(
                     &mut self.vertices,
                     &mut self.bounds,
                     self.samples[0],
-                    self.ribs[0],
+                    start_rib,
                     self.style.color,
-                    (-self.samples[0].tangent_x, -self.samples[0].tangent_y),
+                    (-d0.0, -d0.1),
                 );
             }
 
             for i in 0..self.samples.len() - 1 {
-                emit_ribbon_quad(
+                self.sample_vert_start.push(self.vertices.len());
+                emit_stroke_segment(
                     &mut self.vertices,
                     &mut self.bounds,
-                    self.samples[i],
-                    self.ribs[i],
-                    self.samples[i + 1],
-                    self.ribs[i + 1],
-                    self.style.color,
+                    &self.samples,
+                    &self.ribs,
+                    i,
+                    self.style,
                 );
             }
 
             if self.style.tool != NotatorToolKind::Highlighter {
                 let last_idx = self.samples.len() - 1;
+                let (d_end, _) = segment_dir_len(self.samples[last_idx - 1], self.samples[last_idx]);
+                let end_rib = RibProfile {
+                    axis_x: -d_end.1,
+                    axis_y: d_end.0,
+                    ..self.ribs[last_idx]
+                };
                 emit_semicircle_cap(
                     &mut self.vertices,
                     &mut self.bounds,
                     self.samples[last_idx],
-                    self.ribs[last_idx],
+                    end_rib,
                     self.style.color,
-                    (self.samples[last_idx].tangent_x, self.samples[last_idx].tangent_y),
+                    d_end,
                 );
             }
 
             return self.bounds;
         }
 
-        // Incremental tail rebuild: `samples[..sample_trunc]` and quads `0..anchor-1` stay intact.
+        // Incremental tail rebuild: `samples[..sample_trunc]` and segments `0..anchor-1` stay intact.
         let sample_trunc = self.seg_sample_start[rebuild_seg];
         debug_assert!(sample_trunc >= 2);
         let anchor = sample_trunc - 1;
@@ -592,8 +796,9 @@ impl IncrementalTessellator {
         self.seg_sample_start.truncate(rebuild_seg);
         self.samples.truncate(sample_trunc);
         self.ribs.truncate(anchor);
-        let keep_quads = anchor - 1;
-        self.vertices.truncate(self.start_cap_verts + keep_quads * 6);
+        let trunc_seg = anchor - 1;
+        self.vertices.truncate(self.sample_vert_start[trunc_seg]);
+        self.sample_vert_start.truncate(trunc_seg);
 
         for seg_idx in rebuild_seg..self.clean.len() - 1 {
             self.seg_sample_start.push(self.samples.len());
@@ -612,27 +817,33 @@ impl IncrementalTessellator {
         }
 
         let mut tail_dirty = NotatorRect::EMPTY;
-        for i in (anchor - 1)..(self.samples.len() - 1) {
-            emit_ribbon_quad(
+        for i in trunc_seg..(self.samples.len() - 1) {
+            self.sample_vert_start.push(self.vertices.len());
+            emit_stroke_segment(
                 &mut self.vertices,
                 &mut tail_dirty,
-                self.samples[i],
-                self.ribs[i],
-                self.samples[i + 1],
-                self.ribs[i + 1],
-                self.style.color,
+                &self.samples,
+                &self.ribs,
+                i,
+                self.style,
             );
         }
 
         if self.style.tool != NotatorToolKind::Highlighter {
             let last_idx = self.samples.len() - 1;
+            let (d_end, _) = segment_dir_len(self.samples[last_idx - 1], self.samples[last_idx]);
+            let end_rib = RibProfile {
+                axis_x: -d_end.1,
+                axis_y: d_end.0,
+                ..self.ribs[last_idx]
+            };
             emit_semicircle_cap(
                 &mut self.vertices,
                 &mut tail_dirty,
                 self.samples[last_idx],
-                self.ribs[last_idx],
+                end_rib,
                 self.style.color,
-                (self.samples[last_idx].tangent_x, self.samples[last_idx].tangent_y),
+                d_end,
             );
         }
 
@@ -641,17 +852,24 @@ impl IncrementalTessellator {
     }
 
     /// Finalizes the active stroke into a committed `TessellatedStroke` with `is_finished = true`
-    /// in O(tail) time (re-evaluating only the final 10pt FountainPen velocity lift taper) and
-    /// moves the vertex buffer out with zero full-stroke re-tessellation.
+    /// in O(tail) time (re-evaluating only the final velocity lift taper) and moves the vertex
+    /// buffer out with zero full-stroke re-tessellation.
     pub fn finalize_into_committed(mut self) -> TessellatedStroke {
-        if self.style.tool == NotatorToolKind::FountainPen && self.samples.len() >= 2 {
+        let taper_window = match self.style.tool {
+            NotatorToolKind::FountainPen => 10.0,
+            NotatorToolKind::Ballpoint => 5.0,
+            _ => 0.0,
+        };
+        if taper_window > 0.0 && self.samples.len() >= 2 {
             let total_len = self.samples.last().unwrap().arc_len;
             let mut taper_start = self.samples.len();
-            while taper_start > 0 && (total_len - self.samples[taper_start - 1].arc_len) < 10.0 {
+            while taper_start > 0
+                && (total_len - self.samples[taper_start - 1].arc_len) < taper_window
+            {
                 taper_start -= 1;
             }
-            if taper_start == 0 {
-                // Entire stroke is shorter than 10pt: re-emit start cap + quads + end cap cleanly.
+            if taper_start <= 1 {
+                // Entire stroke is shorter than taper window: re-emit start cap + quads + end cap cleanly.
                 self.rebuild_from_segment(0, true);
             } else if taper_start < self.samples.len() {
                 for k in taper_start..self.samples.len() {
@@ -659,28 +877,35 @@ impl IncrementalTessellator {
                     let rem = (total_len - s.arc_len).max(0.0);
                     self.ribs[k] = evaluate_rib(s, self.style, rem, true);
                 }
-                let keep_quads = taper_start - 1;
-                self.vertices.truncate(self.start_cap_verts + keep_quads * 6);
+                let trunc_seg = taper_start - 1;
+                self.vertices.truncate(self.sample_vert_start[trunc_seg]);
+                self.sample_vert_start.truncate(trunc_seg);
                 let mut dummy = NotatorRect::EMPTY;
-                for i in (taper_start - 1)..(self.samples.len() - 1) {
-                    emit_ribbon_quad(
+                for i in trunc_seg..(self.samples.len() - 1) {
+                    self.sample_vert_start.push(self.vertices.len());
+                    emit_stroke_segment(
                         &mut self.vertices,
                         &mut dummy,
-                        self.samples[i],
-                        self.ribs[i],
-                        self.samples[i + 1],
-                        self.ribs[i + 1],
-                        self.style.color,
+                        &self.samples,
+                        &self.ribs,
+                        i,
+                        self.style,
                     );
                 }
                 let last_idx = self.samples.len() - 1;
+                let (d_end, _) = segment_dir_len(self.samples[last_idx - 1], self.samples[last_idx]);
+                let end_rib = RibProfile {
+                    axis_x: -d_end.1,
+                    axis_y: d_end.0,
+                    ..self.ribs[last_idx]
+                };
                 emit_semicircle_cap(
                     &mut self.vertices,
                     &mut dummy,
                     self.samples[last_idx],
-                    self.ribs[last_idx],
+                    end_rib,
                     self.style.color,
-                    (self.samples[last_idx].tangent_x, self.samples[last_idx].tangent_y),
+                    d_end,
                 );
             }
         }
@@ -698,7 +923,7 @@ impl IncrementalTessellator {
 }
 
 /// Tessellates a full stroke (`points` + `style`) into flat GPU triangle-list `NotatorInkVertex`s
-/// using curvature-adaptive resampling and 2-triangle ribbon quads.
+/// using curvature-adaptive resampling, 2-triangle ribbon quads, and clean round corner joins.
 pub fn tessellate_stroke(
     points: &[StrokePoint],
     style: StrokeStyle,
@@ -738,38 +963,42 @@ pub fn tessellate_samples(
 
     // Start cap (round for pen/monoline/pencil; flat chisel for highlighter)
     if style.tool != NotatorToolKind::Highlighter {
+        let (d0, _) = segment_dir_len(samples[0], samples[1]);
+        let start_rib = RibProfile {
+            axis_x: -d0.1,
+            axis_y: d0.0,
+            ..ribs[0]
+        };
         emit_semicircle_cap(
             &mut vertices,
             &mut bounds,
             samples[0],
-            ribs[0],
+            start_rib,
             style.color,
-            (-samples[0].tangent_x, -samples[0].tangent_y),
+            (-d0.0, -d0.1),
         );
     }
 
     for i in 0..samples.len() - 1 {
-        emit_ribbon_quad(
-            &mut vertices,
-            &mut bounds,
-            samples[i],
-            ribs[i],
-            samples[i + 1],
-            ribs[i + 1],
-            style.color,
-        );
+        emit_stroke_segment(&mut vertices, &mut bounds, samples, &ribs, i, style);
     }
 
     // End cap
     if style.tool != NotatorToolKind::Highlighter {
         let last_idx = samples.len() - 1;
+        let (d_end, _) = segment_dir_len(samples[last_idx - 1], samples[last_idx]);
+        let end_rib = RibProfile {
+            axis_x: -d_end.1,
+            axis_y: d_end.0,
+            ..ribs[last_idx]
+        };
         emit_semicircle_cap(
             &mut vertices,
             &mut bounds,
             samples[last_idx],
-            ribs[last_idx],
+            end_rib,
             style.color,
-            (samples[last_idx].tangent_x, samples[last_idx].tangent_y),
+            d_end,
         );
     }
 
@@ -1178,5 +1407,74 @@ mod tests {
         assert!((pred_first_ri0.x - active_last_ri1.x).abs() < 1e-5);
         assert!((pred_first_ri0.y - active_last_ri1.y).abs() < 1e-5);
         assert!((pred_first_ri0.edge_dist - active_last_ri1.edge_dist).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sharp_hairpin_corners_emit_bounded_round_joins_with_incremental_parity() {
+        let style = StrokeStyle {
+            tool: NotatorToolKind::Ballpoint,
+            width_pt: 2.5,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.72,
+            tilt_sensitivity: 0.0,
+        };
+        // Hairpin retrace like handwritten 'h' / 'n' stem + sharp 'Z' turn.
+        let coords = [
+            (10.0, 0.0),
+            (10.0, 6.0),
+            (10.0, 12.0),
+            (10.0, 18.0),
+            (10.0, 22.0),
+            (10.6, 17.0),
+            (12.0, 11.0),
+            (16.0, 9.0),
+            (20.0, 12.0),
+            (20.0, 22.0),
+        ];
+        let pts: Vec<StrokePoint> = coords
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                StrokePoint::from_input(NotatorInputSample {
+                    x,
+                    y,
+                    timestamp: i as f64 / 240.0,
+                    force: 0.5,
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        let mut raw = vec![pts[0]];
+        let mut inc = IncrementalTessellator::new(style, pts[0]);
+        for &p in &pts[1..] {
+            let old_len = raw.len();
+            raw.push(p);
+            inc.append_points(&raw, old_len);
+        }
+
+        let full_active = tessellate_stroke(&raw, style, false);
+        assert_vertices_close(inc.vertices(), &full_active.vertices, "hairpin active parity");
+
+        let committed = inc.finalize_into_committed();
+        let full_committed = tessellate_stroke(&raw, style, true);
+        assert_vertices_close(
+            &committed.vertices,
+            &full_committed.vertices,
+            "hairpin finalize parity",
+        );
+
+        // No folded-quad spike may shoot past max_stroke_radius + AA_FEATHER_PT beyond the stroke's bbox.
+        let max_pad = style.width_pt * 0.75 + AA_FEATHER_PT + 0.5;
+        assert!(
+            committed.bounds.min_x >= 10.0 - max_pad,
+            "left spike beyond radius: min_x={}",
+            committed.bounds.min_x
+        );
+        assert!(
+            committed.bounds.max_y <= 22.0 + max_pad,
+            "bottom spike beyond radius: max_y={}",
+            committed.bounds.max_y
+        );
     }
 }

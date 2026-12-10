@@ -572,8 +572,18 @@ final class MetalInkCanvasUIView: UIView {
         isDraggingLassoSelection = false
         syncBrushToCore()
 
-        let sample = makeInputSample(from: touch, isPredicted: false)
-        let res = bridge.strokeBegin(sample)
+        let res: NotatorStrokeUpdateResult
+        if let coalesced = event?.coalescedTouches(for: touch), coalesced.count > 1 {
+            _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false))
+            coalescedScratch.removeAll(keepingCapacity: true)
+            for idx in 1..<coalesced.count {
+                coalescedScratch.append(makeInputSample(from: coalesced[idx], isPredicted: false))
+            }
+            res = bridge.strokeAppend(coalescedScratch)
+        } else {
+            let sample = makeInputSample(from: touch, isPredicted: false)
+            res = bridge.strokeBegin(sample)
+        }
         handleStrokeUpdate(res, viewPoint: viewPt)
         scheduleHoldToSnapCheck()
     }
