@@ -1069,7 +1069,7 @@ public final class NotatorStore {
         isWritingStripStrokeActive = false
         canvasView?.setStrokeActive(false)
         if committedChanged {
-            canvasView?.invalidateDirtyRect(dirtyRect, pageId: pageId)
+            canvasView?.commitStrokeDirtyRect(dirtyRect, canFastStamp: false, pageId: pageId)
             scheduleDebouncedPageSave()
         } else {
             canvasView?.requestRedraw()

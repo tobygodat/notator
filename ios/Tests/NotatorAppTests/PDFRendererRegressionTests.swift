@@ -497,6 +497,57 @@ final class PDFRendererRegressionTests: XCTestCase {
         return try XCTUnwrap(ready(), "PDF worker did not finish before the deadline")
     }
 
+    func testPinchZoomOutReusesVisibleTilesWithinCacheBudget() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device, tileCacheMaxBytes: 4 * TileCache.bytesPerTile)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: fixture.bridge)
+        _ = drawStroke(bridge: fixture.bridge, points: [(120, 600), (420, 600)], tStart: 1.0)
+        frame.lockedTileZoom = 4.0
+
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let nextFrame = fixture.renderer.renderOffscreen(into: target, state: frame)
+
+        XCTAssertEqual(nextFrame.dirtyTileCount, 0, "A stationary pinch frame should reuse every visible tile")
+        XCTAssertLessThan(readPixel(target, x: 300, y: 600).r, 100, "Committed ink remains visible")
+        XCTAssertGreaterThan(readPixel(target, x: 590, y: 770).r, 240, "Paper remains visible at the far edge")
+    }
+
+    func testPenLiftShowsCommittedInkInFirstFrameWhenTilesAreAlreadyDirty() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: fixture.bridge)
+        var settings = ToolSettings()
+        settings.penTip = .fineliner
+        settings.penSizePresetsMm = [2.5, 2.5, 2.5]
+        fixture.bridge.setBrush(settings.toCBrushConfig(for: .purePaper))
+
+        let points: [(Float, Float)] = [(120, 600), (200, 600), (320, 600), (420, 600)]
+        _ = drawStroke(bridge: fixture.bridge, points: points, tStart: 1.0, commit: false)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertLessThan(readPixel(target, x: 300, y: 600).r, 100, "Active ink must be visible")
+
+        // Older estimate corrections can leave several cached tiles dirty on lift.
+        fixture.renderer.tileCache.invalidatePage(paper.id)
+        let commit = fixture.bridge.strokeEnd()
+        XCTAssertEqual(commit.committed_changed, 1)
+        frame.fastStampDirtyRect = commit.dirty_rect.cgRect
+        frame.fastStampPageId = paper.id
+        let metrics = fixture.renderer.renderOffscreen(into: target, state: frame)
+
+        XCTAssertLessThan(readPixel(target, x: 300, y: 600).r, 100, "The stroke must stay visible when it commits")
+        XCTAssertTrue(metrics.hasRemainingDirtyTiles, "Unrelated tile refreshes should remain budgeted")
+    }
+
     // MARK: - Helpers
 
     private struct TestFixture {

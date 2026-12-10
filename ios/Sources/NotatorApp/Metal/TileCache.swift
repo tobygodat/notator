@@ -28,7 +28,12 @@ final class CachedTile {
     let key: TileKey
     let texture: MTLTexture
     var pageRect: CGRect
-    var isDirty: Bool = true
+    var isDirty: Bool = true {
+        didSet {
+            if !isDirty { requiresImmediateRefresh = false }
+        }
+    }
+    var requiresImmediateRefresh = false
     var hasRenderedContent: Bool = false
     var lastUsedFrame: UInt64 = 0
     let byteCost: Int
@@ -170,12 +175,15 @@ final class TileCache {
         return entry
     }
 
-    /// Marks tiles in OTHER LOD buckets intersecting `dirtyPageRect` dirty while leaving clean
-    /// tiles in `activeLodBucket` intact so a single new opaque ink stroke can be stamped directly.
-    func invalidateOtherLods(pageId: String, dirtyPageRect: CGRect, keepingLodBucket activeLodBucket: Int) {
-        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket != activeLodBucket {
-            if tile.pageRect.intersects(dirtyPageRect) {
+    /// Clean tiles at the current LOD can take a stamp. Affected dirty tiles must include the stroke
+    /// on the first frame after lift, when the active-ink overlay is gone.
+    func prepareForStrokeStamp(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) {
+        for tile in tiles.values where tile.key.pageId == pageId && tile.pageRect.intersects(dirtyPageRect) {
+            if tile.key.lodBucket != lodBucket {
                 tile.isDirty = true
+            }
+            if tile.isDirty {
+                tile.requiresImmediateRefresh = true
             }
         }
     }
@@ -193,10 +201,13 @@ final class TileCache {
     }
 
     /// Marks only tiles intersecting `dirtyPageRect` as needing re-rasterization.
-    func invalidate(pageId: String, dirtyPageRect: CGRect) {
+    func invalidate(pageId: String, dirtyPageRect: CGRect, requiresImmediateRefresh: Bool = false) {
         for (_, tile) in tiles where tile.key.pageId == pageId {
             if tile.pageRect.intersects(dirtyPageRect) {
                 tile.isDirty = true
+                if requiresImmediateRefresh {
+                    tile.requiresImmediateRefresh = true
+                }
             }
         }
     }
@@ -242,6 +253,7 @@ final class TileCache {
 
     var currentMemoryBytes: Int { totalBytes }
     var tileCount: Int { tiles.count }
+    var tileBudget: Int { memoryBudgetBytes / Self.bytesPerTile }
 
     private func evictIfNeeded(incomingBytes: Int) {
         guard totalBytes + incomingBytes > memoryBudgetBytes else { return }

@@ -399,11 +399,6 @@ final class MetalInkRenderer {
         let activePageOrigin = activeLayout.docFrame.origin
 
         let visibleDocRect = state.camera.visiblePageRect(viewSize: state.viewSize)
-        let (lodBucket, tileWorldPts) = TileCache.lodBucket(
-            for: state.lockedTileZoom ?? state.camera.zoom,
-            screenScale: state.contentScale
-        )
-
         // Identify visible pages & prune caches keeping tight memory budget (<80 MB across 200+ pages).
         var minVisibleIdx = Int.max
         var maxVisibleIdx = -1
@@ -425,6 +420,43 @@ final class MetalInkRenderer {
                 ? TileCache.pdfModeMemoryBytes
                 : TileCache.maxMemoryBytes
         )
+
+        func visibleLocalRect(for layout: PageLayoutFrame) -> CGRect {
+            visibleDocRect.intersection(layout.docFrame).offsetBy(dx: -layout.docFrame.minX, dy: -layout.docFrame.minY)
+        }
+
+        func tileBounds(in rect: CGRect, tileSize: CGFloat) -> (x: ClosedRange<Int>, y: ClosedRange<Int>) {
+            let minX = max(0, Int(floor(rect.minX / tileSize)))
+            let maxX = max(minX, Int(floor((rect.maxX - 0.001) / tileSize)))
+            let minY = max(0, Int(floor(rect.minY / tileSize)))
+            let maxY = max(minY, Int(floor((rect.maxY - 0.001) / tileSize)))
+            return (minX...maxX, minY...maxY)
+        }
+
+        let nativeLOD = TileCache.lodBucket(for: state.camera.zoom, screenScale: state.contentScale)
+        var (lodBucket, tileWorldPts) = if let lockedZoom = state.lockedTileZoom {
+            TileCache.lodBucket(for: lockedZoom, screenScale: state.contentScale)
+        } else {
+            nativeLOD
+        }
+        // A zoom-out exposes more page area. Fit the supersampled tiles in the cache so
+        // consecutive frames don't evict and re-rasterize the same visible content.
+        if minVisibleIdx <= maxVisibleIdx {
+            while lodBucket > nativeLOD.bucket {
+                var visibleTileCount = 0
+                for idx in minVisibleIdx...maxVisibleIdx {
+                    let layout = layouts[idx]
+                    let local = visibleLocalRect(for: layout)
+                    guard !local.isNull && !local.isEmpty else { continue }
+                    let bounds = tileBounds(in: local, tileSize: tileWorldPts)
+                    let passes = layout.page.hasPDFBackground ? 2 : 1
+                    visibleTileCount += bounds.x.count * bounds.y.count * passes
+                }
+                if visibleTileCount <= tileCache.tileBudget { break }
+                lodBucket -= 1
+                tileWorldPts = CGFloat(TileCache.tilePixelSize) / pow(1.25, CGFloat(lodBucket))
+            }
+        }
 
         keepPageIdsScratch.removeAll(keepingCapacity: true)
         keepPageIdsScratch.insert(activePage.id)
@@ -470,16 +502,21 @@ final class MetalInkRenderer {
         var hasRemainingDirtyTiles = false
         let maxDirtyRefreshesPerFrame = 2
 
+        func canDeferRefresh(_ tile: CachedTile) -> Bool {
+            tile.hasRenderedContent && !tile.requiresImmediateRefresh &&
+                refreshDirtyCount >= maxDirtyRefreshesPerFrame
+        }
+
         // Fast-path O(1) single-stroke tile stamping: when a normal opaque Pen/Pencil stroke commits
         // onto already-clean cached tiles of the active page, stamp ONLY that stroke directly onto
         // those 1-2 tiles (`loadAction = .load`) instead of re-rasterizing all existing page strokes.
         if let stampRect = state.fastStampDirtyRect, !stampRect.isNull, !stampRect.isEmpty {
             let expanded = stampRect.insetBy(dx: -8, dy: -8)
             if state.fastStampPageId == activePage.id {
-                tileCache.invalidateOtherLods(
+                tileCache.prepareForStrokeStamp(
                     pageId: activePage.id,
                     dirtyPageRect: expanded,
-                    keepingLodBucket: lodBucket
+                    lodBucket: lodBucket
                 )
                 let cleanTargets = tileCache.cleanTiles(
                     pageId: activePage.id,
@@ -502,7 +539,7 @@ final class MetalInkRenderer {
                     }
                 }
             } else if let targetId = state.fastStampPageId {
-                tileCache.invalidate(pageId: targetId, dirtyPageRect: expanded)
+                tileCache.invalidate(pageId: targetId, dirtyPageRect: expanded, requiresImmediateRefresh: true)
             }
         }
 
@@ -512,25 +549,14 @@ final class MetalInkRenderer {
             // 1. Update dirty ink/paper tiles & look up async PDF textures BEFORE acquiring drawable.
             for idx in minVisibleIdx...maxVisibleIdx {
                 let layout = layouts[idx]
-                let visibleDocClipped = visibleDocRect.intersection(layout.docFrame)
-                guard !visibleDocClipped.isNull && !visibleDocClipped.isEmpty else { continue }
+                let visibleLocal = visibleLocalRect(for: layout)
+                guard !visibleLocal.isNull && !visibleLocal.isEmpty else { continue }
 
                 if state.pruneCache {
                     tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                 }
 
-                let visibleLocal = CGRect(
-                    x: visibleDocClipped.minX - layout.docFrame.minX,
-                    y: visibleDocClipped.minY - layout.docFrame.minY,
-                    width: visibleDocClipped.width,
-                    height: visibleDocClipped.height
-                )
-                let minTX = max(0, Int(floor(visibleLocal.minX / tileWorldPts)))
-                let maxTX = Int(floor(max(visibleLocal.maxX - 0.001, 0) / tileWorldPts))
-                let minTY = max(0, Int(floor(visibleLocal.minY / tileWorldPts)))
-                let maxTY = Int(floor(max(visibleLocal.maxY - 0.001, 0) / tileWorldPts))
-
-                guard minTX <= maxTX && minTY <= maxTY else { continue }
+                let bounds = tileBounds(in: visibleLocal, tileSize: tileWorldPts)
 
                 if layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page) {
                     // Async 2-tier PDF background: 0.00 ms main-thread PDF CPU rasterization!
@@ -581,8 +607,8 @@ final class MetalInkRenderer {
 
                     // Only allocate/rasterize transparent ink & highlighter tiles where strokes actually exist.
                     if needTileLoop {
-                        for ty in minTY...maxTY {
-                        for tx in minTX...maxTX {
+                        for ty in bounds.y {
+                        for tx in bounds.x {
                             let tileRect = CGRect(
                                 x: CGFloat(tx) * tileWorldPts,
                                 y: CGFloat(ty) * tileWorldPts,
@@ -601,9 +627,7 @@ final class MetalInkRenderer {
                             if let existingHL = tileCache.existingTile(for: hlKey), !existingHL.isDirty {
                                 visiblePDFHighlightTilesScratch.append(existingHL)
                             } else if let existingHL = tileCache.existingTile(for: hlKey),
-                                      existingHL.hasRenderedContent,
-                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
-                            {
+                                      canDeferRefresh(existingHL) {
                                 hasRemainingDirtyTiles = true
                                 visiblePDFHighlightTilesScratch.append(existingHL)
                             } else {
@@ -648,9 +672,7 @@ final class MetalInkRenderer {
                             if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
                                 visibleTilesScratch.append(existingInk)
                             } else if let existingInk = tileCache.existingTile(for: inkKey),
-                                      existingInk.hasRenderedContent,
-                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
-                            {
+                                      canDeferRefresh(existingInk) {
                                 hasRemainingDirtyTiles = true
                                 visibleTilesScratch.append(existingInk)
                             } else {
@@ -702,8 +724,8 @@ final class MetalInkRenderer {
                     )
                 } else {
                     let tileStartIdx = visibleTilesScratch.count
-                    for ty in minTY...maxTY {
-                        for tx in minTX...maxTX {
+                    for ty in bounds.y {
+                        for tx in bounds.x {
                             let tileRect = CGRect(
                                 x: CGFloat(tx) * tileWorldPts,
                                 y: CGFloat(ty) * tileWorldPts,
@@ -719,11 +741,8 @@ final class MetalInkRenderer {
                             )
                             guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
                             if tile.isDirty {
-                                // Brand-new tiles (!hasRenderedContent) ALWAYS render immediately so scrolling/opening
-                                // never shows blank paper; already-populated tiles refreshed by delayed estimation patches
-                                // or large invalidations are budgeted to <=2 per frame so 120Hz never drops a frame!
-                                let canRefresh = !tile.hasRenderedContent || refreshDirtyCount < maxDirtyRefreshesPerFrame
-                                if canRefresh {
+                                // Limit background refreshes. New tiles and pen-lift updates need fresh pixels now.
+                                if !canDeferRefresh(tile) {
                                     let wasRendered = tile.hasRenderedContent
                                     rasterizePaperTile(
                                         tile,

@@ -211,6 +211,7 @@ private final class UIUpdateLinkController {
     let updateLink: UIUpdateLink
     let drawableFetcher: AsyncDrawableFetcher
     var didRenderInCurrentUpdate: Bool = false
+    var waitingForDrawable = false
 
     var isIdle: Bool {
         !updateLink.requiresContinuousUpdates
@@ -229,6 +230,7 @@ private final class UIUpdateLinkController {
             owner.recordUIUpdatePhaseInvocation(.beforeEventDispatch)
             self.updatePencilTiming(for: owner)
             self.didRenderInCurrentUpdate = false
+            self.waitingForDrawable = false
             if owner.shouldPrefetchDrawableForUIUpdate() {
                 self.drawableFetcher.prefetchIfNeeded()
             }
@@ -241,12 +243,26 @@ private final class UIUpdateLinkController {
             guard let self, let owner = self.owner else { return }
             owner.handleUIUpdatePhase(info: info, isLowLatencyPhase: true, controller: self)
         }
+        link.addAction(to: .beforeCATransactionCommit) { [weak self] _, info in
+            guard let self, let owner = self.owner, self.waitingForDrawable,
+                  info.completionDeadlineTime - CACurrentMediaTime() > 0.002 else { return }
+            owner.renderFromUIUpdateLink(
+                controller: self,
+                info: info,
+                frameTimestamp: info.modelTime,
+                usedLowLatencyPhase: false,
+                waitForDrawable: false
+            )
+        }
         link.addAction(to: .afterUpdateComplete) { [weak self] _, _ in
             guard let self, let owner = self.owner else { return }
             owner.recordUIUpdatePhaseInvocation(.afterUpdateComplete)
-            // Start the next acquisition during scroll and zoom so a busy drawable can
-            // become available between UIKit updates.
-            if owner.isCameraMoving {
+            if self.waitingForDrawable {
+                owner.recordUIUpdateDrawableTimeout()
+            }
+            // Keep one acquisition ahead while writing or moving. Releasing it at every
+            // update leaves the next event phase racing a fresh nextDrawable() call.
+            if owner.shouldPrefetchDrawableForUIUpdate() {
                 self.drawableFetcher.prefetchIfNeeded()
             } else {
                 self.drawableFetcher.discardUnused()
@@ -1155,13 +1171,18 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
-    func invalidateDirtyRect(_ rect: NotatorRect, pageId: String? = nil) {
+    func invalidateDirtyRect(
+        _ rect: NotatorRect,
+        pageId: String? = nil,
+        requiresImmediateRefresh: Bool = false
+    ) {
         flushPendingFastStampToInvalidation()
         let targetPageId = pageId ?? currentPage.id
         if !rect.isEmpty {
             renderer?.tileCache.invalidate(
                 pageId: targetPageId,
-                dirtyPageRect: rect.cgRect.insetBy(dx: -8, dy: -8)
+                dirtyPageRect: rect.cgRect.insetBy(dx: -8, dy: -8),
+                requiresImmediateRefresh: requiresImmediateRefresh
             )
         }
         requestRedraw()
@@ -1178,7 +1199,7 @@ final class MetalInkCanvasUIView: UIView {
             pendingFastStampPageId = targetPageId
             requestRedraw()
         } else {
-            invalidateDirtyRect(rect, pageId: targetPageId)
+            invalidateDirtyRect(rect, pageId: targetPageId, requiresImmediateRefresh: true)
         }
     }
 
@@ -1189,7 +1210,8 @@ final class MetalInkCanvasUIView: UIView {
             pendingFastStampPageId = nil
             renderer?.tileCache.invalidate(
                 pageId: targetPageId,
-                dirtyPageRect: pending.insetBy(dx: -8, dy: -8)
+                dirtyPageRect: pending.insetBy(dx: -8, dy: -8),
+                requiresImmediateRefresh: true
             )
         }
     }
@@ -1960,6 +1982,10 @@ final class MetalInkCanvasUIView: UIView {
         renderer?.trimIdleMemory()
     }
 
+    fileprivate func recordUIUpdateDrawableTimeout() {
+        pencilLatencyRecorder?.recordDrawableTimeoutSkip()
+    }
+
     func recordUIUpdatePhaseInvocation(
         _ phase: UIUpdateLinkInstalledPhase,
         isPerformingLowLatencyPhases: Bool = false,
@@ -1987,7 +2013,6 @@ final class MetalInkCanvasUIView: UIView {
             )
         }
 
-        let now = CACurrentMediaTime()
         let modelTime = info.modelTime
 
         if !isLowLatencyPhase {
@@ -2009,7 +2034,6 @@ final class MetalInkCanvasUIView: UIView {
                 controller: controller,
                 info: info,
                 frameTimestamp: modelTime,
-                now: now,
                 usedLowLatencyPhase: false
             )
         } else {
@@ -2021,29 +2045,26 @@ final class MetalInkCanvasUIView: UIView {
                 controller: controller,
                 info: info,
                 frameTimestamp: modelTime,
-                now: now,
                 usedLowLatencyPhase: true
             )
         }
     }
 
     @available(iOS 18.0, *)
-    private func renderFromUIUpdateLink(
+    fileprivate func renderFromUIUpdateLink(
         controller: UIUpdateLinkController,
         info: UIUpdateInfo,
         frameTimestamp: CFTimeInterval,
-        now: CFTimeInterval,
-        usedLowLatencyPhase: Bool
+        usedLowLatencyPhase: Bool,
+        waitForDrawable: Bool = true
     ) {
-        // Bound main-thread drawable wait strictly before `completionDeadlineTime` (leaving 2ms encode headroom).
-        let remainingToDeadline = info.completionDeadlineTime - CACurrentMediaTime()
-        let maxWait = min(max(remainingToDeadline - 0.0020, 0.0005), 0.0035)
+        let now = CACurrentMediaTime()
+        let maxWait = waitForDrawable ? min(max(info.completionDeadlineTime - now - 0.002, 0), 0.0035) : 0
         let fetch = controller.drawableFetcher.acquire(maxWaitSeconds: maxWait)
 
+        controller.waitingForDrawable = fetch.drawable == nil
         guard let drawable = fetch.drawable else {
-            // Preserve `pendingPencilLatencyBatch` so the next presented frame honestly includes
-            // the missed-frame delay, and count the timeout skip explicitly.
-            pencilLatencyRecorder?.recordDrawableTimeoutSkip()
+            // Retain the Pencil batch through a missed frame so the reported latency includes the delay.
             needsRender = true
             return
         }
