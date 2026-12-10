@@ -9,7 +9,8 @@ public enum NotatorTokens {
 
     public static let surfaceDesk = adaptiveColor(light: 0xF2F0E8, dark: 0x141413)
     public static let surfaceSidebar = adaptiveColor(light: 0xFAF9F5, dark: 0x1F1E1B)
-    public static let surfacePillTint = adaptiveColor(light: 0xFFFFFF, lightAlpha: 0.84, dark: 0x2B2A27, darkAlpha: 0.86)
+    public static let surfacePill = adaptiveColor(light: 0xFFFFFF, lightAlpha: 0.96, dark: 0x2B2A27, darkAlpha: 0.96)
+    public static let surfacePillTint = surfacePill
     public static let surfacePopover = adaptiveColor(light: 0xFFFFFF, dark: 0x2B2A27)
     public static let surfaceControl = adaptiveColor(light: 0xEFECE4, dark: 0x353430)
 
@@ -32,21 +33,24 @@ public enum NotatorTokens {
 
     public static let scribbleWashRGBA = SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.35)
 
-    // MARK: - Layout Metrics
+    // MARK: - Layout Metrics (Calibrated for 12.9-inch iPad Pro & Dynamic Layouts)
 
     public enum Layout {
-        public static let sidebarWidth: CGFloat = 280
-        public static let topPillHeight: CGFloat = 44
-        public static let penDockHeight: CGFloat = 52
-        public static let penDockRadius: CGFloat = 26
-        public static let chromeInset: CGFloat = 12
+        public static let sidebarWidth: CGFloat = 300
+        public static let topPillHeight: CGFloat = 48
+        public static let topPillRadius: CGFloat = 24
+        public static let penDockHeight: CGFloat = 58
+        public static let penDockRadius: CGFloat = 29
+        public static let chromeInset: CGFloat = 16
         public static let minTouchTarget: CGFloat = 44
         public static let cardRadius: CGFloat = 12
-        public static let popoverRadius: CGFloat = 16
+        public static let popoverRadius: CGFloat = 20
+        public static let popoverPadding: CGFloat = 20
+        public static let menuRowHeight: CGFloat = 48
         public static let gridGutter: CGFloat = 16
         public static let hairlineWidth: CGFloat = 1.0
-        public static let quickColorDotSize: CGFloat = 22
-        public static let quickSizeDots: [CGFloat] = [4, 7, 11]
+        public static let quickColorDotSize: CGFloat = 24
+        public static let quickSizeDots: [CGFloat] = [5, 8.5, 13]
     }
 
     // MARK: - Typography (Native Dynamic Type — New York Serif + SF Pro)
@@ -54,55 +58,98 @@ public enum NotatorTokens {
     public enum Typography {
         public static let wordmark = Font.system(.title3, design: .serif).weight(.semibold)
         public static let libraryHeader = Font.system(.title2, design: .serif).weight(.semibold)
-        public static let noteTitlePill = Font.system(.callout, design: .serif).weight(.medium)
+        public static let noteTitlePill = Font.system(.body, design: .serif).weight(.medium)
+        public static let popoverHeader = Font.system(.callout, design: .default).weight(.semibold)
         public static let cardTitle = Font.system(.subheadline, design: .serif).weight(.medium)
-        public static let sidebarSection = Font.system(.subheadline, design: .default).weight(.medium)
-        public static let controlLabel = Font.system(.footnote, design: .default).weight(.medium)
-        public static let metadata = Font.system(.caption, design: .default).monospacedDigit()
+        public static let sidebarSection = Font.system(.callout, design: .default).weight(.medium)
+        public static let menuRow = Font.system(.subheadline, design: .default).weight(.medium)
+        public static let controlLabel = Font.system(.subheadline, design: .default).weight(.medium)
+        public static let numericReadout = Font.system(.subheadline, design: .default).weight(.medium).monospacedDigit()
+        public static let sectionLabel = Font.system(.footnote, design: .default).weight(.medium)
+        public static let metadata = Font.system(.footnote, design: .default).monospacedDigit()
         public static let tagPill = Font.system(.footnote, design: .default)
     }
 
-    // MARK: - Apple Fluid Springs & Accessibility Motion
+    // MARK: - Perceptual Springs & Accessibility Motion (<260ms Snappy UI)
 
     public enum Motion {
-        /// Popovers, sidebar open/close, shape snap (critically damped, zero overshoot).
-        public static func standard(reduceMotion: Bool) -> Animation {
+        /// Popover emergence & cross-morph glide (critically damped, zero overshoot).
+        public static func popoverIn(reduceMotion: Bool) -> Animation {
             reduceMotion
-                ? .easeInOut(duration: 0.18)
-                : .spring(response: 0.30, dampingFraction: 1.0)
+                ? .easeOut(duration: 0.14)
+                : .spring(duration: 0.20, bounce: 0.0)
         }
 
-        /// Active tool/swatch micro-selection.
+        /// Popover dismissal — snappier than entry.
+        public static func popoverOut(reduceMotion: Bool) -> Animation {
+            reduceMotion
+                ? .easeOut(duration: 0.11)
+                : .easeOut(duration: 0.14)
+        }
+
+        /// General chrome transitions (focus mode, sidebar split toggle).
+        public static func standard(reduceMotion: Bool) -> Animation {
+            reduceMotion
+                ? .easeOut(duration: 0.16)
+                : .spring(duration: 0.24, bounce: 0.0)
+        }
+
+        /// Active tool/swatch/segment liquid sliding indicator.
         public static func micro(reduceMotion: Bool) -> Animation {
             reduceMotion
-                ? .easeInOut(duration: 0.14)
-                : .spring(response: 0.18, dampingFraction: 1.0)
+                ? .easeOut(duration: 0.12)
+                : .spring(duration: 0.18, bounce: 0.0)
+        }
+
+        /// Immediate pointer-down compression.
+        public static func pressDown(reduceMotion: Bool) -> Animation {
+            .easeOut(duration: 0.11)
+        }
+
+        /// Pointer-up release spring.
+        public static func pressUp(reduceMotion: Bool) -> Animation {
+            reduceMotion
+                ? .easeOut(duration: 0.14)
+                : .spring(duration: 0.20, bounce: 0.0)
+        }
+
+        /// Portrait interactive drawer settle.
+        public static func drawer(reduceMotion: Bool) -> Animation {
+            reduceMotion
+                ? .easeOut(duration: 0.16)
+                : .spring(duration: 0.28, bounce: 0.0)
         }
 
         /// Dock flick/reposition with velocity handoff.
         public static func dockSnap(reduceMotion: Bool) -> Animation {
             reduceMotion
-                ? .easeInOut(duration: 0.18)
-                : .spring(response: 0.35, dampingFraction: 0.82)
+                ? .easeOut(duration: 0.16)
+                : .spring(duration: 0.30, bounce: 0.18)
         }
 
-        /// Pencil Pro squeeze radial/mini-palette emergence.
+        /// Pencil Pro squeeze mini-palette emergence.
         public static func squeezePalette(reduceMotion: Bool) -> Animation {
             reduceMotion
-                ? .easeInOut(duration: 0.14)
-                : .spring(response: 0.24, dampingFraction: 0.90)
+                ? .easeOut(duration: 0.13)
+                : .spring(duration: 0.20, bounce: 0.06)
         }
 
         /// Hold-to-snap shape morph.
         public static func shapeSnap(reduceMotion: Bool) -> Animation {
             reduceMotion
-                ? .easeInOut(duration: 0.16)
-                : .spring(response: 0.22, dampingFraction: 1.0)
+                ? .easeOut(duration: 0.14)
+                : .spring(duration: 0.20, bounce: 0.0)
         }
 
         /// Apple exponential momentum projection from WWDC Designing Fluid Interfaces.
         public static func project(velocity: CGFloat, decelerationRate: CGFloat = 0.998) -> CGFloat {
             (velocity / 1000.0) * decelerationRate / (1.0 - decelerationRate)
+        }
+
+        /// Apple UIScrollView rubber-band resistance past drag boundaries.
+        public static func rubberband(offset: CGFloat, dimension: CGFloat, c: CGFloat = 0.55) -> CGFloat {
+            guard dimension > 0 else { return 0 }
+            return (offset * dimension * c) / (dimension + c * abs(offset))
         }
     }
 
@@ -375,14 +422,35 @@ public extension UIColor {
     }
 }
 
-// MARK: - Pill & Popover Surface Modifiers (Accessibility-Aware)
+// MARK: - Origin-Anchored Popover Preference System
+
+public enum PopoverAnchorID: Hashable, Sendable {
+    case tool(ToolKind)
+    case colorSlot(Int)
+    case sizeSlot(Int)
+    case pagePill
+    case overflowMenu
+}
+
+public struct PopoverAnchorPreferenceKey: PreferenceKey {
+    public static let defaultValue: [PopoverAnchorID: Anchor<CGRect>] = [:]
+
+    public static func reduce(
+        value: inout [PopoverAnchorID: Anchor<CGRect>],
+        nextValue: () -> [PopoverAnchorID: Anchor<CGRect>]
+    ) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+// MARK: - Pill & Popover Surface Modifiers (Zero-Blur High-Opacity Claude Chrome for 120Hz Metal)
 
 public struct FloatingPillModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     var cornerRadius: CGFloat
 
-    public init(cornerRadius: CGFloat = 22) {
+    public init(cornerRadius: CGFloat = NotatorTokens.Layout.topPillRadius) {
         self.cornerRadius = cornerRadius
     }
 
@@ -390,13 +458,9 @@ public struct FloatingPillModifier: ViewModifier {
         content
             .background {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                if reduceTransparency {
-                    shape.fill(NotatorTokens.surfaceSidebar)
-                } else {
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay(shape.fill(NotatorTokens.surfacePillTint))
-                }
+                // High-opacity warm Claude surface avoids live CABackdropLayer Gaussian blur passes
+                // over the 120Hz CAMetalLayer while preserving refined depth and contrast.
+                shape.fill(reduceTransparency ? NotatorTokens.surfaceSidebar : NotatorTokens.surfacePill)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -407,7 +471,7 @@ public struct FloatingPillModifier: ViewModifier {
                         lineWidth: contrast == .increased ? 1.5 : NotatorTokens.Layout.hairlineWidth
                     )
             }
-            .shadow(color: Color.black.opacity(0.08), radius: 12, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
     }
 }
 
@@ -439,11 +503,15 @@ public struct SolidPopoverSurfaceModifier: ViewModifier {
 }
 
 public extension View {
-    func floatingPillSurface(cornerRadius: CGFloat = 22) -> some View {
+    func floatingPillSurface(cornerRadius: CGFloat = NotatorTokens.Layout.topPillRadius) -> some View {
         modifier(FloatingPillModifier(cornerRadius: cornerRadius))
     }
 
     func solidPopoverSurface(cornerRadius: CGFloat = NotatorTokens.Layout.popoverRadius) -> some View {
         modifier(SolidPopoverSurfaceModifier(cornerRadius: cornerRadius))
+    }
+
+    func popoverAnchor(_ id: PopoverAnchorID) -> some View {
+        anchorPreference(key: PopoverAnchorPreferenceKey.self, value: .bounds) { [id: $0] }
     }
 }

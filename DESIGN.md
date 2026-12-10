@@ -2,7 +2,7 @@
 
 ## Overview
 
-Notator adapts Anthropic's warm literary parchment and olive-charcoal visual language to native iPadOS. Chrome stays quiet and tactile: warm neutrals, 1px hairline rings, editorial serif titles paired with clean sans-serif controls, translucent floating pills, and critically damped Apple Fluid springs.
+Notator adapts Anthropic's warm literary parchment and olive-charcoal visual language to native iPadOS. Chrome stays quiet and tactile: warm neutrals, 1px hairline rings, editorial serif titles paired with clean sans-serif controls, high-opacity warm floating pills (zero live Gaussian blur over the 120Hz Metal surface), and snappy perceptual Apple Fluid springs.
 
 The app icon (`assets/icon.svg`) uses a vertical terracotta gradient (`#D97757` to `#C15F3C`) with a warm alabaster (`#FAF9F5`) editorial serif `N` and a subtle nib cut so the launcher mark matches the in-app tint.
 
@@ -22,7 +22,7 @@ Light (Warm Parchment) and Dark (Warm Charcoal) appearances are both first-class
 | --- | --- | --- | --- |
 | `surface.desk` | `#F2F0E8` | `#141413` | Backdrop behind pages and library canvas |
 | `surface.sidebar` | `#FAF9F5` | `#1F1E1B` | Collapsible sidebar and secondary chrome |
-| `surface.pill` | `#FFFFFF` at 84% + `.ultraThinMaterial` | `#2B2A27` at 86% + `.ultraThinMaterial` | Floating top pills and pen dock |
+| `surface.pill` | `#FFFFFF` at 96% (solid `#FAF9F5` under Reduce Transparency) | `#2B2A27` at 96% (solid `#1F1E1B` under Reduce Transparency) | Floating top pills and pen dock (zero live backdrop blur over 120Hz Metal) |
 | `surface.popover` | `#FFFFFF` (solid) | `#2B2A27` (solid) | Tool, color, and page popovers |
 | `surface.control` | `#EFECE4` | `#353430` | Search field, segmented track, inactive chips |
 | `border.hairline` | `#DEDCD1` | `#3D3C38` | 1px structural ring around pills, cards, sidebar |
@@ -81,7 +81,7 @@ Highlighters render behind ink with multiply or max-alpha blending at 32% opacit
 ### Rules
 
 - Use one accent family (`accent.*`) strictly for primary actions, active states, and sliders.
-- Never stack translucent blur on top of blur. Floating pills use `.ultraThinMaterial` tinted with `surface.pill`, while popovers use solid `surface.popover`.
+- Never stack live Gaussian backdrop blur (`.ultraThinMaterial`) over the 120Hz Metal writing canvas. Floating pills use crisp high-opacity `surface.pill` (`96%`) with a `1px border.hairline`, while popovers use solid `surface.popover`.
 - Auto-adapt Obsidian Ink to Warm Chalk (`#F2F0E8`) and shift colored swatches to their dark-paper equivalents on Warm Charcoal Dark paper.
 - Pair terracotta active states with rings or checkmarks when Differentiate Without Color or Increase Contrast is enabled.
 
@@ -97,11 +97,13 @@ Use system fonts with native Dynamic Type and zero bundled font weight overhead:
 | --- | --- | --- | --- |
 | Library header | New York | `.title2` (22pt) Semibold | Collapses to inline `.headline` on scroll; `-0.015em` tracking |
 | Sidebar wordmark | New York | 20pt Semibold (Dynamic Type scaled) | Header row left; no tagline |
-| Active note title (top pill) | New York | `.callout` (16pt) Medium | Single line, tail truncation; tap to rename inline |
+| Active note title (top pill) | New York | `.body` (17pt) Medium | Single line, tail truncation; tap to rename inline |
+| Popover header | SF Pro | `.callout` (16pt) Semibold | Leading header inside floating cards |
 | Card title (library) | New York | `.subheadline` (15pt) Medium | Max 1 line |
-| Sidebar section and folder | SF Pro | `.subheadline` (15pt) Medium | 44pt minimum row height |
-| Controls and popover labels | SF Pro | `.footnote` (13pt) Medium | SF Symbols `.medium` weight baseline-aligned |
-| Page counter and metadata | SF Pro | `.caption` (12pt) Regular + `.monospacedDigit()` | `ink.secondary` |
+| Sidebar section and folder | SF Pro | `.callout` (16pt) Medium | 46pt minimum row height |
+| Menu rows and popover controls | SF Pro | `.subheadline` (15pt) Medium | 48pt menu rows; SF Symbols `.medium` weight baseline-aligned |
+| Live numeric readouts and page pill | SF Pro | `.subheadline` (15pt) Medium + `.monospacedDigit()` | `3 / 12`, `100%`, `0.8 mm` |
+| Section labels and metadata | SF Pro | `.footnote` (13pt) Regular/Medium + `.monospacedDigit()` | `ink.secondary`; never use `.caption2` (`11pt`) in menus |
 
 ### Rules
 
@@ -113,16 +115,16 @@ Use system fonts with native Dynamic Type and zero bundled font weight overhead:
 
 ### Canvas viewport
 
-The paper canvas runs edge-to-edge across the full viewport with safe-area bleed. Floating pills sit `12pt` inside safe-area insets. Every interactive control preserves a `44x44 pt` minimum touch target.
+The paper canvas runs edge-to-edge across the full viewport with safe-area bleed. Floating pills sit `16pt` inside safe-area insets. Every interactive control preserves a `44x44 pt` minimum touch target.
 
 ### Notebook library and collapsible sidebar
 
-The workspace uses a native `NavigationSplitView` (`280pt` sidebar width in landscape) that adapts to a swipeable overlay drawer with `scrim.modal` in portrait. A left-edge swipe opens the sidebar from any note.
+The workspace uses a native `NavigationSplitView` (`300pt` ideal sidebar width, `280–320pt` range in landscape) that adapts to a 1:1 interactive finger-only overlay drawer with `scrim.modal`, rubber-banding, and momentum projection in portrait. Apple Pencil touches near the left edge pass straight through to the canvas without triggering the drawer.
 
-- **Sidebar header row**: `Notator` wordmark on the left and a circular terracotta `+` New Note button (`36pt` visible fill in `#D97757`, `44x44 pt` tap target) on the right. Long-pressing `+` opens a quick paper and template menu.
-- **Search bar**: Compact rounded pill (`Search notes`, `surface.control`, `1px` hairline).
-- **Core views**: `All Notes`, `Pinned`, and `Recent` with right-aligned tabular counts in `ink.secondary`.
-- **Folders**: Indented rows with the `folder` SF Symbol, folder name, and tabular count. Only the section header carries a `+` button.
+- **Sidebar header row**: `Notator` wordmark on the left and an instant circular terracotta `+` New Note button (`38pt` visible fill in `#D97757`, `44x44 pt` tap target, zero tap latency) on the right, with `.contextMenu` paper/template presets on long press.
+- **Search bar**: Spacious `42pt` rounded pill (`Search notes`, `surface.control`, `1px` hairline).
+- **Core views**: `All Notes`, `Pinned`, and `Recent` (`46pt` rows with sliding `matchedGeometryEffect` selection pill and right-aligned tabular counts).
+- **Folders**: Indented rows with the `folder` SF Symbol, folder name, and tabular count. Only the section header carries a `44x44 pt` `+` button.
 - **Tags**: Horizontal-wrapping pills (`surface.control`, `#tag` in `13pt` SF Pro; selected state uses `accent.subtle` fill and `accent.text`).
 - **Library canvas**: Grid or List toggle in the top-right pill.
   - **Grid (default)**: 3 to 4 columns in landscape, 2 to 3 columns in portrait, `16pt` gutter. Each card renders a live vector page-1 thumbnail inside a `12pt` radius with a `1px border.hairline` matching the note's paper finish, followed by at most 2 lines: Note Title (1 line) and metadata (`4 pages · 2h ago`).
@@ -131,7 +133,7 @@ The workspace uses a native `NavigationSplitView` (`280pt` sidebar width in land
 
 ### Rules
 
-- Keep floating chrome `12pt` inside safe-area insets and preserve `44x44 pt` touch targets on every button.
+- Keep floating chrome `16pt` inside safe-area insets and preserve `44x44 pt` touch targets on every button.
 - Cap library grid card captions at 2 lines total (1 line title, 1 line metadata).
 - Verify layout behavior in Light and Dark appearances across Full Screen, Split View, Slide Over, and Stage Manager.
 
@@ -139,35 +141,33 @@ The workspace uses a native `NavigationSplitView` (`280pt` sidebar width in land
 
 ### Floating top pill row
 
-Height `44pt`, split into Left and Right translucent capsules (`surface.pill` + `1px border.hairline`):
+Height `48pt` (`24pt` corner radius), split into Left and Right high-opacity Claude capsules (`surface.pill` + `1px border.hairline`):
 
-- **Left capsule**: Sidebar toggle (`sidebar.left`) and active note title (tap to rename inline without a modal alert).
-- **Right capsule**: `Undo`, `Redo`, hairline divider, page counter (`3 / 12`), hairline divider, and overflow button (`•••`).
-  - Tapping `3 / 12` opens the compact Page popover: horizontal page thumbnail strip with `+` Add Page, 4-swatch Paper Finish selector, and Template picker.
-  - Tapping `•••` opens a native SwiftUI `Menu`: Export PDF, Handwriting Smoothing, Scribble-to-Erase toggle, Draw with Finger toggle, Focus Mode, and Page Info.
-- **Narrow adaptation (Portrait, Split View, Slide Over)**: Keep the Left capsule title at least `140pt` wide. Collapse Redo into a long-press on Undo and move the page counter into the overflow pill when horizontal space is tight.
+- **Left capsule**: Sidebar toggle (`sidebar.left`) and active note title (tap to rename inline without a modal alert; max width `340pt`, compact `168pt`).
+- **Right capsule**: `Undo`, `Redo`, hairline divider, page counter (`3 / 12`, `minWidth: 64pt`, tabular `15pt`), hairline divider, and overflow button (`•••`).
+  - Tapping `3 / 12` opens the anchored `360pt` Page popover (`20pt` padding, `20pt` radius): `68×88pt` horizontal page thumbnail strip with `+` Add Page, `76×44pt` 4-swatch Paper Finish selector, and `44pt`-tall 3-column Template chips.
+  - Tapping `•••` opens the custom anchored `320pt` Overflow popover card (`48pt` rows, `15pt` labels, `.topTrailing` origin): Export PDF, Fit Width (with live zoom readout), inline Writing & Pencil switches that keep the menu open, Focus Mode, Page Info (morphs in-place with back chevron), Run 120Hz Benchmark, and two-tap inline Clear Page confirmation.
+- **Narrow adaptation (Portrait, Split View, Slide Over)**: Keep the Left capsule title at least `150pt` wide. Collapse Redo into a long-press on Undo and surface Pages & Redo inside the custom Overflow card when horizontal space is tight.
 
 ### Floating pen dock
 
-Height `52pt`, corner radius `26pt`, anchored bottom-center by default. Dragging the end margin snaps the dock to the Bottom, Left, Right, or Top edge (supporting left-handed writers) using Apple exponential momentum projection (`d = 0.998`).
+Height `58pt`, corner radius `29pt`, anchored bottom-center by default. Uses `AnyLayout` to preserve view identity and drag velocity across Bottom, Left, Right, or Top edge snaps using Apple exponential momentum projection (`d = 0.998`). Every dock control maintains a `44×44 pt` minimum hit area with `matchedGeometryEffect` liquid sliding active indicators.
 
 Single horizontal row (vertical when snapped to Left or Right):
 
-1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside an `accent.subtle` capsule with an `accent.primary` icon tint.
-2. **Hairline divider**: `1px` vertical hairline, `20pt` tall (`border.subtle`).
-3. **3 quick color dots**: `22pt` circular fill inside a `38` to `44pt` hit area. The active dot shows a `2pt` `accent.primary` outer ring separated by a `2pt` gap.
-4. **3 quick stroke-size dots**: Scaled `4pt`, `7pt`, and `11pt` circles representing user presets (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
+1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside a sliding `42×42 pt` `accent.subtle` capsule with an `accent.primary` icon tint.
+2. **Hairline divider**: `1px` vertical hairline, `22pt` tall (`border.subtle`).
+3. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `32pt` `accent.primary` active ring.
+4. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` `accent.subtle` active circle (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
 
-**Tap-active-for-popover pattern**:
+**Tap-active-for-popover & instant morph-switch pattern**:
 
-- Tapping an inactive tool, color dot, or size dot selects it on pointer-down with zero delay.
-- Tapping an already-active control opens a compact solid `surface.popover` anchored to that control:
-  - **Pen popover**: Segmented tip (`Ballpoint`, `Fountain`, `Fineliner`), Smoothing slider (`0%` to `100%`, default `30%`), Pressure Dynamics slider (`0%` to `100%`), and Clean Ink toggle.
-  - **Pencil popover**: Tilt-to-Shade toggle and Texture softness slider.
-  - **Highlighter popover**: Straight-Line Snap toggle (default on) and Opacity slider.
-  - **Eraser popover**: `Stroke` or `Precision` segmented control, Auto-Deselect toggle, and Highlighter Only toggle.
-  - **Color dot popover**: 4x2 adaptive ink swatch grid and native `ColorPicker` button.
-  - **Size dot popover**: Continuous `0.2mm` to `6.0mm` slider with a live rendered curve preview.
+- Tapping an inactive tool, color dot, or size dot selects it on pointer-down (`scale(0.96)` in `110ms`) with zero delay.
+- Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. Switching between any two open popovers smoothly glides and morphs the single persistent card shell with zero close-then-reopen wait.
+- Touching the canvas with Apple Pencil dismisses any open popover directly on `touchesBegan` without swallowing ink input (no blocking SwiftUI dismiss backdrop).
+  - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Custom `NotatorSegmentedControl` and `NotatorFluidSlider` controls with live numeric readouts.
+  - **Color dot popover (`320pt`)**: 4x2 adaptive ink swatch grid (`34pt` swatches / `48×48pt` hit targets) and full-width `Custom Ink` `ColorPicker` row.
+  - **Size dot popover (`324pt`)**: Continuous `0.2mm` to `6.0mm` `NotatorFluidSlider` with a `72pt` live rendered curve preview.
 
 **Distraction-free auto-fade**: When the nib writes within `24pt` of floating chrome or during strokes lasting longer than `1.2s`, pills fade to `0.22` opacity (or hide completely in Focus Mode) and stop intercepting touch input. A single finger tap on empty canvas or tapping any screen edge restores chrome.
 
@@ -194,21 +194,23 @@ Single horizontal row (vertical when snapped to Left or Right):
 
 All chrome motion follows Apple Fluid Interfaces springs and remains 100% interruptible mid-flight:
 
-| Transition | Spring parameters | Notes |
+| Transition | Perceptual Spring / Curve | Notes |
 | --- | --- | --- |
-| Popovers, sidebar open/close, chrome restore | Critically damped (`damping: 1.0, response: 0.30`) | Popovers scale and fade from trigger `anchor` |
-| Active tool or swatch selection | Critically damped (`damping: 1.0, response: 0.18`) | Immediate tactile feedback |
-| Pencil Pro squeeze palette | `damping: 0.9, response: 0.24` | Anchored beside nib |
-| Hold-to-Snap shape morph | Critically damped (`damping: 1.0, response: 0.22`) | Paired with light haptic tick |
-| Pen dock edge flick and snap | Under-damped (`damping: 0.82, response: 0.35`) | Preserves drag velocity with `d = 0.998` projection |
+| Popover open & morph glide | `.spring(duration: 0.20, bounce: 0.0)` | Scales from trigger `UnitPoint` (`0.94` + `6pt` nudge); inner content crossfades in `110ms` ease-out |
+| Popover dismiss | `.easeOut(duration: 0.14)` | Faster exit than entry; zero blocking backdrop |
+| Active tool, swatch, segment, sidebar pill | `.spring(duration: 0.18, bounce: 0.0)` | Liquid `matchedGeometryEffect` slide |
+| Button press down / release | `.easeOut(duration: 0.11)` / `.spring(duration: 0.20, bounce: 0.0)` | Immediate `scale(0.96)` (`0.985` on menu rows) on pointer-down |
+| Portrait sidebar interactive drawer | `.spring(duration: 0.28, bounce: 0.0)` | 1:1 finger tracking + `rubberband` + `d = 0.998` projection |
+| Pencil Pro squeeze palette | `.spring(duration: 0.20, bounce: 0.06)` | `52pt` height pill anchored beside nib |
+| Hold-to-Snap shape morph | `.spring(duration: 0.20, bounce: 0.0)` | Paired with light haptic tick |
+| Pen dock edge flick and snap | `.spring(duration: 0.30, bounce: 0.18)` | Preserves drag velocity with `d = 0.998` projection |
 | Scribble-to-Erase dissolve | `140ms` ease-out opacity fade | Runs on pen lift |
-| Auto-fade restore | Critically damped (`180ms` response) | Restores from `0.22` to `1.0` |
 
 ### Accessibility overrides
 
-- **Reduce Motion**: Replace springs and drawer slides with `180ms` opacity cross-fades and disable shape morph bounce.
-- **Reduce Transparency**: Replace `.ultraThinMaterial` pill fills with solid `surface.sidebar` and `border.hairline`.
-- **Increase Contrast**: Boost `border.hairline` contrast and ensure active rings remain visible without relying solely on fill tint.
+- **Reduce Motion**: Replace springs, positional travel, and `matchedGeometryEffect` slides with `110–160ms` `.easeOut` opacity cross-fades.
+- **Reduce Transparency**: Replace 96% `surface.pill` fills with 100% opaque `surface.sidebar` and `border.hairline`.
+- **Increase Contrast**: Boost `border.hairline` contrast (`1.5pt`) and ensure active rings remain visible without relying solely on fill tint.
 
 ### Rules
 

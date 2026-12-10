@@ -30,8 +30,25 @@ final class MetalInkRenderer {
     private var frameRingIndex: Int = 0
     private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
 
+    // Pre-allocated per-frame scratch buffers to keep the 120Hz render loop allocation-free.
+    private var visibleTilesScratch: [CachedTile] = []
+    private var lassoPointsScratch: [SIMD2<Float>] = []
+
     // Dedicated 512x512 private scratch texture for non-compounding max-alpha highlighter tiles.
     private let highlighterAccumTexture: MTLTexture
+
+    /// Lightweight per-frame telemetry returned to the optional on-device 120Hz benchmark harness.
+    struct RenderMetrics: Sendable {
+        var tileRasterCpuUs: Double = 0
+        var dirtyTileCount: Int = 0
+        var nextDrawableWaitUs: Double = 0
+        var encodeSubmitUs: Double = 0
+        var frameId: Int = 0
+    }
+
+    /// Optional GPU completion and presentation callbacks for the 120Hz benchmark harness (nil during normal drawing).
+    var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
+    var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
     /// Per-frame linear bump allocator over a single shared MTLBuffer slot.
     private struct FrameVertexArena {
@@ -92,6 +109,8 @@ final class MetalInkRenderer {
             self.shaders = shaders
             self.tileCache = TileCache(device: device)
             self.highlighterAccumTexture = hlTex
+            self.visibleTilesScratch.reserveCapacity(32)
+            self.lassoPointsScratch.reserveCapacity(128)
         } catch {
             Self.logger.error("Failed to compile Notator Metal shaders: \(error.localizedDescription, privacy: .public)")
             return nil
@@ -109,15 +128,18 @@ final class MetalInkRenderer {
         var hoverState: PencilHoverState
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
+        var targetPresentationInterval: CFTimeInterval = 1.0 / 120.0
+        var benchmarkFrameId: Int = -1
     }
 
     /// Renders a single frame into `metalLayer`. Invoked strictly on demand (0% idle GPU).
-    func render(into metalLayer: CAMetalLayer, state: FrameState) {
-        guard state.viewSize.width > 1, state.viewSize.height > 1 else { return }
-        guard let drawable = metalLayer.nextDrawable(),
-              let commandBuffer = commandQueue.makeCommandBuffer()
-        else { return }
-        commandBuffer.label = "Notator.Frame"
+    /// Acquires `inFlightSemaphore` BEFORE CPU tile queries & dirty tile rasterization, and
+    /// acquires `metalLayer.nextDrawable()` AFTER dirty tile rasterization so the drawable
+    /// is held for <1 ms during the final composite pass.
+    @discardableResult
+    func render(into metalLayer: CAMetalLayer, state: FrameState) -> RenderMetrics {
+        var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
+        guard state.viewSize.width > 1, state.viewSize.height > 1 else { return metrics }
 
         inFlightSemaphore.wait()
         let ringSlot = frameRingIndex
@@ -130,6 +152,9 @@ final class MetalInkRenderer {
                 inFlightSemaphore.signal()
             }
         }
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return metrics }
+        commandBuffer.label = "Notator.Frame"
 
         tileCache.beginFrame()
 
@@ -147,14 +172,16 @@ final class MetalInkRenderer {
             screenScale: state.contentScale
         )
 
-        var visibleTiles: [CachedTile] = []
+        let tileStart = CACurrentMediaTime()
+        visibleTilesScratch.removeAll(keepingCapacity: true)
+        var dirtyCount = 0
         if !visibleClipped.isNull && !visibleClipped.isEmpty {
             let minTX = max(0, Int(floor(visibleClipped.minX / tileWorldPts)))
             let maxTX = Int(floor(max(visibleClipped.maxX - 0.001, 0) / tileWorldPts))
             let minTY = max(0, Int(floor(visibleClipped.minY / tileWorldPts)))
             let maxTY = Int(floor(max(visibleClipped.maxY - 0.001, 0) / tileWorldPts))
 
-            // 1. Update dirty tiles intersecting the visible viewport
+            // 1. Update dirty tiles intersecting the visible viewport BEFORE acquiring nextDrawable()
             for ty in minTY...maxTY {
                 for tx in minTX...maxTX {
                     let tileRect = CGRect(
@@ -179,13 +206,22 @@ final class MetalInkRenderer {
                             arena: &arena
                         )
                         tile.isDirty = false
+                        dirtyCount += 1
                     }
-                    visibleTiles.append(tile)
+                    visibleTilesScratch.append(tile)
                 }
             }
         }
+        metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
+        metrics.dirtyTileCount = dirtyCount
 
-        // 2. Main drawable render pass
+        // 2. Acquire drawable RIGHT BEFORE the final composite pass (<1 ms hold time)
+        let drawableWaitStart = CACurrentMediaTime()
+        guard let drawable = metalLayer.nextDrawable() else { return metrics }
+        let encodeStart = CACurrentMediaTime()
+        metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+
+        // 3. Main drawable composite pass
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
         rpd.colorAttachments[0].loadAction = .clear
@@ -198,7 +234,7 @@ final class MetalInkRenderer {
         )
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
-            return
+            return metrics
         }
         encoder.label = "Notator.CompositePass"
 
@@ -218,7 +254,7 @@ final class MetalInkRenderer {
 
         if ex > sx && ey > sy {
             encoder.setScissorRect(MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy))
-            for tile in visibleTiles {
+            for tile in visibleTilesScratch {
                 let screenTL = state.camera.pageToScreen(tile.pageRect.origin)
                 let screenW = tile.pageRect.width * state.camera.zoom
                 let screenH = tile.pageRect.height * state.camera.zoom
@@ -289,7 +325,7 @@ final class MetalInkRenderer {
             )
         }
 
-        // Layer 3A: Ephemeral Predicted Tail Overlay (cleared every frame)
+        // Layer 3A: Ephemeral Predicted Tail Overlay (non-overlapping tail -> full 1.0 opacity, zero nib seam)
         state.bridge.withPredictedVertices { predBuf in
             guard !predBuf.isEmpty else { return }
             encodeVertices(
@@ -299,7 +335,7 @@ final class MetalInkRenderer {
                 viewProj: viewProj,
                 page: state.page,
                 zoom: zoomF,
-                opacityScale: 0.94,
+                opacityScale: 1.0,
                 overrideColor: .zero,
                 arena: &arena
             )
@@ -363,12 +399,36 @@ final class MetalInkRenderer {
 
         encoder.endEncoding()
         let sem = inFlightSemaphore
-        commandBuffer.addCompletedHandler { _ in
+        let frameId = state.benchmarkFrameId
+        let gpuCallback = frameId >= 0 ? onFrameGPUCompleted : nil
+        commandBuffer.addCompletedHandler { cb in
             sem.signal()
+            if let gpuCallback {
+                let start = cb.gpuStartTime
+                let end = cb.gpuEndTime
+                if end >= start && start > 0 {
+                    gpuCallback(frameId, (end - start) * 1000.0)
+                }
+            }
         }
+        if frameId >= 0, let presentedCallback = onFramePresented {
+            drawable.addPresentedHandler { presented in
+                if presented.presentedTime > 0 {
+                    presentedCallback(frameId, presented.presentedTime)
+                }
+            }
+        }
+
         committed = true
-        commandBuffer.present(drawable)
+        let minDuration = state.targetPresentationInterval
+        if minDuration > 0 {
+            commandBuffer.present(drawable, afterMinimumDuration: minDuration)
+        } else {
+            commandBuffer.present(drawable)
+        }
         commandBuffer.commit()
+        metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
+        return metrics
     }
 
     // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
@@ -509,27 +569,29 @@ final class MetalInkRenderer {
         time: CFTimeInterval,
         arena: inout FrameVertexArena
     ) {
-        var pts: [SIMD2<Float>] = []
+        lassoPointsScratch.removeAll(keepingCapacity: true)
         bridge.withLassoOutlinePoints { buf in
-            pts = buf.map { SIMD2<Float>($0.x, $0.y) }
+            for pt in buf {
+                lassoPointsScratch.append(SIMD2<Float>(pt.x, pt.y))
+            }
         }
-        if pts.isEmpty, bridge.lassoSelectedCount() > 0 {
+        if lassoPointsScratch.isEmpty, bridge.lassoSelectedCount() > 0 {
             let bounds = bridge.lassoSelectedBounds()
             if !bounds.isEmpty {
                 let r = bounds.cgRect.insetBy(dx: -6, dy: -6)
                 let minX = Float(r.minX), maxX = Float(r.maxX)
                 let minY = Float(r.minY), maxY = Float(r.maxY)
-                pts = [
-                    SIMD2(minX, minY), SIMD2(maxX, minY),
-                    SIMD2(maxX, maxY), SIMD2(minX, maxY),
-                    SIMD2(minX, minY),
-                ]
+                lassoPointsScratch.append(SIMD2(minX, minY))
+                lassoPointsScratch.append(SIMD2(maxX, minY))
+                lassoPointsScratch.append(SIMD2(maxX, maxY))
+                lassoPointsScratch.append(SIMD2(minX, maxY))
+                lassoPointsScratch.append(SIMD2(minX, minY))
             }
         }
-        guard pts.count >= 2 else { return }
-        let byteCount = pts.count * MemoryLayout<SIMD2<Float>>.stride
+        guard lassoPointsScratch.count >= 2 else { return }
+        let byteCount = lassoPointsScratch.count * MemoryLayout<SIMD2<Float>>.stride
         var slice: (MTLBuffer, Int)?
-        pts.withUnsafeBytes { raw in
+        lassoPointsScratch.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
                 slice = arena.write(bytes: base, count: byteCount, device: device)
             }
@@ -545,7 +607,7 @@ final class MetalInkRenderer {
         encoder.setVertexBuffer(pb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
-        encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: pts.count)
+        encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: lassoPointsScratch.count)
     }
 
     private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState) {

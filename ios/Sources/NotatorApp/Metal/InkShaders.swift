@@ -276,7 +276,7 @@ final class InkShaderLibrary {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return caches.appendingPathComponent("notator_shaders.metallib")
+        return caches.appendingPathComponent("notator_shaders_v2.metallib")
     }
 
     private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
@@ -510,10 +510,11 @@ final class InkShaderLibrary {
 
     fragment float4 ink_stroke_frag(InkVertOut in [[stage_in]],
                                     constant InkPassUniforms& u [[buffer(1)]]) {
-        // edgeDist > 0 inside nominal stroke edge, 0 on edge, < 0 in AA feather band.
+        // edgeDist carries rib core half_width (pt); uv.y spans [-1, +1] across core + 0.75pt AA feather.
         // Screen-space derivative fwidth keeps strokes razor sharp at 50%..500% zoom with zero MSAA.
-        float aa = max(fwidth(in.edgeDist) * 0.85, 0.004);
-        float coverage = smoothstep(-aa, aa, in.edgeDist);
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.85, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();
         }
@@ -548,8 +549,9 @@ final class InkShaderLibrary {
 
     fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
                                      constant InkPassUniforms& u [[buffer(1)]]) {
-        float aa = max(fwidth(in.edgeDist) * 0.95, 0.004);
-        float coverage = smoothstep(-aa, aa, in.edgeDist);
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();
         }
@@ -560,8 +562,9 @@ final class InkShaderLibrary {
 
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {
-        float aa = max(fwidth(in.edgeDist) * 0.95, 0.004);
-        float coverage = smoothstep(-aa, aa, in.edgeDist);
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
         if (coverage <= 0.002) {
             discard_fragment();
         }
