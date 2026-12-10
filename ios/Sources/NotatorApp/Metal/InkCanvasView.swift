@@ -1306,8 +1306,11 @@ final class MetalInkCanvasUIView: UIView {
         let targetTopY = scaledH <= usable.height
             ? usable.minY + (usable.height - scaledH) * 0.5
             : usable.minY
+        // Keep the reading column where possible when jumping between different paper widths.
+        let leading = -layout.docFrame.minX * targetZoom
+        let trailing = bounds.width - layout.docFrame.maxX * targetZoom
         let raw = CGPoint(
-            x: camera.offset.x,
+            x: min(max(camera.offset.x, min(leading, trailing)), max(leading, trailing)),
             y: targetTopY - layout.docFrame.minY * targetZoom
         )
         let targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
