@@ -428,7 +428,7 @@ final class PDFRendererRegressionTests: XCTestCase {
 
         let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
 
-        // Annotate four ink tiles with room for two in the ink cache.
+        // Annotate all four cells, then force eviction with full-size paper tiles.
         var penSettings = ToolSettings()
         penSettings.activeTool = .pen
         penSettings.penTip = .fineliner
@@ -443,6 +443,13 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
         )
+        fixture.renderer.tileCache.beginFrame()
+        for x in 0..<2 {
+            let key = TileKey(pageId: "pressure", tileX: x, tileY: 0, lodBucket: 0)
+            _ = try XCTUnwrap(fixture.renderer.tileCache.tile(for: key, pageRect: CGRect(x: x * 512, y: 0, width: 512, height: 512)))
+            fixture.renderer.tileCache.beginFrame()
+        }
+        XCTAssertFalse(fixture.renderer.tileCache.hasTiles(forPageId: fixture.page0.id))
         XCTAssertEqual(fixture.renderer.tileCache.tileCount, 2)
         XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
@@ -521,6 +528,7 @@ final class PDFRendererRegressionTests: XCTestCase {
         var frame = makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: zoom),
                                   viewSize: size, bridge: fixture.bridge)
         frame.contentScale = 2
+        frame.allowPDFDetailUpgrade = false
         frame.lockedTileZoom = zoom
         _ = fixture.renderer.renderOffscreen(into: target, state: frame)
         let repeated = fixture.renderer.renderOffscreen(into: target, state: frame)
@@ -542,6 +550,14 @@ final class PDFRendererRegressionTests: XCTestCase {
             XCTAssertGreaterThan(highlight.r, 220)
             XCTAssertLessThan(highlight.b, 235)
         }
+        // A new stroke outside the previous ink extent must appear on the lift frame.
+        settings.activeTool = .pen
+        fixture.bridge.setBrush(settings.toCBrushConfig(for: .purePaper))
+        let dirty = drawStroke(bridge: fixture.bridge, points: [(42, 18), (122, 18)], tStart: 25)
+        frame.fastStampPageId = fixture.page0.id
+        frame.fastStampDirtyRect = dirty.cgRect
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertLessThan(readPixel(target, x: 240, y: 54).b, 140)
         print("Annotated PDF repeated-frame redraws = \(repeated.dirtyTileCount)")
         XCTAssertEqual(repeated.dirtyTileCount, 0)
     }
