@@ -44,11 +44,12 @@ final class MetalInkRenderer {
 
     private struct VisiblePageTiles {
         let layout: PageLayoutFrame
-        let isPDF: Bool
+        enum Layers { case flattenedPaper, layeredPaper, pdf }
+        let layers: Layers
         let pdfBase: PDFBasePageTexture?
         let pdfDetail: PDFDetailTexture?
-        let hlTileStart: Int
-        let hlTileCount: Int
+        let underlayStart: Int
+        let underlayCount: Int
         let tileStart: Int
         let tileCount: Int
     }
@@ -56,7 +57,7 @@ final class MetalInkRenderer {
     // Pre-allocated per-frame scratch buffers to keep the 120Hz render loop allocation-free.
     private var visiblePageTilesScratch: [VisiblePageTiles] = []
     private var visibleTilesScratch: [CachedTile] = []
-    private var visiblePDFHighlightTilesScratch: [CachedTile] = []
+    private var visibleUnderlayTilesScratch: [CachedTile] = []
     private var visiblePageIdsScratch: Set<String> = []
     private var keepPageIdsScratch: Set<String> = []
     private var lastKeptPageIds: Set<String> = []
@@ -73,6 +74,12 @@ final class MetalInkRenderer {
 
     /// Lightweight per-frame telemetry returned to the optional on-device 120Hz benchmark harness.
     struct RenderMetrics: Sendable {
+        var restoredInkUploadBytes = 0
+        var restoreInkMs: Double = 0
+        var drewPDFBase = false
+        var renderWallMs: Double?
+        var inFlightWaitMs: Double?
+        var vertexUploadBytes: Int?
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
         var hasRemainingDirtyTiles: Bool = false
@@ -217,12 +224,13 @@ final class MetalInkRenderer {
             self.whitePlaceholderTexture = whiteTex
             self.visiblePageTilesScratch.reserveCapacity(8)
             self.visibleTilesScratch.reserveCapacity(48)
-            self.visiblePDFHighlightTilesScratch.reserveCapacity(24)
+            self.visibleUnderlayTilesScratch.reserveCapacity(24)
             self.visiblePageIdsScratch.reserveCapacity(8)
             self.keepPageIdsScratch.reserveCapacity(8)
             self.pdfKeepPageIdsScratch.reserveCapacity(8)
             self.mipmapPendingTexturesScratch.reserveCapacity(4)
             self.lassoPointsScratch.reserveCapacity(256)
+            self.pdfTextureCache.onTextureInstalled = { [weak self] in self?.updateTileBudget() }
             self.tileCache.onMemoryWarning = { [weak self] in
                 self?.trimIdleMemory()
             }
@@ -339,7 +347,10 @@ final class MetalInkRenderer {
     ) -> RenderMetrics {
         var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
 
+        let measureRender = state.benchmarkFrameId >= 0 && onFrameGPUCompleted != nil
+        let renderStart = measureRender ? CACurrentMediaTime() : nil
         inFlightSemaphore.wait()
+        if let renderStart { metrics.inFlightWaitMs = (CACurrentMediaTime() - renderStart) * 1000 }
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
         var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot])
@@ -348,7 +359,7 @@ final class MetalInkRenderer {
         defer {
             visibleTilesScratch.removeAll(keepingCapacity: true)
             visiblePageTilesScratch.removeAll(keepingCapacity: true)
-            visiblePDFHighlightTilesScratch.removeAll(keepingCapacity: true)
+            visibleUnderlayTilesScratch.removeAll(keepingCapacity: true)
             mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
             frameArenas[ringSlot] = arena.nextReusableBuffer(device: device)
             if !committed {
@@ -402,24 +413,19 @@ final class MetalInkRenderer {
         // Identify visible pages & prune caches keeping tight memory budget (<80 MB across 200+ pages).
         var minVisibleIdx = Int.max
         var maxVisibleIdx = -1
-        var anyVisiblePDF = false
+        let activeIsHL = state.bridge.activeStrokeIsHighlighter()
+        // During a zoom gesture one flattened tile covers both layers at the locked LOD.
+        var layerActivePaper = state.lockedTileZoom == nil || activeIsHL
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
         for i in 0..<layouts.count {
             if layouts[i].docFrame.intersects(visibleDocRect) {
                 if i < minVisibleIdx { minVisibleIdx = i }
                 if i > maxVisibleIdx { maxVisibleIdx = i }
                 visiblePageIdsScratch.insert(layouts[i].page.id)
-                if layouts[i].page.hasPDFBackground {
-                    anyVisiblePDF = true
-                }
             }
         }
 
-        tileCache.setMemoryBudget(
-            (anyVisiblePDF || pdfTextureCache.hasCachedTextures)
-                ? TileCache.pdfModeMemoryBytes
-                : TileCache.maxMemoryBytes
-        )
+        updateTileBudget()
 
         func visibleLocalRect(for layout: PageLayoutFrame) -> CGRect {
             visibleDocRect.intersection(layout.docFrame).offsetBy(dx: -layout.docFrame.minX, dy: -layout.docFrame.minY)
@@ -442,17 +448,21 @@ final class MetalInkRenderer {
         // A zoom-out exposes more page area. Fit the supersampled tiles in the cache so
         // consecutive frames don't evict and re-rasterize the same visible content.
         if minVisibleIdx <= maxVisibleIdx {
-            while lodBucket > nativeLOD.bucket {
+            while true {
                 var visibleTileCount = 0
                 for idx in minVisibleIdx...maxVisibleIdx {
                     let layout = layouts[idx]
                     let local = visibleLocalRect(for: layout)
                     guard !local.isNull && !local.isEmpty else { continue }
                     let bounds = tileBounds(in: local, tileSize: tileWorldPts)
-                    let passes = layout.page.hasPDFBackground ? 2 : 1
+                    let passes = layout.page.hasPDFBackground || (layerActivePaper && layout.page.id == activePage.id) ? 2 : 1
                     visibleTileCount += bounds.x.count * bounds.y.count * passes
                 }
                 if visibleTileCount <= tileCache.tileBudget { break }
+                if lodBucket <= nativeLOD.bucket {
+                    layerActivePaper = false
+                    break
+                }
                 lodBucket -= 1
                 tileWorldPts = CGFloat(TileCache.tilePixelSize) / pow(1.25, CGFloat(lodBucket))
             }
@@ -495,7 +505,7 @@ final class MetalInkRenderer {
         let tileStart = CACurrentMediaTime()
         visiblePageTilesScratch.removeAll(keepingCapacity: true)
         visibleTilesScratch.removeAll(keepingCapacity: true)
-        visiblePDFHighlightTilesScratch.removeAll(keepingCapacity: true)
+        visibleUnderlayTilesScratch.removeAll(keepingCapacity: true)
         mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
         var dirtyCount = 0
         var refreshDirtyCount = 0
@@ -558,9 +568,9 @@ final class MetalInkRenderer {
 
                 let bounds = tileBounds(in: visibleLocal, tileSize: tileWorldPts)
 
-                if layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page) {
-                    // Async 2-tier PDF background: 0.00 ms main-thread PDF CPU rasterization!
-                    let pdfBase = pdfTextureCache.baseTexture(for: layout.page, priority: 0)
+                let usePDF = layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page)
+                if usePDF || (layerActivePaper && layout.page.id == activePage.id) {
+                    let pdfBase = usePDF ? pdfTextureCache.baseTexture(for: layout.page, priority: 0) : nil
                     if let pdfBase, pdfBase.needsMipmaps {
                         mipmapPendingTexturesScratch.append(pdfBase.texture)
                         pdfBase.needsMipmaps = false
@@ -571,20 +581,20 @@ final class MetalInkRenderer {
                         CGFloat(PDFTextureCache.basePixelDimensions(for: layout.docFrame.size).width)
                             / max(layout.docFrame.width, 1.0)
                     }
-                    let pdfDetail = pdfTextureCache.detailTexture(
+                    let pdfDetail = usePDF ? pdfTextureCache.detailTexture(
                         for: layout.page,
                         visibleLocalRect: visibleLocal,
                         requiredPixelsPerPoint: screenPixelsPerPoint,
                         basePixelsPerPoint: estimatedBasePxPerPt,
                         allowRequest: state.allowPDFDetailUpgrade
-                    )
+                    ) : nil
 
-                    let hlStartIdx = visiblePDFHighlightTilesScratch.count
+                    let hlStartIdx = visibleUnderlayTilesScratch.count
                     let inkStartIdx = visibleTilesScratch.count
 
                     // Fast path for unannotated PDF pages: 2 O(1) spatial queries over visibleLocal skip
                     // the entire per-tile loop when the page has no cached tiles and zero visible strokes.
-                    var needTileLoop = tileCache.hasTiles(forPageId: layout.page.id)
+                    var needTileLoop = !usePDF || tileCache.hasTiles(forPageId: layout.page.id)
                     if !needTileLoop {
                         let visibleQuery = NotatorRect.from(visibleLocal.insetBy(dx: -4, dy: -4))
                         state.bridge.withPageRectVertices(
@@ -617,19 +627,34 @@ final class MetalInkRenderer {
                             )
                             let queryRect = NotatorRect.from(tileRect.insetBy(dx: -4, dy: -4))
 
+                            var refreshedPaperUnderlay = false
                             let hlKey = TileKey(
                                 pageId: layout.page.id,
                                 tileX: tx,
                                 tileY: ty,
                                 lodBucket: lodBucket,
-                                pass: 1
+                                pass: usePDF ? 1 : 3
                             )
                             if let existingHL = tileCache.existingTile(for: hlKey), !existingHL.isDirty {
-                                visiblePDFHighlightTilesScratch.append(existingHL)
+                                visibleUnderlayTilesScratch.append(existingHL)
                             } else if let existingHL = tileCache.existingTile(for: hlKey),
                                       canDeferRefresh(existingHL) {
                                 hasRemainingDirtyTiles = true
-                                visiblePDFHighlightTilesScratch.append(existingHL)
+                                visibleUnderlayTilesScratch.append(existingHL)
+                            } else if !usePDF {
+                                if let tile = tileCache.tile(for: hlKey, pageRect: tileRect) {
+                                    let wasRendered = tile.hasRenderedContent
+                                    rasterizePaperTile(tile, commandBuffer: commandBuffer, page: layout.page,
+                                                      bridge: state.bridge, arena: &arena)
+                                    tile.isDirty = false
+                                    tile.hasRenderedContent = true
+                                    dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                        refreshedPaperUnderlay = true
+                                    }
+                                    visibleUnderlayTilesScratch.append(tile)
+                                }
                             } else {
                                 let wasRendered = tileCache.existingTile(for: hlKey)?.hasRenderedContent ?? false
                                 var hasHL = false
@@ -654,7 +679,7 @@ final class MetalInkRenderer {
                                     if wasRendered {
                                         refreshDirtyCount += 1
                                     }
-                                    visiblePDFHighlightTilesScratch.append(tile)
+                                    visibleUnderlayTilesScratch.append(tile)
                                     hasHL = true
                                 }
                                 if !hasHL {
@@ -672,7 +697,7 @@ final class MetalInkRenderer {
                             if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
                                 visibleTilesScratch.append(existingInk)
                             } else if let existingInk = tileCache.existingTile(for: inkKey),
-                                      canDeferRefresh(existingInk) {
+                                      !refreshedPaperUnderlay && canDeferRefresh(existingInk) {
                                 hasRemainingDirtyTiles = true
                                 visibleTilesScratch.append(existingInk)
                             } else {
@@ -683,7 +708,10 @@ final class MetalInkRenderer {
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_INK
                                 ) { inkBuf in
-                                    guard let crop = annotationPixelBounds(inkBuf, in: tileRect),
+                                    guard inkBuf.count >= 3 else { return }
+                                    // A paper tile reserves room for new pen stamps anywhere in the cell.
+                                    let crop = usePDF ? annotationPixelBounds(inkBuf, in: tileRect) : nil
+                                    guard (!usePDF || crop != nil),
                                           let tile = tileCache.tile(for: inkKey, pageRect: tileRect, pixelCrop: crop)
                                     else { return }
                                     rasterizePDFInkTile(
@@ -696,7 +724,7 @@ final class MetalInkRenderer {
                                     tile.isDirty = false
                                     tile.hasRenderedContent = true
                                     dirtyCount += 1
-                                    if wasRendered {
+                                    if wasRendered && !refreshedPaperUnderlay {
                                         refreshDirtyCount += 1
                                     }
                                     visibleTilesScratch.append(tile)
@@ -713,11 +741,11 @@ final class MetalInkRenderer {
                     visiblePageTilesScratch.append(
                         VisiblePageTiles(
                             layout: layout,
-                            isPDF: true,
+                            layers: usePDF ? .pdf : .layeredPaper,
                             pdfBase: pdfBase,
                             pdfDetail: pdfDetail,
-                            hlTileStart: hlStartIdx,
-                            hlTileCount: visiblePDFHighlightTilesScratch.count - hlStartIdx,
+                            underlayStart: hlStartIdx,
+                            underlayCount: visibleUnderlayTilesScratch.count - hlStartIdx,
                             tileStart: inkStartIdx,
                             tileCount: visibleTilesScratch.count - inkStartIdx
                         )
@@ -737,7 +765,7 @@ final class MetalInkRenderer {
                                 tileX: tx,
                                 tileY: ty,
                                 lodBucket: lodBucket,
-                                pass: layout.page.hasPDFBackground ? 2 : 0
+                                pass: 2
                             )
                             guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
                             if tile.isDirty {
@@ -769,11 +797,11 @@ final class MetalInkRenderer {
                         visiblePageTilesScratch.append(
                             VisiblePageTiles(
                                 layout: layout,
-                                isPDF: false,
+                                layers: .flattenedPaper,
                                 pdfBase: nil,
                                 pdfDetail: nil,
-                                hlTileStart: 0,
-                                hlTileCount: 0,
+                                underlayStart: 0,
+                                underlayCount: 0,
                                 tileStart: tileStartIdx,
                                 tileCount: count
                             )
@@ -806,7 +834,7 @@ final class MetalInkRenderer {
 
                 prefetchPages: for idx in prefetchStart...prefetchEnd {
                     let layout = layouts[idx]
-                    guard !layout.page.hasPDFBackground else { continue }
+                    guard !layout.page.hasPDFBackground, !(layerActivePaper && layout.page.id == activePage.id) else { continue }
                     tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                     let pageW = layout.docFrame.width
                     let pageH = layout.docFrame.height
@@ -836,7 +864,7 @@ final class MetalInkRenderer {
                                 tileX: tx,
                                 tileY: ty,
                                 lodBucket: lodBucket,
-                                pass: 0
+                                pass: 2
                             )
                             if tileCache.isCachedAndClean(for: key) {
                                 continue
@@ -946,9 +974,6 @@ final class MetalInkRenderer {
         )
         let zoomF = Float(state.camera.zoom)
 
-        let activeIsHL = state.bridge.activeStrokeIsHighlighter()
-        let highlightBehindPDFInk = activeIsHL && activePage.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: activePage)
-
         // Layer 1: Blit PDF backgrounds & cached ink/paper tiles clipped cleanly to each page's scissor rect.
         func blitQuad(texture: MTLTexture, docRect: CGRect) {
             let screenTL = state.camera.pageToScreen(docRect.origin)
@@ -980,13 +1005,14 @@ final class MetalInkRenderer {
             guard ex > sx && ey > sy else { continue }
             encoder.setScissorRect(MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy))
 
-            if entry.isPDF {
+            if entry.layers != .flattenedPaper {
                 // 1a. PDF background (Tier 1 mipmapped base page or instant white placeholder + Tier 2 Retina detail)
                 encoder.setRenderPipelineState(shaders.tileBlitPipeline)
                 if let base = entry.pdfBase {
+                    metrics.drewPDFBase = true
                     encoder.setFragmentSamplerState(shaders.pdfTileSampler, index: 0)
                     blitQuad(texture: base.texture, docRect: docFrame)
-                } else {
+                } else if entry.layers == .pdf {
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
                     blitQuad(texture: whitePlaceholderTexture, docRect: docFrame)
                 }
@@ -1001,13 +1027,13 @@ final class MetalInkRenderer {
                     blitQuad(texture: detail.texture, docRect: detailDocRect)
                 }
 
-                // 1b. Committed PDF highlighters (optical multiply preserves pure black PDF text)
-                if entry.hlTileCount > 0 {
-                    encoder.setRenderPipelineState(shaders.pdfHighlighterBlitPipeline)
+                // Paper tiles include committed highlights. Transparent PDF highlights multiply over the PDF.
+                if entry.underlayCount > 0 {
+                    encoder.setRenderPipelineState(entry.layers == .layeredPaper ? shaders.tileBlitPipeline : shaders.pdfHighlighterBlitPipeline)
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
-                    let hlEnd = entry.hlTileStart + entry.hlTileCount
-                    for i in entry.hlTileStart..<hlEnd {
-                        let tile = visiblePDFHighlightTilesScratch[i]
+                    let hlEnd = entry.underlayStart + entry.underlayCount
+                    for i in entry.underlayStart..<hlEnd {
+                        let tile = visibleUnderlayTilesScratch[i]
                         let tileDocRect = CGRect(
                             x: docFrame.minX + tile.textureRect.minX,
                             y: docFrame.minY + tile.textureRect.minY,
@@ -1018,9 +1044,9 @@ final class MetalInkRenderer {
                     }
                 }
 
-                if highlightBehindPDFInk && entry.layout.page.id == activePage.id {
+                if activeIsHL && entry.layout.page.id == activePage.id {
                     encodeLiveStroke(
-                        state: state, pipeline: shaders.highlighterMultiplyPipeline,
+                        state: state, pipeline: entry.layers == .layeredPaper && activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline,
                         encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
                         arena: &arena
                     )
@@ -1087,7 +1113,9 @@ final class MetalInkRenderer {
             }
         }
 
-        if !highlightBehindPDFInk {
+        let highlightBehindCachedInk = activeIsHL && (layerActivePaper ||
+            (activePage.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: activePage)))
+        if !highlightBehindCachedInk {
             let activePipeline = if activeIsHL {
                 activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline
             } else {
@@ -1100,9 +1128,11 @@ final class MetalInkRenderer {
             )
         }
 
-        // Procedural paper shares one tile with committed ink. Restore the ink under
+        // If the two-layer working set exceeds the tile budget, keep flattened paper and restore ink under
         // the live marker so its appearance matches the committed behind-ink pass.
-        if activeIsHL && !highlightBehindPDFInk {
+        if activeIsHL && !highlightBehindCachedInk {
+            let restoreStart = renderStart.map { _ in CACurrentMediaTime() }
+            let bytesBeforeRestore = arena.totalBytesWritten
             var minX = Float.infinity
             var minY = Float.infinity
             var maxX = -Float.infinity
@@ -1127,6 +1157,10 @@ final class MetalInkRenderer {
                         opacityScale: 1.0, overrideColor: .zero, arena: &arena
                     )
                 }
+            }
+            if let restoreStart {
+                metrics.restoreInkMs = (CACurrentMediaTime() - restoreStart) * 1000
+                metrics.restoredInkUploadBytes = arena.totalBytesWritten - bytesBeforeRestore
             }
         }
 
@@ -1204,8 +1238,12 @@ final class MetalInkRenderer {
             if let gpuCallback {
                 let start = cb.gpuStartTime
                 let end = cb.gpuEndTime
-                if end >= start && start > 0 {
+                if cb.status == .error {
+                    gpuCallback(frameId, -2)
+                } else if end >= start && start > 0 {
                     gpuCallback(frameId, (end - start) * 1000.0)
+                } else {
+                    gpuCallback(frameId, -3) // Completed without GPU timestamps.
                 }
             }
         }
@@ -1231,6 +1269,10 @@ final class MetalInkRenderer {
         commandBuffer.commit()
         if waitUntilCompleted {
             commandBuffer.waitUntilCompleted()
+        }
+        if let renderStart {
+            metrics.renderWallMs = (CACurrentMediaTime() - renderStart) * 1000
+            metrics.vertexUploadBytes = arena.totalBytesWritten
         }
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics
@@ -1383,6 +1425,11 @@ final class MetalInkRenderer {
         encoder.endEncoding()
     }
 
+    private func updateTileBudget() {
+        let total = TileCache.pdfModeMemoryBytes + PDFTextureCache.maxBaseMemoryBytes + PDFTextureCache.maxDetailMemoryBytes
+        tileCache.setMemoryBudget(min(TileCache.maxMemoryBytes, total - pdfTextureCache.currentMemoryBytes))
+    }
+
     /// Rasterizes a procedural paper page tile (paper template -> non-compounding highlighters -> pen/pencil).
     private func rasterizePaperTile(
         _ tile: CachedTile,
@@ -1465,20 +1512,21 @@ final class MetalInkRenderer {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        // Pen & Graphite Pencil ON TOP of highlighters
-        bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
-            guard !inkBuf.isEmpty else { return }
-            encodeVertices(
-                inkBuf,
-                pipeline: shaders.inkPipeline,
-                encoder: encoder,
-                viewProj: tileProj,
-                page: page,
-                zoom: pixelsPerPoint,
-                opacityScale: 1.0,
-                overrideColor: .zero,
-                arena: &arena
-            )
+        if tile.key.pass == 2 {
+            bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
+                guard !inkBuf.isEmpty else { return }
+                encodeVertices(
+                    inkBuf,
+                    pipeline: shaders.inkPipeline,
+                    encoder: encoder,
+                    viewProj: tileProj,
+                    page: page,
+                    zoom: pixelsPerPoint,
+                    opacityScale: 1.0,
+                    overrideColor: .zero,
+                    arena: &arena
+                )
+            }
         }
 
         encoder.endEncoding()

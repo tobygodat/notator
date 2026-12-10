@@ -257,36 +257,6 @@ struct EditorCanvasScreen: View {
                         .animation(NotatorTokens.Motion.squeezePalette(reduceMotion: reduceMotion), value: store.isSqueezePaletteVisible)
                 }
 
-                // 7. Live 120Hz Benchmark Progress Pill (non-blocking)
-                if store.isBenchmarkRunning, let progress = store.benchmarkProgressText {
-                    VStack {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .tint(NotatorTokens.accentPrimary)
-                            Text(progress)
-                                .font(NotatorTokens.Typography.numericReadout)
-                                .foregroundStyle(NotatorTokens.inkPrimary)
-                            Button {
-                                store.cancelBenchmark()
-                            } label: {
-                                Text("Stop")
-                                    .font(NotatorTokens.Typography.sectionLabel)
-                                    .foregroundStyle(NotatorTokens.semanticDestructive)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule().fill(NotatorTokens.surfaceControl))
-                            }
-                            .buttonStyle(NotatorPressButtonStyle())
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(height: 44)
-                        .solidPopoverSurface(cornerRadius: 22)
-                        .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
-                        Spacer()
-                    }
-                    .transition(.opacity)
-                }
-
                 // 7a. Opt-In Physical Pencil Latency Recording Pill (non-blocking)
                 if store.isPencilLatencyRecording || store.isPencilLatencyFinalizing {
                     VStack {
@@ -468,9 +438,9 @@ struct EditorCanvasScreen: View {
         .sheet(item: $store.latestBenchmarkReport) { report in
             BenchmarkResultsSheet(
                 report: report,
-                onRerun: {
+                onRerun: { usePDF in
                     store.latestBenchmarkReport = nil
-                    store.startBenchmark(iterations: 5)
+                    store.startBenchmark(iterations: 5, usePDF: usePDF)
                 },
                 onDismiss: {
                     store.latestBenchmarkReport = nil

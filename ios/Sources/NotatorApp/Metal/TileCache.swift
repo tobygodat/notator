@@ -4,9 +4,10 @@ import Metal
 import UIKit
 
 /// Coordinate key for a committed 512x512 page tile at a quantized zoom LOD bucket.
-/// `pass == 0`: full paper+ink tile (procedural pages) or transparent premultiplied ink tile (PDF pages).
-/// `pass == 1`: transparent premultiplied max-blended highlighter tile (PDF pages).
-/// `pass == 2`: procedural fallback for an unavailable PDF asset.
+/// `pass == 0`: transparent premultiplied ink tile.
+/// `pass == 1`: transparent premultiplied max-blended highlighter tile.
+/// `pass == 2`: flattened procedural paper and ink tile.
+/// `pass == 3`: procedural paper and committed highlights beneath a live marker.
 struct TileKey: Hashable, Sendable {
     let pageId: String
     let tileX: Int
@@ -68,7 +69,7 @@ private final class NotificationToken {
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 48 * 1024 * 1024 // 48 MB cap (trimmed to 24 MB while PDF caches are active)
+    static let maxMemoryBytes: Int = 48 * 1024 * 1024
     static let pdfModeMemoryBytes: Int = 24 * 1024 * 1024
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
@@ -200,11 +201,10 @@ final class TileCache {
         }
     }
 
-    /// Returns existing clean (already rasterized) primary-pass (`pass == 0`) tiles in `lodBucket`
-    /// intersecting `dirtyPageRect` so opaque Pen/Pencil commits never stamp onto PDF highlighter tiles.
+    /// Incremental opaque ink must reach both cached representations when switching tools.
     func cleanTiles(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) -> [CachedTile] {
         var result: [CachedTile] = []
-        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket == lodBucket && tile.key.pass == 0 && !tile.isDirty {
+        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket == lodBucket && (tile.key.pass == 0 || tile.key.pass == 2) && !tile.isDirty {
             if tile.pageRect.intersects(dirtyPageRect) {
                 result.append(tile)
             }

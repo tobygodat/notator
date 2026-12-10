@@ -413,6 +413,7 @@ final class PDFTextureCache {
     private var memoryWarningToken: PDFCacheNotificationToken?
 
     /// Invoked on `@MainActor` whenever a background PDF texture finishes uploading and is ready to composite.
+    var onTextureInstalled: (() -> Void)?
     var onTextureReady: (() -> Void)?
 
     private let pdfStore: PDFDocumentStore
@@ -446,7 +447,6 @@ final class PDFTextureCache {
     }
 
     var currentMemoryBytes: Int { baseBytes + detailBytes }
-    var hasCachedTextures: Bool { !baseTextures.isEmpty || !detailTextures.isEmpty }
 
     func beginFrame() {
         frameCounter &+= 1
@@ -729,6 +729,7 @@ final class PDFTextureCache {
             entry.lastUsedFrame = frameCounter
             detailTextures[job.pageId] = entry
             detailBytes += result.byteCost
+            onTextureInstalled?()
             onTextureReady?()
         } else {
             if inFlightBase[job.pageId]?.requestId == job.requestId {
@@ -755,6 +756,7 @@ final class PDFTextureCache {
             entry.lastUsedFrame = frameCounter
             baseTextures[job.pageId] = entry
             baseBytes += result.byteCost
+            onTextureInstalled?()
             if isVisible {
                 onTextureReady?()
             }

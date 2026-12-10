@@ -151,6 +151,38 @@ public struct RootWorkspaceView: View {
             .overlayPreferenceValue(PopoverAnchorPreferenceKey.self) { anchors in
                 rootNewNotePopoverOverlay(anchors: anchors)
             }
+            .allowsHitTesting(!store.isBenchmarkRunning)
+            .accessibilityHidden(store.isBenchmarkRunning)
+            .overlay {
+                if store.isBenchmarkRunning, let progress = store.benchmarkProgressText {
+                    VStack {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .tint(NotatorTokens.accentPrimary)
+                            Text(progress)
+                                .font(NotatorTokens.Typography.numericReadout)
+                                .foregroundStyle(NotatorTokens.inkPrimary)
+                            Button {
+                                store.cancelBenchmark()
+                            } label: {
+                                Text("Stop")
+                                    .font(NotatorTokens.Typography.sectionLabel)
+                                    .foregroundStyle(NotatorTokens.semanticDestructive)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(NotatorTokens.surfaceControl))
+                            }
+                            .buttonStyle(NotatorPressButtonStyle())
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                        .solidPopoverSurface(cornerRadius: 22)
+                        .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
+            }
         }
         .tint(NotatorTokens.accentPrimary)
     }

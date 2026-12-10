@@ -58,6 +58,14 @@ On Linux, Metal shaders compile at first launch via `MTLDevice.makeLibrary(sourc
 - **iPad Simulator**: Build and launch from macOS (or a linked Mac over Tailscale) because Linux does not ship an iPadOS simulator.
 - **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install, or upload to TestFlight via `xtool` without UDID registration.
 
+## Measure canvas performance
+
+From an open note, choose **More Options → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.
+
+For automated Release runs, launch with `--perf-bench --perf-bench-iterations=5`. Add `--perf-bench-pdf` for the PDF fixture. Compare matching workload versions, page types, input loops, display rates and thermal conditions. Check `validationFailures`, frame counts, and missing or failed presentations before interpreting percentiles. Each workload reports CPU render wall time (including in-flight waits), GPU time, bytes copied into Metal vertex buffers, and the portion spent restoring committed ink over a live highlighter. Hardware reports include intervals between presented frames and frame-start-to-presentation latency.
+
+Use the physical Pencil latency recorder with a real Pencil for contact-to-presentation measurements. It reports first contact separately from continuous writing, and splits continuous results by the update phase that rendered the frame. The synthetic suite feeds the ink engine directly.
+
 ## TestFlight
 
 On macOS, install XcodeGen (`brew install xcodegen`) and add the Apple Distribution identity and the App Store provisioning profile for `com.tobygodat.notator` to Xcode. Run the release script with the next available build number:

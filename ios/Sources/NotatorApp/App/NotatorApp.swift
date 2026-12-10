@@ -11,6 +11,7 @@ public struct NotatorApplication: App {
         WindowGroup {
             RootWorkspaceView(store: store)
                 .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .background && store.isBenchmarkRunning { store.cancelBenchmark() }
                     if newPhase != .active {
                         store.saveWorkspacePreferences()
                         store.flushPendingPageSave(force: true)

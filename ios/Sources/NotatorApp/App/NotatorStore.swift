@@ -242,6 +242,7 @@ public final class NotatorStore {
     func unregisterCanvasHost(_ token: UUID) {
         guard activeCanvasHostToken == token else { return }
         activeCanvasHostToken = nil
+        if isBenchmarkRunning { cancelBenchmark() }
         cancelPencilLatencyRecording()
         if let currentCanvas = canvasView, currentCanvas.isSwappedOnInputModeChange, currentCanvas.window == nil {
             canvasView = nil
@@ -260,6 +261,7 @@ public final class NotatorStore {
             return
         }
 
+        if isBenchmarkRunning, canvasView !== view { cancelBenchmark() }
         self.canvasView = view
         tornDownSwappedCanvas = nil
         if !view.isSwappedOnInputModeChange {
@@ -439,6 +441,7 @@ public final class NotatorStore {
     }
 
     public func closeActiveNotebookToLibrary() {
+        if isBenchmarkRunning { cancelBenchmark() }
         writingStripView?.cancelActiveStrokeIfNeeded()
         cancelPencilLatencyRecording()
         rememberCanvasPosition()
@@ -483,6 +486,7 @@ public final class NotatorStore {
     }
 
     public func duplicateNotebook(id: String) {
+        guard id != benchmarkRunner.benchmarkNotebookId else { return }
         if bridge.duplicateNotebook(id: id) != nil {
             reloadLibrary()
         }
@@ -1609,8 +1613,12 @@ public final class NotatorStore {
         }
     }
 
-    public func startBenchmark(iterations: Int = 5) {
+    public func startBenchmark(iterations: Int = 5, usePDF: Bool? = nil) {
         guard !isBenchmarkRunning, let canvasView else { return }
+        guard !canvasView.hasActiveTouch, !isWritingStripStrokeActive else {
+            showWhisper("Finish the gesture before starting the benchmark")
+            return
+        }
         if hasPendingPencilLatencyStart || isPencilLatencyRecording || isPencilLatencyFinalizing {
             cancelPencilLatencyRecording()
         }
@@ -1621,6 +1629,7 @@ public final class NotatorStore {
             store: self,
             canvasView: canvasView,
             iterations: iterations,
+            usePDF: usePDF ?? (activePage?.hasPDFBackground == true),
             onProgress: { [weak self] _, _, status in
                 self?.benchmarkProgressText = status
             },
@@ -1643,7 +1652,8 @@ public final class NotatorStore {
         didTriggerLaunchBenchmark = true
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(450))
-            self?.startBenchmark(iterations: InkBenchmarkRunner.launchIterations)
+            self?.startBenchmark(iterations: InkBenchmarkRunner.launchIterations,
+                                 usePDF: ProcessInfo.processInfo.arguments.contains("--perf-bench-pdf"))
         }
     }
 

@@ -65,6 +65,7 @@ struct NotebookPosition: Codable {
     let pageID: String
     let pageCenter: CGPoint
     let relativeZoom: CGFloat
+    var fitsPage: Bool? = nil
 }
 
 public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {

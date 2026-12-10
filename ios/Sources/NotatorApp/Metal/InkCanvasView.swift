@@ -391,6 +391,7 @@ final class MetalInkCanvasUIView: UIView {
     private var isPanFallbackPinching: Bool = false
     private var panTwoFingerStartDistance: CGFloat = 0
     private var isBenchmarkActive: Bool = false
+    private(set) var benchmarkDrawableMisses = 0
     /// Brief ProMotion warm-stay window after pen lift (0% GPU work when `!needsRender`,
     /// avoids 120Hz -> 24Hz -> 120Hz ramp-up stutter between letters of a word).
     private var keepWarmUntil: CFTimeInterval = 0
@@ -478,7 +479,7 @@ final class MetalInkCanvasUIView: UIView {
     private var zoomMotion: ZoomMotion = .idle
     private var lastPhysicsTimestamp: CFTimeInterval = 0
 
-    private var isCameraPhysicsActive: Bool {
+    var isCameraPhysicsActive: Bool {
         xMotion != .idle || yMotion != .idle || zoomMotion != .idle
     }
 
@@ -486,9 +487,11 @@ final class MetalInkCanvasUIView: UIView {
         isPanning || isAnyPinching || isCameraPhysicsActive
     }
 
-    private var isUserInteracting: Bool {
-        activeStylusTouch != nil || !rulerTouches.isEmpty || isCameraMoving
+    var hasActiveTouch: Bool {
+        activeStylusTouch != nil || !rulerTouches.isEmpty || isPanning || isAnyPinching
     }
+
+    private var isUserInteracting: Bool { hasActiveTouch || isCameraPhysicsActive }
 
     // Optional live benchmark hooks (nil during normal writing)
     var benchmarkFrameTick: ((_ frameTimestamp: CFTimeInterval, _ now: CFTimeInterval) -> Int?)?
@@ -502,8 +505,8 @@ final class MetalInkCanvasUIView: UIView {
 
     // Camera, responsive screen-fit, and gesture tracking
     private(set) var camera = CanvasCamera()
-    private var fitPageZoom: CGFloat = 1.0
-    private var fitWidthZoom: CGFloat = 1.0
+    private(set) var fitPageZoom: CGFloat = 1.0
+    private(set) var fitWidthZoom: CGFloat = 1.0
     private var hasInitializedCamera: Bool = false
     private var lastLayoutSize: CGSize = .zero
     private var lastSafeAreaInsets: UIEdgeInsets = .zero
@@ -789,6 +792,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     func tearDownInputLoops() {
+        if store?.isBenchmarkRunning == true, store?.canvasView === self { store?.cancelBenchmark() }
         lastDisplayLinkTargetTimestamp = 0
         displayLinkProxy?.stop()
         displayLinkProxy = nil
@@ -1152,6 +1156,7 @@ final class MetalInkCanvasUIView: UIView {
     func setBenchmarkActive(_ active: Bool) {
         isBenchmarkActive = active
         if active {
+            benchmarkDrawableMisses = 0
             requestRedraw()
         }
     }
@@ -1224,6 +1229,7 @@ final class MetalInkCanvasUIView: UIView {
         isStrokeActive = active
         if !active {
             flushPendingCommittedDirtyRect()
+            handleViewportGeometryChangedIfNeeded()
         }
     }
 
@@ -1306,8 +1312,11 @@ final class MetalInkCanvasUIView: UIView {
         let targetTopY = scaledH <= usable.height
             ? usable.minY + (usable.height - scaledH) * 0.5
             : usable.minY
+        // Keep the reading column where possible when jumping between different paper widths.
+        let leading = -layout.docFrame.minX * targetZoom
+        let trailing = bounds.width - layout.docFrame.maxX * targetZoom
         let raw = CGPoint(
-            x: camera.offset.x,
+            x: min(max(camera.offset.x, min(leading, trailing)), max(leading, trailing)),
             y: targetTopY - layout.docFrame.minY * targetZoom
         )
         let targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
@@ -1373,25 +1382,20 @@ final class MetalInkCanvasUIView: UIView {
     func position(in notebookID: String) -> NotebookPosition? {
         guard notebookID == currentNotebookId, hasInitializedCamera, fitPageZoom > 0 else { return nil }
         let usable = usableViewportRect()
-        let relativeZoom: CGFloat
-        if writingStripReservedBottomHeight > 0.5 {
-            let isAtFitPage = abs(camera.zoom - fitPageZoom) < max(0.02 * fitPageZoom, 0.015)
-            if isAtFitPage {
-                relativeZoom = 1.0
-            } else {
-                let baseUsable = usableViewportRect(excludingWritingStrip: true)
-                let baseFitPage = computeFitMetrics(for: baseUsable, viewportWidth: bounds.width).fitPage
-                let referenceFitZoom = baseFitPage > 0 ? baseFitPage : fitPageZoom
-                relativeZoom = camera.zoom / referenceFitZoom
-            }
-        } else {
-            relativeZoom = camera.zoom / fitPageZoom
-        }
+        let fitsPage = writingStripReservedBottomHeight > 0.5
+            ? abs(camera.zoom - fitPageZoom) < max(0.02 * fitPageZoom, 0.015)
+            : camera.zoom == fitPageZoom
         return NotebookPosition(
             pageID: currentPage.id,
             pageCenter: screenToActivePage(CGPoint(x: usable.midX, y: usable.midY)),
-            relativeZoom: relativeZoom
+            relativeZoom: fitsPage ? 1.0 : camera.zoom / fullViewportFitZoom,
+            fitsPage: fitsPage
         )
+    }
+
+    private var fullViewportFitZoom: CGFloat {
+        guard writingStripReservedBottomHeight > 0.5 else { return fitPageZoom }
+        return computeFitMetrics(for: usableViewportRect(excludingWritingStrip: true), viewportWidth: bounds.width).fitPage
     }
 
     private func restoreNotebookPosition() {
@@ -1405,7 +1409,9 @@ final class MetalInkCanvasUIView: UIView {
         let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
         fitPageZoom = metrics.fitPage
         fitWidthZoom = metrics.fitWidth
-        let zoom = min(max(position.relativeZoom * fitPageZoom, minAllowedZoom), maxAllowedZoom)
+        let fitsPage = position.fitsPage ?? (position.relativeZoom == 1)
+        let savedZoom = fitsPage ? fitPageZoom : position.relativeZoom * fullViewportFitZoom
+        let zoom = min(max(savedZoom, minAllowedZoom), maxAllowedZoom)
         let origin = activePageLayout.docFrame.origin
         let offset = CGPoint(
             x: usable.midX - (origin.x + position.pageCenter.x) * zoom,
@@ -1414,7 +1420,7 @@ final class MetalInkCanvasUIView: UIView {
         animateOrApplyCamera(targetZoom: zoom, targetOffset: clampedOffsetRange(for: zoom).clamp(offset), animated: false)
     }
 
-    private func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
+    func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
         if persistPreference {
             store?.setPreferredFitMode(.fitWidth)
         }
@@ -1528,7 +1534,7 @@ final class MetalInkCanvasUIView: UIView {
         return clampedOffsetRange(for: zoom).clamp(raw)
     }
 
-    private func fitPageToViewport(animated: Bool = false, persistPreference: Bool = false) {
+    func fitPageToViewport(animated: Bool = false, persistPreference: Bool = false) {
         if persistPreference {
             store?.setPreferredFitMode(.fitPage)
         }
@@ -1628,11 +1634,10 @@ final class MetalInkCanvasUIView: UIView {
             dockEdge: lastDockEdge,
             writingStripBottomInset: lastWritingStripReservedBottomHeight
         )
-        let oldFitPageZoom = fitPageZoom
-        let oldFitWidthZoom = fitWidthZoom
-        let wasAtFitPage = abs(camera.zoom - oldFitPageZoom) < max(0.02 * oldFitPageZoom, 0.015)
+        let previousFit = computeFitMetrics(for: oldUsable, viewportWidth: lastLayoutSize.width)
+        let wasAtFitPage = abs(camera.zoom - previousFit.fitPage) < max(0.02 * previousFit.fitPage, 0.015)
         let wasAtFitWidth = !wasAtFitPage &&
-            abs(camera.zoom - oldFitWidthZoom) < max(0.02 * oldFitWidthZoom, 0.015)
+            abs(camera.zoom - previousFit.fitWidth) < max(0.02 * previousFit.fitWidth, 0.015)
 
         recordViewportGeometry()
 
@@ -2064,6 +2069,7 @@ final class MetalInkCanvasUIView: UIView {
 
         controller.waitingForDrawable = fetch.drawable == nil
         guard let drawable = fetch.drawable else {
+            if isBenchmarkActive { benchmarkDrawableMisses += 1 }
             // Retain the Pencil batch through a missed frame so the reported latency includes the delay.
             needsRender = true
             return
@@ -2269,7 +2275,7 @@ final class MetalInkCanvasUIView: UIView {
         if recordedLatencySlotId >= 0 {
             pencilLatencyRecorder?.recordFrameSubmitted(slotId: recordedLatencySlotId, submitTime: CACurrentMediaTime())
         }
-        if benchmarkFrameId >= 0 {
+        if isBenchmarkActive {
             benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
         }
     }
@@ -2592,11 +2598,12 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func endPinchSession(keepPanningIfSingleFinger: Bool) {
+        defer { handleViewportGeometryChangedIfNeeded() }
         lastPinchTouchCount = 0
 
         // Rebase simultaneous pan gesture if 1 finger remains down -> zero teleport
         panGesture.setTranslation(.zero, in: self)
-        lastPanTouchCount = panGesture.numberOfTouches
+        lastPanTouchCount = keepPanningIfSingleFinger ? 0 : panGesture.numberOfTouches
         rawCameraOffset = camera.offset
 
         var targetZoom = min(max(rawPinchZoom, minAllowedZoom), maxAllowedZoom)
@@ -2659,7 +2666,28 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    private func shouldCancelNavigation(_ recognizer: UIGestureRecognizer) -> Bool {
+        recognizer.state == .cancelled || recognizer.state == .failed ||
+            (recognizer.state == .ended && (activeStylusTouch != nil || !rulerTouches.isEmpty))
+    }
+
+    private func settleCancelledNavigation() {
+        guard !isCameraMoving else { return }
+        finishCameraSettle()
+        handleViewportGeometryChangedIfNeeded()
+        recoverOutOfBoundsIfIdle()
+        requestRedraw()
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        if shouldCancelNavigation(recognizer) {
+            guard isPanning else { return }
+            isPanning = false
+            isPanFallbackPinching = false
+            resetPullToAddIndicator()
+            settleCancelledNavigation()
+            return
+        }
         // When finger drawing is toggled ON, require 2 fingers for panning so 1 finger can draw
         if toolSettings.drawWithFinger && recognizer.numberOfTouches < 2 && recognizer.state == .began {
             return
@@ -2705,23 +2733,22 @@ final class MetalInkCanvasUIView: UIView {
             store?.dismissPopoverIfNeeded()
 
         case .changed:
-            if isPinching {
+            let touchCount = recognizer.numberOfTouches
+            if isPinching && (touchCount != 1 || toolSettings.drawWithFinger) {
                 // Unified 2-finger pinch owns centroid translation while pinching
                 if isPanFallbackPinching {
                     isPanFallbackPinching = false
                 }
                 recognizer.setTranslation(.zero, in: self)
-                lastPanTouchCount = recognizer.numberOfTouches
                 resetPullToAddIndicator()
+                lastPanTouchCount = touchCount
                 return
             }
 
             // Rebase baseline whenever finger count changes mid-gesture -> zero finger-lift teleport!
-            let touchCount = recognizer.numberOfTouches
-            if touchCount != lastPanTouchCount {
-                let wasFallbackPinching = isPanFallbackPinching
+            if touchCount != lastPanTouchCount || isPinching {
+                let wasPinching = isAnyPinching
                 isPanFallbackPinching = false
-                lastPanTouchCount = touchCount
                 recognizer.setTranslation(.zero, in: self)
                 rawCameraOffset = camera.offset
                 panAxisLock = .undecided
@@ -2737,10 +2764,12 @@ final class MetalInkCanvasUIView: UIView {
                     pinchCentroidVelocity = .zero
                 } else {
                     panTwoFingerStartDistance = 0
-                    if wasFallbackPinching {
+                    if wasPinching {
+                        isPinching = false
                         endPinchSession(keepPanningIfSingleFinger: touchCount == 1)
                     }
                 }
+                lastPanTouchCount = touchCount
                 return
             }
 
@@ -2829,7 +2858,9 @@ final class MetalInkCanvasUIView: UIView {
             }
             requestRedraw()
 
-        case .ended, .cancelled, .failed:
+        case .ended:
+            guard isPanning else { return }
+            defer { handleViewportGeometryChangedIfNeeded() }
             let wasFallbackPinching = isPanFallbackPinching
             isPanning = false
             isPanFallbackPinching = false
@@ -2899,6 +2930,16 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        if shouldCancelNavigation(recognizer) {
+            guard isPinching else { return }
+            isPinching = false
+            if isPanning {
+                endPinchSession(keepPanningIfSingleFinger: true)
+            } else {
+                settleCancelledNavigation()
+            }
+            return
+        }
         guard activeStylusTouch?.type != .pencil, rulerTouches.isEmpty else { return }
         cancelDirectFingerStrokeIfActive()
 
@@ -2943,10 +2984,11 @@ final class MetalInkCanvasUIView: UIView {
 
             applyPinchUpdate(centroid: centroid, cumulativeScale: recognizer.scale, now: now)
 
-        case .ended, .cancelled, .failed:
+        case .ended:
             guard isPinching else { return }
             isPinching = false
-            endPinchSession(keepPanningIfSingleFinger: false)
+            let continuingPan = isPanning && panGesture.numberOfTouches == 1 && !toolSettings.drawWithFinger
+            endPinchSession(keepPanningIfSingleFinger: continuingPan)
 
         default:
             break
@@ -3653,6 +3695,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard store?.isBenchmarkRunning != true else { return }
         // Batch delayed wireless Apple Pencil force/altitude/azimuth packets into ONE FFI call.
         // Only invalidate cached committed tiles when `committed_changed != 0`; active-stroke-only
         // updates trigger `requestRedraw()` with ZERO mid-stroke tile invalidations!
@@ -3677,12 +3720,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        var removedRuler = false
         if !rulerTouches.isEmpty {
             let before = rulerTouches.count
             rulerTouches.removeAll { touches.contains($0) }
             if rulerTouches.count != before {
-                removedRuler = true
                 if !rulerTouches.isEmpty {
                     rebaseRulerTouchBaseline()
                 }
@@ -3693,18 +3734,14 @@ final class MetalInkCanvasUIView: UIView {
             finishActiveStroke(cancelled: false, touch: touch, event: event)
             return
         }
-        if !removedRuler {
-            recoverOutOfBoundsIfIdle()
-        }
+        recoverOutOfBoundsIfIdle()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        var removedRuler = false
         if !rulerTouches.isEmpty {
             let before = rulerTouches.count
             rulerTouches.removeAll { touches.contains($0) }
             if rulerTouches.count != before {
-                removedRuler = true
                 if !rulerTouches.isEmpty {
                     rebaseRulerTouchBaseline()
                 }
@@ -3715,26 +3752,27 @@ final class MetalInkCanvasUIView: UIView {
             finishActiveStroke(cancelled: true, touch: touch, event: event)
             return
         }
-        if !removedRuler {
-            recoverOutOfBoundsIfIdle()
-        }
+        recoverOutOfBoundsIfIdle()
     }
 
     private func recoverOutOfBoundsIfIdle() {
         guard !isPanning, !isAnyPinching, activeStylusTouch == nil, rulerTouches.isEmpty, !isCameraPhysicsActive else {
             return
         }
-        let range = clampedOffsetRange(for: camera.zoom)
-        if range.isOutOfBounds(camera.offset) {
-            animateOrApplyCamera(
-                targetZoom: camera.zoom,
-                targetOffset: range.clamp(camera.offset),
-                animated: true
-            )
-        }
+        let zoom = min(max(camera.zoom, minAllowedZoom), maxAllowedZoom)
+        let range = clampedOffsetRange(for: zoom)
+        guard zoom != camera.zoom || range.isOutOfBounds(camera.offset) else { return }
+        let anchor = lastPinchCentroid
+        let ratio = zoom / camera.zoom
+        let offset = CGPoint(
+            x: anchor.x + (camera.offset.x - anchor.x) * ratio,
+            y: anchor.y + (camera.offset.y - anchor.y) * ratio
+        )
+        animateOrApplyCamera(targetZoom: zoom, targetOffset: range.clamp(offset), animated: true)
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
+        defer { recoverOutOfBoundsIfIdle() }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
@@ -3746,6 +3784,7 @@ final class MetalInkCanvasUIView: UIView {
         lastReportedAutoFade = false
 
         if lassoDragMode != .none {
+            defer { handleViewportGeometryChangedIfNeeded() }
             lassoDragMode = .none
             activeRulerSnapEdge = .none
             let committed = bridge.lassoCommitTransform()
@@ -4071,7 +4110,7 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
     }
 
     func performPencilAction(_ action: UIPencilPreferredAction, location: CGPoint?) {
-        guard let store, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
+        guard let store, !store.isBenchmarkRunning, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
         let hoverAnchor = hoverState.isVisible
             ? hoverState.viewPosition
             : (store.writingStripHoverLocation(in: self) ?? CGPoint(x: bounds.midX, y: bounds.midY))
