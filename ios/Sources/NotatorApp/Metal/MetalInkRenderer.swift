@@ -4,9 +4,7 @@ import Foundation
 import Metal
 import QuartzCore
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 import os
 import simd
 
@@ -35,7 +33,7 @@ final class MetalInkRenderer {
     let commandQueue: MTLCommandQueue
     let shaders: InkShaderLibrary
     let tileCache: TileCache
-    let pdfStore: PDFDocumentStore
+    let pdfTextureCache: PDFTextureCache
 
     // Double-buffered per-frame linear bump arena so every draw call in flight reads an
     // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races)
@@ -46,40 +44,44 @@ final class MetalInkRenderer {
 
     private struct VisiblePageTiles {
         let layout: PageLayoutFrame
+        let isPDF: Bool
+        let pdfBase: PDFBasePageTexture?
+        let pdfDetail: PDFDetailTexture?
+        let hlTileStart: Int
+        let hlTileCount: Int
         let tileStart: Int
         let tileCount: Int
     }
 
-    private struct VisibleTileDraw {
-        let texture: MTLTexture
-        let pageRect: CGRect
-    }
-
     // Pre-allocated per-frame scratch buffers to keep the 120Hz render loop allocation-free.
     private var visiblePageTilesScratch: [VisiblePageTiles] = []
-    private var visibleTilesScratch: [VisibleTileDraw] = []
+    private var visibleTilesScratch: [CachedTile] = []
+    private var visiblePDFHighlightTilesScratch: [CachedTile] = []
+    private var visiblePageIdsScratch: Set<String> = []
     private var keepPageIdsScratch: Set<String> = []
     private var lastKeptPageIds: Set<String> = []
+    private var pdfKeepPageIdsScratch: Set<String> = []
+    private var lastPDFKeptPageIds: Set<String> = []
+    private var lastVisiblePageIds: Set<String> = []
+    private var mipmapPendingTexturesScratch: [MTLTexture] = []
     private var lassoPointsScratch: [SIMD2<Float>] = []
 
     // Dedicated 512x512 private scratch texture for non-compounding max-alpha highlighter tiles.
     private let highlighterAccumTexture: MTLTexture
+    // 1x1 white fallback texture for instant zero-hitch PDF page placeholder while async render finishes.
+    private let whitePlaceholderTexture: MTLTexture
 
     /// Lightweight per-frame telemetry returned to the optional on-device 120Hz benchmark harness.
     struct RenderMetrics: Sendable {
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
-        var pdfTileRasterCount: Int = 0
-        var pdfTileCacheHitCount: Int = 0
+        var hasRemainingDirtyTiles: Bool = false
         var nextDrawableWaitUs: Double = 0
         var encodeSubmitUs: Double = 0
         var frameId: Int = 0
     }
 
-    /// Optional GPU completion and presentation callbacks for synthetic benchmark or opt-in
-    /// physical Pencil latency diagnostics (nil during normal drawing).
-    /// `presentedTime > 0` = hardware presentation host time; `0` = skipped/unavailable;
-    /// `< 0` = frame aborted before command buffer commit.
+    /// Optional GPU completion and presentation callbacks for the 120Hz benchmark harness (nil during normal drawing).
     var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
     var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
@@ -180,21 +182,46 @@ final class MetalInkRenderer {
         hlDesc.usage = [.renderTarget, .shaderRead]
         hlDesc.storageMode = .private
 
+        let whiteDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        whiteDesc.usage = .shaderRead
+        whiteDesc.storageMode = .shared
+
         do {
             let shaders = try InkShaderLibrary(device: device, pixelFormat: .bgra8Unorm)
-            guard let hlTex = device.makeTexture(descriptor: hlDesc) else {
-                Self.logger.error("Failed to allocate highlighter accumulation scratch texture.")
+            guard let hlTex = device.makeTexture(descriptor: hlDesc),
+                  let whiteTex = device.makeTexture(descriptor: whiteDesc)
+            else {
+                Self.logger.error("Failed to allocate Metal scratch textures.")
                 return nil
             }
+            var whitePixel: [UInt8] = [255, 255, 255, 255]
+            whiteTex.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                withBytes: &whitePixel,
+                bytesPerRow: 4
+            )
+            whiteTex.label = "Notator.WhitePlaceholder"
+
             self.device = device
             self.commandQueue = queue
             self.shaders = shaders
             self.tileCache = TileCache(device: device, maxMemoryBytes: tileCacheMaxBytes)
-            self.pdfStore = pdfStore
+            self.pdfTextureCache = PDFTextureCache(device: device, pdfStore: pdfStore)
             self.highlighterAccumTexture = hlTex
+            self.whitePlaceholderTexture = whiteTex
             self.visiblePageTilesScratch.reserveCapacity(8)
             self.visibleTilesScratch.reserveCapacity(48)
+            self.visiblePDFHighlightTilesScratch.reserveCapacity(24)
+            self.visiblePageIdsScratch.reserveCapacity(8)
             self.keepPageIdsScratch.reserveCapacity(8)
+            self.pdfKeepPageIdsScratch.reserveCapacity(8)
+            self.mipmapPendingTexturesScratch.reserveCapacity(4)
             self.lassoPointsScratch.reserveCapacity(256)
             self.tileCache.onMemoryWarning = { [weak self] in
                 self?.trimIdleMemory()
@@ -209,8 +236,6 @@ final class MetalInkRenderer {
     /// or under memory pressure. Safe while GPU work finishes because command buffers retain
     /// their bound `MTLBuffer`s independently until completion.
     func trimIdleMemory() {
-        visibleTilesScratch.removeAll(keepingCapacity: false)
-        visiblePageTilesScratch.removeAll(keepingCapacity: false)
         for i in 0..<frameArenas.count {
             if let buf = frameArenas[i], buf.length > Self.defaultArenaBytes {
                 frameArenas[i] = nil
@@ -236,6 +261,10 @@ final class MetalInkRenderer {
         var lockedTileZoom: CGFloat? = nil
         var allowTilePrefetch: Bool = false
         var pruneCache: Bool = true
+        var allowPDFDetailUpgrade: Bool = true
+        var scrollDirectionHint: Int = 1
+        var fastStampDirtyRect: CGRect? = nil
+        var fastStampPageId: String? = nil
         var benchmarkFrameId: Int = -1
     }
 
@@ -247,6 +276,7 @@ final class MetalInkRenderer {
     func render(
         into metalLayer: CAMetalLayer,
         preacquiredDrawable: CAMetalDrawable? = nil,
+        acquireDrawable: (() -> CAMetalDrawable?)? = nil,
         state: FrameState
     ) -> RenderMetrics {
         let metrics = RenderMetrics(frameId: state.benchmarkFrameId)
@@ -268,7 +298,8 @@ final class MetalInkRenderer {
                     metrics.nextDrawableWaitUs = 0.0
                 } else {
                     let drawableWaitStart = CACurrentMediaTime()
-                    guard let acquired = metalLayer.nextDrawable() else { return nil }
+                    let acquired = if let acquireDrawable { acquireDrawable() } else { metalLayer.nextDrawable() }
+                    guard let acquired else { return nil }
                     drawable = acquired
                     encodeStart = CACurrentMediaTime()
                     metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
@@ -280,7 +311,7 @@ final class MetalInkRenderer {
     }
 
     /// Renders a single frame offscreen into `targetTexture` using the exact production tile cache,
-    /// immutable PDF background cache, and 3-layer composite pipeline (for headless verification).
+    /// asynchronous PDF background cache, and 3-layer composite pipeline (for headless verification).
     @discardableResult
     func renderOffscreen(
         into targetTexture: MTLTexture,
@@ -317,6 +348,8 @@ final class MetalInkRenderer {
         defer {
             visibleTilesScratch.removeAll(keepingCapacity: true)
             visiblePageTilesScratch.removeAll(keepingCapacity: true)
+            visiblePDFHighlightTilesScratch.removeAll(keepingCapacity: true)
+            mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
             frameArenas[ringSlot] = arena.nextReusableBuffer(device: device)
             if !committed {
                 if let offscreenCB = offscreenCommandBufferToCommitOnAbort {
@@ -338,6 +371,7 @@ final class MetalInkRenderer {
         commandBuffer.label = "Notator.Frame"
 
         tileCache.beginFrame()
+        pdfTextureCache.beginFrame()
 
         let layouts: [PageLayoutFrame] = if !state.pageLayouts.isEmpty {
             state.pageLayouts
@@ -370,48 +404,117 @@ final class MetalInkRenderer {
             screenScale: state.contentScale
         )
 
-        // Identify visible pages & prune TileCache keeping visible ± 1 neighbor (strictly within shared budget).
+        // Identify visible pages & prune caches keeping tight memory budget (<80 MB across 200+ pages).
         var minVisibleIdx = Int.max
         var maxVisibleIdx = -1
+        var anyVisiblePDF = false
+        visiblePageIdsScratch.removeAll(keepingCapacity: true)
         for i in 0..<layouts.count {
             if layouts[i].docFrame.intersects(visibleDocRect) {
                 if i < minVisibleIdx { minVisibleIdx = i }
                 if i > maxVisibleIdx { maxVisibleIdx = i }
+                visiblePageIdsScratch.insert(layouts[i].page.id)
+                if layouts[i].page.hasPDFBackground {
+                    anyVisiblePDF = true
+                }
             }
         }
 
+        tileCache.setMemoryBudget(
+            (anyVisiblePDF || pdfTextureCache.hasCachedTextures)
+                ? TileCache.pdfModeMemoryBytes
+                : TileCache.maxMemoryBytes
+        )
+
         keepPageIdsScratch.removeAll(keepingCapacity: true)
         keepPageIdsScratch.insert(activePage.id)
+        pdfKeepPageIdsScratch.removeAll(keepingCapacity: true)
+        if activePage.hasPDFBackground {
+            pdfKeepPageIdsScratch.insert(activePage.id)
+        }
         if maxVisibleIdx >= minVisibleIdx {
             let keepStart = max(0, minVisibleIdx - 1)
             let keepEnd = min(layouts.count - 1, maxVisibleIdx + 1)
             for idx in keepStart...keepEnd {
                 keepPageIdsScratch.insert(layouts[idx].page.id)
+                if layouts[idx].page.hasPDFBackground {
+                    pdfKeepPageIdsScratch.insert(layouts[idx].page.id)
+                }
+            }
+            // Keep +2 lookahead PDF page in scroll direction warm asynchronously off-main-thread.
+            let aheadIdx = state.scrollDirectionHint >= 0 ? (maxVisibleIdx + 2) : (minVisibleIdx - 2)
+            if layouts.indices.contains(aheadIdx), layouts[aheadIdx].page.hasPDFBackground {
+                pdfKeepPageIdsScratch.insert(layouts[aheadIdx].page.id)
             }
         }
         if state.pruneCache && keepPageIdsScratch != lastKeptPageIds {
             tileCache.prunePages(keeping: keepPageIdsScratch)
             lastKeptPageIds = keepPageIdsScratch
         }
+        if state.pruneCache && pdfKeepPageIdsScratch != lastPDFKeptPageIds {
+            pdfTextureCache.prunePages(keeping: pdfKeepPageIdsScratch)
+            lastPDFKeptPageIds = pdfKeepPageIdsScratch
+        }
+        if state.pruneCache && visiblePageIdsScratch != lastVisiblePageIds {
+            pdfTextureCache.updateVisiblePages(visiblePageIdsScratch)
+            lastVisiblePageIds = visiblePageIdsScratch
+        }
 
         let tileStart = CACurrentMediaTime()
         visiblePageTilesScratch.removeAll(keepingCapacity: true)
         visibleTilesScratch.removeAll(keepingCapacity: true)
+        visiblePDFHighlightTilesScratch.removeAll(keepingCapacity: true)
+        mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
         var dirtyCount = 0
-        var totalEncodedDirtyTiles = 0
-        var pdfRasterCount = 0
-        var pdfCacheHitCount = 0
-        var activePageObservedPDF: Bool? = nil
+        var refreshDirtyCount = 0
+        var hasRemainingDirtyTiles = false
+        let maxDirtyRefreshesPerFrame = 2
+
+        // Fast-path O(1) single-stroke tile stamping: when a normal opaque Pen/Pencil stroke commits
+        // onto already-clean cached tiles of the active page, stamp ONLY that stroke directly onto
+        // those 1-2 tiles (`loadAction = .load`) instead of re-rasterizing all existing page strokes.
+        if let stampRect = state.fastStampDirtyRect, !stampRect.isNull, !stampRect.isEmpty {
+            let expanded = stampRect.insetBy(dx: -8, dy: -8)
+            if state.fastStampPageId == activePage.id {
+                tileCache.invalidateOtherLods(
+                    pageId: activePage.id,
+                    dirtyPageRect: expanded,
+                    keepingLodBucket: lodBucket
+                )
+                let cleanTargets = tileCache.cleanTiles(
+                    pageId: activePage.id,
+                    dirtyPageRect: expanded,
+                    lodBucket: lodBucket
+                )
+                if !cleanTargets.isEmpty {
+                    state.bridge.withLastCommittedStrokeVertices { strokeBuf in
+                        guard strokeBuf.count >= 3 else { return }
+                        for tile in cleanTargets {
+                            stampStrokeOnTile(
+                                tile,
+                                vertices: strokeBuf,
+                                commandBuffer: commandBuffer,
+                                page: activePage,
+                                arena: &arena
+                            )
+                            dirtyCount += 1
+                        }
+                    }
+                }
+            } else if let targetId = state.fastStampPageId {
+                tileCache.invalidate(pageId: targetId, dirtyPageRect: expanded)
+            }
+        }
 
         if maxVisibleIdx >= minVisibleIdx {
-            // 1. Update dirty tiles for all visible pages BEFORE acquiring nextDrawable()
+            let screenPixelsPerPoint = state.camera.zoom * state.contentScale
+
+            // 1. Update dirty ink/paper tiles & look up async PDF textures BEFORE acquiring drawable.
             for idx in minVisibleIdx...maxVisibleIdx {
                 let layout = layouts[idx]
                 let visibleDocClipped = visibleDocRect.intersection(layout.docFrame)
                 guard !visibleDocClipped.isNull && !visibleDocClipped.isEmpty else { continue }
 
-                let pdfIdentity = PDFPageIdentity(page: layout.page)
-                tileCache.syncPDFIdentity(for: layout.page.id, identity: pdfIdentity)
                 if state.pruneCache {
                     tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                 }
@@ -426,68 +529,266 @@ final class MetalInkRenderer {
                 let maxTX = Int(floor(max(visibleLocal.maxX - 0.001, 0) / tileWorldPts))
                 let minTY = max(0, Int(floor(visibleLocal.minY / tileWorldPts)))
                 let maxTY = Int(floor(max(visibleLocal.maxY - 0.001, 0) / tileWorldPts))
+
                 guard minTX <= maxTX && minTY <= maxTY else { continue }
 
-                let tileStartIdx = visibleTilesScratch.count
-                for ty in minTY...maxTY {
-                    for tx in minTX...maxTX {
-                        let tileRect = CGRect(
-                            x: CGFloat(tx) * tileWorldPts,
-                            y: CGFloat(ty) * tileWorldPts,
-                            width: tileWorldPts,
-                            height: tileWorldPts
-                        )
-                        let key = TileKey(
-                            pageId: layout.page.id,
-                            tileX: tx,
-                            tileY: ty,
-                            lodBucket: lodBucket
-                        )
-                        let pdfKey = pdfIdentity.map {
-                            PDFTileKey(identity: $0, tileX: tx, tileY: ty, lodBucket: lodBucket)
-                        }
-                        guard let resolved = resolveTileForRender(
-                            key: key,
-                            pdfKey: pdfKey,
-                            tileRect: tileRect,
-                            commandBuffer: commandBuffer,
-                            page: layout.page,
-                            bridge: state.bridge,
-                            arena: &arena,
-                            dirtyCount: &dirtyCount,
-                            pdfRasterCount: &pdfRasterCount,
-                            pdfCacheHitCount: &pdfCacheHitCount
-                        ) else {
-                            continue
-                        }
-                        if layout.page.id == activePage.id {
-                            activePageObservedPDF = (activePageObservedPDF ?? false) || resolved.hasRenderedPDF
-                        }
-                        visibleTilesScratch.append(VisibleTileDraw(texture: resolved.texture, pageRect: tileRect))
+                if layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page) {
+                    // Async 2-tier PDF background: 0.00 ms main-thread PDF CPU rasterization!
+                    let pdfBase = pdfTextureCache.baseTexture(for: layout.page, priority: 0)
+                    if let pdfBase, pdfBase.needsMipmaps {
+                        mipmapPendingTexturesScratch.append(pdfBase.texture)
+                        pdfBase.needsMipmaps = false
                     }
-                }
-                let count = visibleTilesScratch.count - tileStartIdx
-                if count > 0 {
-                    visiblePageTilesScratch.append(
-                        VisiblePageTiles(layout: layout, tileStart: tileStartIdx, tileCount: count)
+                    let estimatedBasePxPerPt: CGFloat = if let pdfBase {
+                        pdfBase.pixelsPerPoint
+                    } else {
+                        CGFloat(PDFTextureCache.basePixelDimensions(for: layout.docFrame.size).width)
+                            / max(layout.docFrame.width, 1.0)
+                    }
+                    let pdfDetail = pdfTextureCache.detailTexture(
+                        for: layout.page,
+                        visibleLocalRect: visibleLocal,
+                        requiredPixelsPerPoint: screenPixelsPerPoint,
+                        basePixelsPerPoint: estimatedBasePxPerPt,
+                        allowRequest: state.allowPDFDetailUpgrade
                     )
+
+                    let hlStartIdx = visiblePDFHighlightTilesScratch.count
+                    let inkStartIdx = visibleTilesScratch.count
+
+                    // Fast path for unannotated PDF pages: 2 O(1) spatial queries over visibleLocal skip
+                    // the entire per-tile loop when the page has no cached tiles and zero visible strokes.
+                    var needTileLoop = tileCache.hasTiles(forPageId: layout.page.id)
+                    if !needTileLoop {
+                        let visibleQuery = NotatorRect.from(visibleLocal.insetBy(dx: -4, dy: -4))
+                        state.bridge.withPageRectVertices(
+                            pageId: layout.page.id,
+                            rect: visibleQuery,
+                            pass: NOTATOR_PASS_HIGHLIGHTER
+                        ) { buf in
+                            if buf.count >= 3 { needTileLoop = true }
+                        }
+                        if !needTileLoop {
+                            state.bridge.withPageRectVertices(
+                                pageId: layout.page.id,
+                                rect: visibleQuery,
+                                pass: NOTATOR_PASS_INK
+                            ) { buf in
+                                if buf.count >= 3 { needTileLoop = true }
+                            }
+                        }
+                    }
+
+                    // Only allocate/rasterize transparent ink & highlighter tiles where strokes actually exist.
+                    if needTileLoop {
+                        for ty in minTY...maxTY {
+                        for tx in minTX...maxTX {
+                            let tileRect = CGRect(
+                                x: CGFloat(tx) * tileWorldPts,
+                                y: CGFloat(ty) * tileWorldPts,
+                                width: tileWorldPts,
+                                height: tileWorldPts
+                            )
+                            let queryRect = NotatorRect.from(tileRect.insetBy(dx: -4, dy: -4))
+
+                            let hlKey = TileKey(
+                                pageId: layout.page.id,
+                                tileX: tx,
+                                tileY: ty,
+                                lodBucket: lodBucket,
+                                pass: 1
+                            )
+                            if let existingHL = tileCache.existingTile(for: hlKey), !existingHL.isDirty {
+                                visiblePDFHighlightTilesScratch.append(existingHL)
+                            } else if let existingHL = tileCache.existingTile(for: hlKey),
+                                      existingHL.hasRenderedContent,
+                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
+                            {
+                                hasRemainingDirtyTiles = true
+                                visiblePDFHighlightTilesScratch.append(existingHL)
+                            } else {
+                                let wasRendered = tileCache.existingTile(for: hlKey)?.hasRenderedContent ?? false
+                                var hasHL = false
+                                state.bridge.withPageRectVertices(
+                                    pageId: layout.page.id,
+                                    rect: queryRect,
+                                    pass: NOTATOR_PASS_HIGHLIGHTER
+                                ) { hlBuf in
+                                    guard hlBuf.count >= 3,
+                                          let tile = tileCache.tile(for: hlKey, pageRect: tileRect)
+                                    else { return }
+                                    rasterizePDFHighlighterTile(
+                                        tile,
+                                        vertices: hlBuf,
+                                        commandBuffer: commandBuffer,
+                                        page: layout.page,
+                                        arena: &arena
+                                    )
+                                    tile.isDirty = false
+                                    tile.hasRenderedContent = true
+                                    dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
+                                    visiblePDFHighlightTilesScratch.append(tile)
+                                    hasHL = true
+                                }
+                                if !hasHL {
+                                    tileCache.removeTile(for: hlKey)
+                                }
+                            }
+
+                            let inkKey = TileKey(
+                                pageId: layout.page.id,
+                                tileX: tx,
+                                tileY: ty,
+                                lodBucket: lodBucket,
+                                pass: 0
+                            )
+                            if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
+                                visibleTilesScratch.append(existingInk)
+                            } else if let existingInk = tileCache.existingTile(for: inkKey),
+                                      existingInk.hasRenderedContent,
+                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
+                            {
+                                hasRemainingDirtyTiles = true
+                                visibleTilesScratch.append(existingInk)
+                            } else {
+                                let wasRendered = tileCache.existingTile(for: inkKey)?.hasRenderedContent ?? false
+                                var hasInk = false
+                                state.bridge.withPageRectVertices(
+                                    pageId: layout.page.id,
+                                    rect: queryRect,
+                                    pass: NOTATOR_PASS_INK
+                                ) { inkBuf in
+                                    guard inkBuf.count >= 3,
+                                          let tile = tileCache.tile(for: inkKey, pageRect: tileRect)
+                                    else { return }
+                                    rasterizePDFInkTile(
+                                        tile,
+                                        vertices: inkBuf,
+                                        commandBuffer: commandBuffer,
+                                        page: layout.page,
+                                        arena: &arena
+                                    )
+                                    tile.isDirty = false
+                                    tile.hasRenderedContent = true
+                                    dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
+                                    visibleTilesScratch.append(tile)
+                                    hasInk = true
+                                }
+                                if !hasInk {
+                                    tileCache.removeTile(for: inkKey)
+                                }
+                            }
+                        }
+                    }
+                    }
+
+                    visiblePageTilesScratch.append(
+                        VisiblePageTiles(
+                            layout: layout,
+                            isPDF: true,
+                            pdfBase: pdfBase,
+                            pdfDetail: pdfDetail,
+                            hlTileStart: hlStartIdx,
+                            hlTileCount: visiblePDFHighlightTilesScratch.count - hlStartIdx,
+                            tileStart: inkStartIdx,
+                            tileCount: visibleTilesScratch.count - inkStartIdx
+                        )
+                    )
+                } else {
+                    let tileStartIdx = visibleTilesScratch.count
+                    for ty in minTY...maxTY {
+                        for tx in minTX...maxTX {
+                            let tileRect = CGRect(
+                                x: CGFloat(tx) * tileWorldPts,
+                                y: CGFloat(ty) * tileWorldPts,
+                                width: tileWorldPts,
+                                height: tileWorldPts
+                            )
+                            let key = TileKey(
+                                pageId: layout.page.id,
+                                tileX: tx,
+                                tileY: ty,
+                                lodBucket: lodBucket,
+                                pass: layout.page.hasPDFBackground ? 2 : 0
+                            )
+                            guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
+                            if tile.isDirty {
+                                // Brand-new tiles (!hasRenderedContent) ALWAYS render immediately so scrolling/opening
+                                // never shows blank paper; already-populated tiles refreshed by delayed estimation patches
+                                // or large invalidations are budgeted to <=2 per frame so 120Hz never drops a frame!
+                                let canRefresh = !tile.hasRenderedContent || refreshDirtyCount < maxDirtyRefreshesPerFrame
+                                if canRefresh {
+                                    let wasRendered = tile.hasRenderedContent
+                                    rasterizePaperTile(
+                                        tile,
+                                        commandBuffer: commandBuffer,
+                                        page: layout.page,
+                                        bridge: state.bridge,
+                                        arena: &arena
+                                    )
+                                    tile.isDirty = false
+                                    tile.hasRenderedContent = true
+                                    dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
+                                } else {
+                                    hasRemainingDirtyTiles = true
+                                }
+                            }
+                            visibleTilesScratch.append(tile)
+                        }
+                    }
+                    let count = visibleTilesScratch.count - tileStartIdx
+                    if count > 0 {
+                        visiblePageTilesScratch.append(
+                            VisiblePageTiles(
+                                layout: layout,
+                                isPDF: false,
+                                pdfBase: nil,
+                                pdfDetail: nil,
+                                hlTileStart: 0,
+                                hlTileCount: 0,
+                                tileStart: tileStartIdx,
+                                tileCount: count
+                            )
+                        )
+                    }
                 }
             }
 
-            // On clean frames (0 visible dirty tiles and 0 cold PDF uploads) outside active strokes/pinches,
-            // opportunistically pre-warm up to 2 adjacent offscreen tiles without evicting current-frame tiles.
-            if dirtyCount == 0 && pdfRasterCount == 0 && state.allowTilePrefetch {
+            // Always enqueue offscreen neighbor PDF base textures asynchronously on the background worker
+            // (0 ms main-thread cost) so scrolling onto the next page is instant and hitch-free.
+            let neighborPDFStart = max(0, minVisibleIdx - 1)
+            let neighborPDFEnd = min(layouts.count - 1, maxVisibleIdx + 1)
+            for idx in neighborPDFStart...neighborPDFEnd where idx < minVisibleIdx || idx > maxVisibleIdx {
+                let page = layouts[idx].page
+                if page.hasPDFBackground {
+                    _ = pdfTextureCache.baseTexture(for: page, priority: 2)
+                }
+            }
+            let aheadIdx = state.scrollDirectionHint >= 0 ? (maxVisibleIdx + 2) : (minVisibleIdx - 2)
+            if layouts.indices.contains(aheadIdx), layouts[aheadIdx].page.hasPDFBackground {
+                _ = pdfTextureCache.baseTexture(for: layouts[aheadIdx].page, priority: 3)
+            }
+
+            // On clean frames (0 visible dirty tiles) outside active strokes/pinches, opportunistically
+            // pre-warm up to 2 adjacent offscreen procedural-paper tiles (PDF pages warm off-thread above).
+            if dirtyCount == 0 && state.allowTilePrefetch {
                 var prefetched = 0
                 let prefetchStart = max(0, minVisibleIdx - 1)
                 let prefetchEnd = min(layouts.count - 1, maxVisibleIdx + 1)
 
                 prefetchPages: for idx in prefetchStart...prefetchEnd {
                     let layout = layouts[idx]
-                    let pdfIdentity = PDFPageIdentity(page: layout.page)
-                    tileCache.syncPDFIdentity(for: layout.page.id, identity: pdfIdentity)
-                    if state.pruneCache {
-                        tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
-                    }
+                    guard !layout.page.hasPDFBackground else { continue }
+                    tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                     let pageW = layout.docFrame.width
                     let pageH = layout.docFrame.height
                     let pageMaxTX = Int(floor(max(pageW - 0.001, 0) / tileWorldPts))
@@ -515,17 +816,11 @@ final class MetalInkRenderer {
                                 pageId: layout.page.id,
                                 tileX: tx,
                                 tileY: ty,
-                                lodBucket: lodBucket
+                                lodBucket: lodBucket,
+                                pass: 0
                             )
-                            let pdfKey = pdfIdentity.map {
-                                PDFTileKey(identity: $0, tileX: tx, tileY: ty, lodBucket: lodBucket)
-                            }
-                            if tileCache.isCachedAndClean(for: key, pdfKey: pdfKey) {
+                            if tileCache.isCachedAndClean(for: key) {
                                 continue
-                            }
-                            let requiredBudget = pdfKey != nil ? TileCache.bytesPerTile * 2 : TileCache.bytesPerTile
-                            guard tileCache.hasBudgetWithoutEvictingCurrentFrame(incomingBytes: requiredBudget) else {
-                                break prefetchPages
                             }
                             let tileRect = CGRect(
                                 x: CGFloat(tx) * tileWorldPts,
@@ -533,24 +828,16 @@ final class MetalInkRenderer {
                                 width: tileWorldPts,
                                 height: tileWorldPts
                             )
-                            var prefetchDirty = 0
-                            var prefetchPDFRaster = 0
-                            var prefetchPDFHit = 0
-                            if resolveTileForRender(
-                                key: key,
-                                pdfKey: pdfKey,
-                                tileRect: tileRect,
-                                commandBuffer: commandBuffer,
-                                page: layout.page,
-                                bridge: state.bridge,
-                                arena: &arena,
-                                dirtyCount: &prefetchDirty,
-                                pdfRasterCount: &prefetchPDFRaster,
-                                pdfCacheHitCount: &prefetchPDFHit
-                            ) != nil {
-                                totalEncodedDirtyTiles += prefetchDirty
-                                pdfRasterCount += prefetchPDFRaster
-                                pdfCacheHitCount += prefetchPDFHit
+                            if let tile = tileCache.tile(for: key, pageRect: tileRect), tile.isDirty {
+                                rasterizePaperTile(
+                                    tile,
+                                    commandBuffer: commandBuffer,
+                                    page: layout.page,
+                                    bridge: state.bridge,
+                                    arena: &arena
+                                )
+                                tile.isDirty = false
+                                tile.hasRenderedContent = true
                                 prefetched += 1
                                 if prefetched >= 2 {
                                     break prefetchPages
@@ -562,25 +849,20 @@ final class MetalInkRenderer {
             }
         }
 
-        totalEncodedDirtyTiles += dirtyCount
-        if totalEncodedDirtyTiles > 0 || pdfRasterCount > 0 {
-            offscreenCommandBufferToCommitOnAbort = commandBuffer
-        }
-
-        let activePageHasRenderedPDF: Bool = if let observed = activePageObservedPDF {
-            observed
-        } else if let assetId = activePage.pdfAssetId, let pdfIdx = activePage.pdfPageIndex {
-            pdfStore.pdfPage(assetId: assetId, pageIndex: pdfIdx) != nil
-        } else {
-            false
+        // Generate GPU mipmaps once for any newly uploaded Tier 1 PDF textures before compositing.
+        if !mipmapPendingTexturesScratch.isEmpty, let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.label = "Notator.PDFGenerateMipmaps"
+            for tex in mipmapPendingTexturesScratch {
+                blit.generateMipmaps(for: tex)
+            }
+            blit.endEncoding()
         }
 
         metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
         metrics.dirtyTileCount = dirtyCount
-        metrics.pdfTileRasterCount = pdfRasterCount
-        metrics.pdfTileCacheHitCount = pdfCacheHitCount
+        metrics.hasRemainingDirtyTiles = hasRemainingDirtyTiles
 
-        // 2. Acquire target texture (drawable acquired AFTER dirty tile rasterization on onscreen path)
+        offscreenCommandBufferToCommitOnAbort = commandBuffer
         guard let target = acquireTarget(&metrics) else { return metrics }
         let targetTexture = target.texture
         let drawable = target.drawable
@@ -603,55 +885,40 @@ final class MetalInkRenderer {
         }
         encoder.label = "Notator.CompositePass"
 
-        // Layer 1: Blit cached opaque tiles for every visible page clipped cleanly to each page's exact scissor rect
-        encoder.setRenderPipelineState(shaders.opaqueTileBlitPipeline)
-        encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
-
         let vw = Float(state.viewSize.width)
         let vh = Float(state.viewSize.height)
         let scale = state.contentScale
 
-        for entry in visiblePageTilesScratch {
-            let docFrame = entry.layout.docFrame
-            guard let pageScissor = Self.pageScissorRect(
-                docFrame: docFrame,
-                camera: state.camera,
-                contentScale: scale,
-                targetWidth: targetTexture.width,
-                targetHeight: targetTexture.height
-            ) else { continue }
-            encoder.setScissorRect(pageScissor)
-
-            let tileEnd = entry.tileStart + entry.tileCount
-            for i in entry.tileStart..<tileEnd {
-                let tile = visibleTilesScratch[i]
-                let tileDocOrigin = CGPoint(
-                    x: docFrame.minX + tile.pageRect.minX,
-                    y: docFrame.minY + tile.pageRect.minY
+        // Layer 0.5: Tactile paper sheet soft ambient shadow + crisp 1px edge hairline for every visible page
+        if !visiblePageTilesScratch.isEmpty {
+            encoder.setRenderPipelineState(shaders.paperShadowPipeline)
+            let shadowCol = state.isDarkAppearance
+                ? SIMD4<Float>(0.0, 0.0, 0.0, 0.42)
+                : SIMD4<Float>(0.11, 0.10, 0.08, 0.10)
+            let borderCol = state.isDarkAppearance
+                ? SIMD4<Float>(0x3D / 255.0, 0x3C / 255.0, 0x38 / 255.0, 0.90)
+                : SIMD4<Float>(0xD6 / 255.0, 0xD3 / 255.0, 0xC7 / 255.0, 0.95)
+            let shadowRad: Float = state.isDarkAppearance ? 22.0 : 18.0
+            for entry in visiblePageTilesScratch {
+                let docFrame = entry.layout.docFrame
+                let pageTL = state.camera.pageToScreen(docFrame.origin)
+                let pageBR = state.camera.pageToScreen(CGPoint(x: docFrame.maxX, y: docFrame.maxY))
+                var shadowU = PaperShadowUniforms(
+                    viewportSize: SIMD2<Float>(vw, vh),
+                    pageOriginScreen: SIMD2<Float>(Float(pageTL.x), Float(pageTL.y)),
+                    pageSizeScreen: SIMD2<Float>(Float(pageBR.x - pageTL.x), Float(pageBR.y - pageTL.y)),
+                    shadowColor: shadowCol,
+                    borderColor: borderCol,
+                    shadowRadius: shadowRad,
+                    shadowOffsetY: 4.0,
+                    cornerRadius: 0.0,
+                    borderWidth: 1.0
                 )
-                let screenTL = state.camera.pageToScreen(tileDocOrigin)
-                let screenW = tile.pageRect.width * state.camera.zoom
-                let screenH = tile.pageRect.height * state.camera.zoom
-
-                let clipX = (Float(screenTL.x) / vw) * 2.0 - 1.0
-                let clipY = 1.0 - (Float(screenTL.y) / vh) * 2.0
-                let clipW = (Float(screenW) / vw) * 2.0
-                let clipH = (Float(screenH) / vh) * 2.0
-
-                var blitU = TileBlitUniforms(
-                    clipOrigin: SIMD2<Float>(clipX, clipY),
-                    clipSize: SIMD2<Float>(clipW, clipH),
-                    alpha: 1.0
-                )
-                encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
-                encoder.setFragmentTexture(tile.texture, index: 0)
+                encoder.setVertexBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             }
         }
-
-        // Reset scissor to full viewport for live overlays
-        let fullScissor = MTLScissorRect(x: 0, y: 0, width: targetTexture.width, height: targetTexture.height)
-        encoder.setScissorRect(fullScissor)
 
         let viewProj = Self.makeViewportProjection(
             camera: state.camera,
@@ -659,6 +926,122 @@ final class MetalInkRenderer {
             pageOrigin: activePageOrigin
         )
         let zoomF = Float(state.camera.zoom)
+
+        let activeIsHL = state.bridge.activeStrokeIsHighlighter()
+        let highlightBehindPDFInk = activeIsHL && activePage.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: activePage)
+
+        // Layer 1: Blit PDF backgrounds & cached ink/paper tiles clipped cleanly to each page's scissor rect.
+        func blitQuad(texture: MTLTexture, docRect: CGRect) {
+            let screenTL = state.camera.pageToScreen(docRect.origin)
+            let screenW = docRect.width * state.camera.zoom
+            let screenH = docRect.height * state.camera.zoom
+            let clipX = (Float(screenTL.x) / vw) * 2.0 - 1.0
+            let clipY = 1.0 - (Float(screenTL.y) / vh) * 2.0
+            let clipW = (Float(screenW) / vw) * 2.0
+            let clipH = (Float(screenH) / vh) * 2.0
+            var blitU = TileBlitUniforms(
+                clipOrigin: SIMD2<Float>(clipX, clipY),
+                clipSize: SIMD2<Float>(clipW, clipH),
+                alpha: 1.0
+            )
+            encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        for entry in visiblePageTilesScratch {
+            let docFrame = entry.layout.docFrame
+            let pageTL = state.camera.pageToScreen(docFrame.origin)
+            let pageBR = state.camera.pageToScreen(CGPoint(x: docFrame.maxX, y: docFrame.maxY))
+            let sx = max(0, Int(floor(pageTL.x * scale)))
+            let sy = max(0, Int(floor(pageTL.y * scale)))
+            let ex = min(targetTexture.width, Int(ceil(pageBR.x * scale)))
+            let ey = min(targetTexture.height, Int(ceil(pageBR.y * scale)))
+
+            guard ex > sx && ey > sy else { continue }
+            encoder.setScissorRect(MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy))
+
+            if entry.isPDF {
+                // 1a. PDF background (Tier 1 mipmapped base page or instant white placeholder + Tier 2 Retina detail)
+                encoder.setRenderPipelineState(shaders.tileBlitPipeline)
+                if let base = entry.pdfBase {
+                    encoder.setFragmentSamplerState(shaders.pdfTileSampler, index: 0)
+                    blitQuad(texture: base.texture, docRect: docFrame)
+                } else {
+                    encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+                    blitQuad(texture: whitePlaceholderTexture, docRect: docFrame)
+                }
+                if let detail = entry.pdfDetail {
+                    encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+                    let detailDocRect = CGRect(
+                        x: docFrame.minX + detail.pageRect.minX,
+                        y: docFrame.minY + detail.pageRect.minY,
+                        width: detail.pageRect.width,
+                        height: detail.pageRect.height
+                    )
+                    blitQuad(texture: detail.texture, docRect: detailDocRect)
+                }
+
+                // 1b. Committed PDF highlighters (optical multiply preserves pure black PDF text)
+                if entry.hlTileCount > 0 {
+                    encoder.setRenderPipelineState(shaders.pdfHighlighterBlitPipeline)
+                    encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+                    let hlEnd = entry.hlTileStart + entry.hlTileCount
+                    for i in entry.hlTileStart..<hlEnd {
+                        let tile = visiblePDFHighlightTilesScratch[i]
+                        let tileDocRect = CGRect(
+                            x: docFrame.minX + tile.pageRect.minX,
+                            y: docFrame.minY + tile.pageRect.minY,
+                            width: tile.pageRect.width,
+                            height: tile.pageRect.height
+                        )
+                        blitQuad(texture: tile.texture, docRect: tileDocRect)
+                    }
+                }
+
+                if highlightBehindPDFInk && entry.layout.page.id == activePage.id {
+                    encodeLiveStroke(
+                        state: state, pipeline: shaders.highlighterMultiplyPipeline,
+                        encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
+                        arena: &arena
+                    )
+                }
+
+                // 1c. Committed PDF ink (transparent premultiplied pen & pencil tiles)
+                if entry.tileCount > 0 {
+                    encoder.setRenderPipelineState(shaders.premulBlitPipeline)
+                    encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+                    let tileEnd = entry.tileStart + entry.tileCount
+                    for i in entry.tileStart..<tileEnd {
+                        let tile = visibleTilesScratch[i]
+                        let tileDocRect = CGRect(
+                            x: docFrame.minX + tile.pageRect.minX,
+                            y: docFrame.minY + tile.pageRect.minY,
+                            width: tile.pageRect.width,
+                            height: tile.pageRect.height
+                        )
+                        blitQuad(texture: tile.texture, docRect: tileDocRect)
+                    }
+                }
+            } else {
+                encoder.setRenderPipelineState(shaders.tileBlitPipeline)
+                encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+                let tileEnd = entry.tileStart + entry.tileCount
+                for i in entry.tileStart..<tileEnd {
+                    let tile = visibleTilesScratch[i]
+                    let tileDocRect = CGRect(
+                        x: docFrame.minX + tile.pageRect.minX,
+                        y: docFrame.minY + tile.pageRect.minY,
+                        width: tile.pageRect.width,
+                        height: tile.pageRect.height
+                    )
+                    blitQuad(texture: tile.texture, docRect: tileDocRect)
+                }
+            }
+        }
+
+        // Reset scissor to full viewport for live overlays
+        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: targetTexture.width, height: targetTexture.height))
 
         // Dissolving Scribble-to-Erase strokes (140ms ease-out after lift)
         for group in state.dissolvingVertices where !group.vertices.isEmpty {
@@ -672,7 +1055,6 @@ final class MetalInkRenderer {
                     encoder: encoder,
                     viewProj: viewProj,
                     page: activePage,
-                    hasRenderedPDF: activePageHasRenderedPDF,
                     zoom: zoomF,
                     opacityScale: opacity,
                     overrideColor: SIMD4<Float>(
@@ -686,118 +1068,45 @@ final class MetalInkRenderer {
             }
         }
 
-        // Layer 2 & 3A: Active in-progress stroke + Ephemeral Predicted Tail Overlay.
-        // Non-highlighter handwriting stays on the zero-overhead single-pass ink path.
-        // Live highlighting uses optical multiply on PDF pages (preserving crisp black PDF text)
-        // and re-draws intersecting committed ink on top so already-inked text matches committed appearance.
-        let activeIsHL = state.bridge.activeStrokeIsHighlighter()
-        let activePipeline: MTLRenderPipelineState = if activeIsHL {
-            activePageHasRenderedPDF ? shaders.pdfLiveHighlighterPipeline : shaders.highlighterPipeline
-        } else {
-            shaders.inkPipeline
-        }
-
-        var activeHLMinX = Float.greatestFiniteMagnitude
-        var activeHLMinY = Float.greatestFiniteMagnitude
-        var activeHLMaxX = -Float.greatestFiniteMagnitude
-        var activeHLMaxY = -Float.greatestFiniteMagnitude
-
-        state.bridge.withActiveVertices { activeBuf in
-            guard !activeBuf.isEmpty else { return }
-            if activeIsHL {
-                for v in activeBuf {
-                    if v.x < activeHLMinX { activeHLMinX = v.x }
-                    if v.y < activeHLMinY { activeHLMinY = v.y }
-                    if v.x > activeHLMaxX { activeHLMaxX = v.x }
-                    if v.y > activeHLMaxY { activeHLMaxY = v.y }
-                }
+        if !highlightBehindPDFInk {
+            let activePipeline = if activeIsHL {
+                activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline
+            } else {
+                shaders.inkPipeline
             }
-            encodeVertices(
-                activeBuf,
-                pipeline: activePipeline,
-                encoder: encoder,
-                viewProj: viewProj,
-                page: activePage,
-                hasRenderedPDF: activePageHasRenderedPDF,
-                zoom: zoomF,
-                opacityScale: 1.0,
-                overrideColor: .zero,
+            encodeLiveStroke(
+                state: state, pipeline: activePipeline,
+                encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
                 arena: &arena
             )
         }
 
-        // Layer 3A: Ephemeral Predicted Tail Overlay (non-overlapping tail -> full 1.0 opacity, zero nib seam)
-        state.bridge.withPredictedVertices { predBuf in
-            guard !predBuf.isEmpty else { return }
-            if activeIsHL {
-                for v in predBuf {
-                    if v.x < activeHLMinX { activeHLMinX = v.x }
-                    if v.y < activeHLMinY { activeHLMinY = v.y }
-                    if v.x > activeHLMaxX { activeHLMaxX = v.x }
-                    if v.y > activeHLMaxY { activeHLMaxY = v.y }
+        // Procedural paper shares one tile with committed ink. Restore the ink under
+        // the live marker so its appearance matches the committed behind-ink pass.
+        if activeIsHL && !highlightBehindPDFInk {
+            var minX = Float.infinity
+            var minY = Float.infinity
+            var maxX = -Float.infinity
+            var maxY = -Float.infinity
+            state.bridge.withActiveVertices { vertices in
+                for vertex in vertices {
+                    minX = min(minX, vertex.x)
+                    minY = min(minY, vertex.y)
+                    maxX = max(maxX, vertex.x)
+                    maxY = max(maxY, vertex.y)
                 }
             }
-            encodeVertices(
-                predBuf,
-                pipeline: activePipeline,
-                encoder: encoder,
-                viewProj: viewProj,
-                page: activePage,
-                hasRenderedPDF: activePageHasRenderedPDF,
-                zoom: zoomF,
-                opacityScale: 1.0,
-                overrideColor: .zero,
-                arena: &arena
-            )
-        }
-
-        if activeIsHL && activeHLMaxX >= activeHLMinX && activeHLMaxY >= activeHLMinY {
-            let activeHLRect = CGRect(
-                x: CGFloat(activeHLMinX),
-                y: CGFloat(activeHLMinY),
-                width: CGFloat(activeHLMaxX - activeHLMinX),
-                height: CGFloat(activeHLMaxY - activeHLMinY)
-            ).insetBy(dx: -8, dy: -8)
-
-            let visibleActiveDoc = visibleDocRect.intersection(activeLayout.docFrame)
-            if !visibleActiveDoc.isNull && !visibleActiveDoc.isEmpty,
-               let activeScissor = Self.pageScissorRect(
-                   docFrame: activeLayout.docFrame,
-                   camera: state.camera,
-                   contentScale: scale,
-                   targetWidth: targetTexture.width,
-                   targetHeight: targetTexture.height
-               )
-            {
-                let visibleLocal = CGRect(
-                    x: visibleActiveDoc.minX - activeLayout.docFrame.minX,
-                    y: visibleActiveDoc.minY - activeLayout.docFrame.minY,
-                    width: visibleActiveDoc.width,
-                    height: visibleActiveDoc.height
-                )
-                let queryLocal = activeHLRect.intersection(visibleLocal)
-                if !queryLocal.isNull && !queryLocal.isEmpty {
-                    state.bridge.withPageRectVertices(
-                        pageId: activePage.id,
-                        rect: NotatorRect.from(queryLocal),
-                        pass: NOTATOR_PASS_INK
-                    ) { inkBuf in
-                        guard inkBuf.count >= 3 else { return }
-                        encoder.setScissorRect(activeScissor)
-                        encodeVertices(
-                            inkBuf,
-                            pipeline: shaders.inkPipeline,
-                            encoder: encoder,
-                            viewProj: viewProj,
-                            page: activePage,
-                            hasRenderedPDF: activePageHasRenderedPDF,
-                            zoom: zoomF,
-                            opacityScale: 1.0,
-                            overrideColor: .zero,
-                            arena: &arena
-                        )
-                        encoder.setScissorRect(fullScissor)
-                    }
+            if minX <= maxX, minY <= maxY {
+                let rect = NotatorRect(min_x: minX, min_y: minY, max_x: maxX, max_y: maxY)
+                state.bridge.withPageRectVertices(
+                    pageId: activePage.id, rect: NotatorRect.from(rect.cgRect.insetBy(dx: -8, dy: -8)),
+                    pass: NOTATOR_PASS_INK
+                ) { vertices in
+                    encodeVertices(
+                        vertices, pipeline: shaders.inkPipeline, encoder: encoder,
+                        viewProj: viewProj, page: activePage, zoom: zoomF,
+                        opacityScale: 1.0, overrideColor: .zero, arena: &arena
+                    )
                 }
             }
         }
@@ -811,7 +1120,6 @@ final class MetalInkRenderer {
                 encoder: encoder,
                 viewProj: viewProj,
                 page: activePage,
-                hasRenderedPDF: activePageHasRenderedPDF,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: NotatorTokens.scribbleWashRGBA,
@@ -837,7 +1145,6 @@ final class MetalInkRenderer {
                     encoder: encoder,
                     viewProj: viewProj,
                     page: activePage,
-                    hasRenderedPDF: activePageHasRenderedPDF,
                     zoom: zoomF,
                     opacityScale: 1.0,
                     overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
@@ -866,12 +1173,7 @@ final class MetalInkRenderer {
 
         // Layer 3F: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
         if state.hoverState.isVisible {
-            encodeHoverCursor(
-                encoder: encoder,
-                state: state,
-                activePage: activePage,
-                hasRenderedPDF: activePageHasRenderedPDF
-            )
+            encodeHoverCursor(encoder: encoder, state: state, activePage: activePage)
         }
 
         encoder.endEncoding()
@@ -915,238 +1217,146 @@ final class MetalInkRenderer {
         return metrics
     }
 
-    // MARK: - Tile Resolution & Rasterization (Immutable PDF Cache + Non-Compounding Highlighters + Ink)
-
-    private func resolveTileForRender(
-        key: TileKey,
-        pdfKey: PDFTileKey?,
-        tileRect: CGRect,
-        commandBuffer: MTLCommandBuffer,
+    private func encodeLiveStroke(
+        state: FrameState,
+        pipeline: MTLRenderPipelineState,
+        encoder: MTLRenderCommandEncoder,
+        viewProj: simd_float4x4,
         page: PageSummary,
-        bridge: NotatorBridge,
-        arena: inout FrameVertexArena,
-        dirtyCount: inout Int,
-        pdfRasterCount: inout Int,
-        pdfCacheHitCount: inout Int
-    ) -> (texture: MTLTexture, hasRenderedPDF: Bool)? {
-        if let pdfKey {
-            // Fast path 1: clean annotated composite tile already cached.
-            if let existing = tileCache.cachedCompositeTile(for: key), !existing.isDirty {
-                // Keep the immutable PDF background hot in LRU alongside its visible composite tile.
-                _ = tileCache.cachedPDFTile(for: pdfKey, pageId: page.id)
-                return (existing.texture, existing.hasRenderedPDF)
-            }
-
-            // Fast path 2: clean unannotated PDF tile (zero composite VRAM, zero Rust query).
-            if tileCache.isCleanPDFOnlyTile(for: key),
-               let warmPDF = tileCache.cachedPDFTile(for: pdfKey, pageId: page.id)
-            {
-                pdfCacheHitCount += 1
-                return (warmPDF.texture, true)
-            }
-
-            // Cold or dirty PDF tile: acquire immutable PDF background first (0 CPU raster on warm hit!).
-            if let pdfTile = acquirePDFTile(
-                for: pdfKey,
-                page: page,
-                tileRect: tileRect,
-                commandBuffer: commandBuffer,
-                protectedCompositeKey: key,
-                pdfRasterCount: &pdfRasterCount,
-                pdfCacheHitCount: &pdfCacheHitCount
-            ) {
-                let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tileRect.width, 1.0))
-                let tileProj = Self.makeTileProjection(tileRect: tileRect)
-                let queryRect = NotatorRect.from(tileRect.insetBy(dx: -4, dy: -4))
-
-                let hasHighlighters = accumulateTileHighlighters(
-                    tileX: key.tileX,
-                    tileY: key.tileY,
-                    queryRect: queryRect,
-                    tileProj: tileProj,
-                    pixelsPerPoint: pixelsPerPoint,
-                    commandBuffer: commandBuffer,
-                    page: page,
-                    hasRenderedPDF: true,
-                    bridge: bridge,
-                    arena: &arena
-                )
-
-                var resolvedTexture: MTLTexture = pdfTile.texture
-                bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
-                    let hasInk = inkBuf.count >= 3
-                    if !hasHighlighters && !hasInk {
-                        // Unannotated PDF tile: drop any stale composite tile and blit immutable PDF directly.
-                        tileCache.removeCompositeTile(for: key)
-                        tileCache.markCleanPDFOnlyTile(for: key, pageRect: tileRect)
-                        resolvedTexture = pdfTile.texture
-                        return
-                    }
-
-                    tileCache.clearCleanPDFOnlyTile(for: key)
-                    guard let compositeTile = tileCache.tile(
-                        for: key,
-                        pageRect: tileRect,
-                        protectedPDFKey: pdfKey
-                    ) else {
-                        resolvedTexture = pdfTile.texture
-                        return
-                    }
-
-                    encodeCompositeTilePass(
-                        compositeTile,
-                        pdfBackgroundTexture: pdfTile.texture,
-                        hasHighlighters: hasHighlighters,
-                        inkVertices: inkBuf,
-                        tileProj: tileProj,
-                        pixelsPerPoint: pixelsPerPoint,
-                        commandBuffer: commandBuffer,
-                        page: page,
-                        arena: &arena
-                    )
-                    compositeTile.isDirty = false
-                    compositeTile.hasRenderedPDF = true
-                    dirtyCount += 1
-                    resolvedTexture = compositeTile.texture
-                }
-                return (resolvedTexture, true)
-            }
-            // Fallback when PDF file is missing or unreadable: fall through to procedural paper below.
-            tileCache.clearCleanPDFOnlyTile(for: key)
-        }
-
-        guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { return nil }
-        if tile.isDirty {
-            let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-            let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
-            let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
-
-            let hasHighlighters = accumulateTileHighlighters(
-                tileX: tile.key.tileX,
-                tileY: tile.key.tileY,
-                queryRect: queryRect,
-                tileProj: tileProj,
-                pixelsPerPoint: pixelsPerPoint,
-                commandBuffer: commandBuffer,
-                page: page,
-                hasRenderedPDF: false,
-                bridge: bridge,
-                arena: &arena
+        zoom: Float,
+        arena: inout FrameVertexArena
+    ) {
+        state.bridge.withActiveVertices { vertices in
+            encodeVertices(
+                vertices, pipeline: pipeline, encoder: encoder, viewProj: viewProj,
+                page: page, zoom: zoom, opacityScale: 1.0, overrideColor: .zero, arena: &arena
             )
-
-            bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
-                encodeCompositeTilePass(
-                    tile,
-                    pdfBackgroundTexture: nil,
-                    hasHighlighters: hasHighlighters,
-                    inkVertices: inkBuf,
-                    tileProj: tileProj,
-                    pixelsPerPoint: pixelsPerPoint,
-                    commandBuffer: commandBuffer,
-                    page: page,
-                    arena: &arena
-                )
-            }
-            tile.isDirty = false
-            tile.hasRenderedPDF = false
-            dirtyCount += 1
         }
-        return (tile.texture, tile.hasRenderedPDF)
+        state.bridge.withPredictedVertices { vertices in
+            encodeVertices(
+                vertices, pipeline: pipeline, encoder: encoder, viewProj: viewProj,
+                page: page, zoom: zoom, opacityScale: 1.0, overrideColor: .zero, arena: &arena
+            )
+        }
     }
 
-    private func acquirePDFTile(
-        for pdfKey: PDFTileKey,
-        page: PageSummary,
-        tileRect: CGRect,
+    // MARK: - Fast Single-Stroke Incremental Tile Stamp (Zero Full-Tile Re-Rasterization)
+
+    private func stampStrokeOnTile(
+        _ tile: CachedTile,
+        vertices: UnsafeBufferPointer<NotatorInkVertex>,
         commandBuffer: MTLCommandBuffer,
-        protectedCompositeKey: TileKey?,
-        pdfRasterCount: inout Int,
-        pdfCacheHitCount: inout Int
-    ) -> CachedPDFTile? {
-        if let cached = tileCache.cachedPDFTile(for: pdfKey, pageId: page.id) {
-            pdfCacheHitCount += 1
-            return cached
-        }
-        guard let assetId = page.pdfAssetId,
-              let pdfIdx = page.pdfPageIndex,
-              let pdfTexture = tileCache.makePDFTileTexture(for: pdfKey)
-        else {
-            return nil
-        }
+        page: PageSummary,
+        arena: inout FrameVertexArena
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
 
-        let pageSize = CGSize(width: CGFloat(page.widthPoints), height: CGFloat(page.heightPoints))
-        if pdfTexture.storageMode != .private {
-            // Unified memory path (all iPads & Apple Silicon): populate the brand-new immutable
-            // texture once via PDFDocumentStore's reusable scratch buffer (0 staging textures, 0 blits).
-            guard pdfStore.uploadTile(
-                assetId: assetId,
-                pageIndex: pdfIdx,
-                tileRectInPage: tileRect,
-                pageSize: pageSize,
-                into: pdfTexture
-            ) else {
-                return nil
-            }
-        } else {
-            // Discrete GPU fallback: render directly into a .shared staging MTLBuffer and GPU-blit once.
-            // Command buffer retains stagingBuffer until GPU completion.
-            let width = pdfTexture.width
-            let height = pdfTexture.height
-            let bytesPerRow = width * 4
-            let byteCount = bytesPerRow * height
-            guard let stagingBuffer = device.makeBuffer(length: byteCount, options: .storageModeShared),
-                  pdfStore.renderTile(
-                      assetId: assetId,
-                      pageIndex: pdfIdx,
-                      tileRectInPage: tileRect,
-                      pageSize: pageSize,
-                      pixelWidth: width,
-                      pixelHeight: height,
-                      into: stagingBuffer.contents(),
-                      bytesPerRow: bytesPerRow
-                  ),
-                  let blit = commandBuffer.makeBlitCommandEncoder()
-            else {
-                return nil
-            }
-            blit.label = "Notator.PDFTileUpload.\(pdfKey.tileX)_\(pdfKey.tileY)"
-            blit.copy(
-                from: stagingBuffer,
-                sourceOffset: 0,
-                sourceBytesPerRow: bytesPerRow,
-                sourceBytesPerImage: byteCount,
-                sourceSize: MTLSize(width: width, height: height, depth: 1),
-                to: pdfTexture,
-                destinationSlice: 0,
-                destinationLevel: 0,
-                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-            )
-            blit.endEncoding()
-        }
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tile.texture
+        rpd.colorAttachments[0].loadAction = .load
+        rpd.colorAttachments[0].storeAction = .store
 
-        pdfRasterCount += 1
-        return tileCache.storePDFTile(
-            for: pdfKey,
-            texture: pdfTexture,
-            pageId: page.id,
-            protectedCompositeKey: protectedCompositeKey
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        encoder.label = "Notator.TileFastStamp.\(tile.key.tileX)_\(tile.key.tileY)"
+        encodeVertices(
+            vertices,
+            pipeline: shaders.inkPipeline,
+            encoder: encoder,
+            viewProj: tileProj,
+            page: page,
+            zoom: pixelsPerPoint,
+            opacityScale: 1.0,
+            overrideColor: .zero,
+            arena: &arena
         )
+        encoder.endEncoding()
+        tile.hasRenderedContent = true
     }
 
-    private func accumulateTileHighlighters(
-        tileX: Int,
-        tileY: Int,
-        queryRect: NotatorRect,
-        tileProj: simd_float4x4,
-        pixelsPerPoint: Float,
+    // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
+
+    /// Rasterizes transparent premultiplied max-blended highlighters for an annotated PDF tile.
+    private func rasterizePDFHighlighterTile(
+        _ tile: CachedTile,
+        vertices: UnsafeBufferPointer<NotatorInkVertex>,
         commandBuffer: MTLCommandBuffer,
         page: PageSummary,
-        hasRenderedPDF: Bool,
+        arena: inout FrameVertexArena
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tile.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        encoder.label = "Notator.PDFHighlighterTile.\(tile.key.tileX)_\(tile.key.tileY)"
+        encodeVertices(
+            vertices,
+            pipeline: shaders.highlighterAccumPipeline,
+            encoder: encoder,
+            viewProj: tileProj,
+            page: page,
+            zoom: pixelsPerPoint,
+            opacityScale: 1.0,
+            overrideColor: .zero,
+            arena: &arena
+        )
+        encoder.endEncoding()
+    }
+
+    /// Rasterizes transparent premultiplied pen & pencil strokes for an annotated PDF tile
+    /// (completely independent of PDF background resolution — zero PDF re-rasterization on ink edits).
+    private func rasterizePDFInkTile(
+        _ tile: CachedTile,
+        vertices: UnsafeBufferPointer<NotatorInkVertex>,
+        commandBuffer: MTLCommandBuffer,
+        page: PageSummary,
+        arena: inout FrameVertexArena
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tile.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        encoder.label = "Notator.PDFInkTile.\(tile.key.tileX)_\(tile.key.tileY)"
+        encodeVertices(
+            vertices,
+            pipeline: shaders.inkPipeline,
+            encoder: encoder,
+            viewProj: tileProj,
+            page: page,
+            zoom: pixelsPerPoint,
+            opacityScale: 1.0,
+            overrideColor: .zero,
+            arena: &arena
+        )
+        encoder.endEncoding()
+    }
+
+    /// Rasterizes a procedural paper page tile (paper template -> non-compounding highlighters -> pen/pencil).
+    private func rasterizePaperTile(
+        _ tile: CachedTile,
+        commandBuffer: MTLCommandBuffer,
+        page: PageSummary,
         bridge: NotatorBridge,
         arena: inout FrameVertexArena
-    ) -> Bool {
-        // Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
-        // so overlapping highlighter strokes never self-darken before compositing onto paper/PDF.
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
+
+        // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
+        //    so overlapping highlighter strokes never self-darken before compositing onto paper.
         var hasHighlighters = false
         bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
             guard hlBuf.count >= 3 else { return }
@@ -1157,14 +1367,13 @@ final class MetalInkRenderer {
             hlRpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
             guard let hlEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: hlRpd) else { return }
-            hlEncoder.label = "Notator.TileHighlighterAccum.\(tileX)_\(tileY)"
+            hlEncoder.label = "Notator.TileHighlighterAccum.\(tile.key.tileX)_\(tile.key.tileY)"
             encodeVertices(
                 hlBuf,
                 pipeline: shaders.highlighterAccumPipeline,
                 encoder: hlEncoder,
                 viewProj: tileProj,
                 page: page,
-                hasRenderedPDF: hasRenderedPDF,
                 zoom: pixelsPerPoint,
                 opacityScale: 1.0,
                 overrideColor: .zero,
@@ -1173,21 +1382,8 @@ final class MetalInkRenderer {
             hlEncoder.endEncoding()
             hasHighlighters = true
         }
-        return hasHighlighters
-    }
 
-    private func encodeCompositeTilePass(
-        _ tile: CachedTile,
-        pdfBackgroundTexture: MTLTexture?,
-        hasHighlighters: Bool,
-        inkVertices: UnsafeBufferPointer<NotatorInkVertex>,
-        tileProj: simd_float4x4,
-        pixelsPerPoint: Float,
-        commandBuffer: MTLCommandBuffer,
-        page: PageSummary,
-        arena: inout FrameVertexArena
-    ) {
-        let hasRenderedPDF = pdfBackgroundTexture != nil
+        // 2. Main tile render pass: Procedural Paper -> Accumulated Highlighter -> Pen & Pencil
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -1196,39 +1392,27 @@ final class MetalInkRenderer {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
         encoder.label = "Notator.TileRaster.\(tile.key.tileX)_\(tile.key.tileY)"
 
-        if let pdfBackgroundTexture {
-            // Opaque non-blending copy from cached immutable PDF tile directly into TBDR tile memory.
-            encoder.setRenderPipelineState(shaders.opaqueTileBlitPipeline)
-            encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
-            var blitU = TileBlitUniforms(
-                clipOrigin: SIMD2<Float>(-1.0, 1.0),
-                clipSize: SIMD2<Float>(2.0, 2.0),
-                alpha: 1.0
-            )
-            encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(pdfBackgroundTexture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        } else {
-            // Procedural vector paper template
-            encoder.setRenderPipelineState(shaders.paperPipeline)
-            var paperU = PaperUniforms(
-                fillColor: page.paperSurface.fillRGBA,
-                ruleColor: page.paperSurface.ruleRGBA,
-                marginColor: page.paperSurface.marginRGBA,
-                tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
-                tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
-                pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
-                spacing: page.template.spacingPoints,
-                templateKind: UInt32(page.template.rawValue),
-                pixelsPerPoint: pixelsPerPoint
-            )
-            encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        }
+        encoder.setRenderPipelineState(shaders.paperPipeline)
+        var paperU = PaperUniforms(
+            fillColor: page.paperSurface.fillRGBA,
+            ruleColor: page.paperSurface.ruleRGBA,
+            marginColor: page.paperSurface.marginRGBA,
+            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
+            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
+            pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+            spacing: page.template.spacingPoints,
+            templateKind: UInt32(page.template.rawValue),
+            pixelsPerPoint: pixelsPerPoint
+        )
+        encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Composite accumulated highlighters ONCE onto paper/PDF (optical multiply on white PDF preserves black text)
+        // Composite accumulated highlighters ONCE onto procedural paper:
+        // optical multiply on light paper keeps ink/rules crisp and matches live preview identically.
         if hasHighlighters {
-            encoder.setRenderPipelineState(hasRenderedPDF ? shaders.pdfHighlighterBlitPipeline : shaders.premulBlitPipeline)
+            encoder.setRenderPipelineState(
+                page.paperSurface.isDark ? shaders.premulBlitPipeline : shaders.pdfHighlighterBlitPipeline
+            )
             encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
             var blitU = TileBlitUniforms(
                 clipOrigin: SIMD2<Float>(-1.0, 1.0),
@@ -1242,14 +1426,14 @@ final class MetalInkRenderer {
         }
 
         // Pen & Graphite Pencil ON TOP of highlighters
-        if inkVertices.count >= 3 {
+        bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
+            guard !inkBuf.isEmpty else { return }
             encodeVertices(
-                inkVertices,
+                inkBuf,
                 pipeline: shaders.inkPipeline,
                 encoder: encoder,
                 viewProj: tileProj,
                 page: page,
-                hasRenderedPDF: hasRenderedPDF,
                 zoom: pixelsPerPoint,
                 opacityScale: 1.0,
                 overrideColor: .zero,
@@ -1266,7 +1450,6 @@ final class MetalInkRenderer {
         encoder: MTLRenderCommandEncoder,
         viewProj: simd_float4x4,
         page: PageSummary,
-        hasRenderedPDF: Bool,
         zoom: Float,
         opacityScale: Float,
         overrideColor: SIMD4<Float>,
@@ -1284,29 +1467,12 @@ final class MetalInkRenderer {
             zoomScale: zoom,
             opacityScale: opacityScale,
             overrideColor: overrideColor,
-            paperIsDark: (!hasRenderedPDF && page.paperSurface.isDark) ? 1 : 0
+            paperIsDark: (!page.hasPDFBackground && page.paperSurface.isDark) ? 1 : 0
         )
         encoder.setVertexBuffer(vb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffer.count)
-    }
-
-    private static func pageScissorRect(
-        docFrame: CGRect,
-        camera: CanvasCamera,
-        contentScale: CGFloat,
-        targetWidth: Int,
-        targetHeight: Int
-    ) -> MTLScissorRect? {
-        let pageTL = camera.pageToScreen(docFrame.origin)
-        let pageBR = camera.pageToScreen(CGPoint(x: docFrame.maxX, y: docFrame.maxY))
-        let sx = max(0, Int(floor(pageTL.x * contentScale)))
-        let sy = max(0, Int(floor(pageTL.y * contentScale)))
-        let ex = min(targetWidth, Int(ceil(pageBR.x * contentScale)))
-        let ey = min(targetHeight, Int(ceil(pageBR.y * contentScale)))
-        guard ex > sx && ey > sy else { return nil }
-        return MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy)
     }
 
     private func encodeLassoHandle(
@@ -1504,73 +1670,108 @@ final class MetalInkRenderer {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
-    private func encodeHoverCursor(
-        encoder: MTLRenderCommandEncoder,
-        state: FrameState,
-        activePage: PageSummary,
-        hasRenderedPDF: Bool
-    ) {
+    private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState, activePage: PageSummary) {
         let hover = state.hoverState
-        let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 3.0)
-        let tiltFactor = max(0.28, sin(hover.altitude))
-        let effectiveSurface: NotatorTokens.PaperSurface = hasRenderedPDF ? .purePaper : activePage.paperSurface
+        let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 2.2)
+        let tiltFactor = max(0.24, sin(hover.altitude))
+        let effectiveSurface: NotatorTokens.PaperSurface = activePage.hasPDFBackground ? .purePaper : activePage.paperSurface
+        let paperIsDark = effectiveSurface.isDark
 
         let rx: Float
         let ry: Float
-        let isEraser: UInt32
+        let cursorKind: UInt32
         let ringColor: SIMD4<Float>
         let fillColor: SIMD4<Float>
+        let nibRotation: Float
+
+        let contrastRingColor: SIMD4<Float> = paperIsDark
+            ? SIMD4<Float>(0.08, 0.08, 0.07, 0.55)
+            : SIMD4<Float>(1.0, 0.99, 0.96, 0.72)
 
         switch state.toolSettings.activeTool {
         case .eraser:
-            rx = Float(max(baseRadius, 8.0))
+            rx = Float(max(baseRadius, 9.0))
             ry = rx
-            isEraser = 1
-            ringColor = effectiveSurface.isDark
-                ? SIMD4<Float>(0.95, 0.94, 0.91, 0.85)
-                : SIMD4<Float>(0.25, 0.24, 0.22, 0.80)
-            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.22 : 0.06)
+            cursorKind = 4
+            nibRotation = 0
+            ringColor = paperIsDark
+                ? SIMD4<Float>(0.95, 0.94, 0.91, 0.88)
+                : SIMD4<Float>(0.22, 0.21, 0.19, 0.85)
+            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.24 : 0.06)
+
         case .highlighter:
-            rx = Float(baseRadius * 1.15)
-            ry = Float(max(baseRadius * 0.32, 2.5))
-            isEraser = 0
+            // Rounded flat chisel rectangle rotated with hand azimuth + Pencil Pro barrel roll.
+            rx = Float(max(baseRadius, 5.5))
+            ry = Float(max(baseRadius * 0.26, 2.2))
+            cursorKind = 3
+            nibRotation = Float(hover.azimuth + hover.rollAngle + .pi * 0.39)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.9)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.28)
+            ringColor = SIMD4<Float>(c.x * 0.78, c.y * 0.76, c.z * 0.72, 0.85)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, min(max(state.toolSettings.highlighterOpacity * 1.15, 0.26), 0.55))
+
         case .pen where state.toolSettings.penTip == .fountain:
-            rx = Float(max(baseRadius * 1.25, 3.5))
-            ry = Float(max(baseRadius * 0.45 * tiltFactor, 2.0))
-            isEraser = 0
+            let sharpness = CGFloat(state.toolSettings.tipSharpness)
+            let aspect = 0.65 - 0.30 * sharpness
+            rx = Float(max(baseRadius * 1.25, 3.4))
+            ry = Float(max(baseRadius * aspect, 1.8))
+            cursorKind = 1
+            nibRotation = Float(0.733 + hover.rollAngle)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.88)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.18)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.92)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.42)
+
+        case .pen where state.toolSettings.penTip == .brush:
+            let r = Float(max(baseRadius * 1.15, 3.2))
+            rx = r
+            ry = r
+            cursorKind = 0
+            nibRotation = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.90)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.45)
+
         case .pencil:
-            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.4) : 1.0
-            rx = Float(max(baseRadius * shadingStretch, 3.0))
-            ry = Float(max(baseRadius, 3.0))
-            isEraser = 0
+            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.85) : 1.0
+            rx = Float(max(baseRadius * shadingStretch, 3.2))
+            ry = Float(max(baseRadius * 1.05, 2.8))
+            cursorKind = 2
+            nibRotation = Float(hover.azimuth)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.14)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.80)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.30)
+
         default:
-            rx = Float(baseRadius)
-            ry = Float(baseRadius)
-            isEraser = 0
+            let r = Float(max(baseRadius, 2.8))
+            rx = r
+            ry = r
+            cursorKind = 0
+            nibRotation = 0
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.16)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.90)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.48)
         }
+
+        // Physical 3D elevation drop shadow offset driven by Pencil height (`zOffset`) + tilt (`azimuth`, `altitude`).
+        let z = Float(min(max(hover.zOffset, 0.0), 1.0))
+        let tiltLean = Float(max(0.0, cos(hover.altitude)))
+        let shadowDist = (1.4 + z * 9.0) * (0.55 + 0.65 * tiltLean)
+        let shadowDirX = Float(cos(hover.azimuth)) * 0.55 + 0.38
+        let shadowDirY = Float(sin(hover.azimuth)) * 0.55 + 0.72
+        let shadowOffset = SIMD2<Float>(shadowDirX * shadowDist, shadowDirY * shadowDist)
 
         encoder.setRenderPipelineState(shaders.hoverCursorPipeline)
         var uniforms = HoverCursorUniforms(
             viewportSize: SIMD2<Float>(Float(state.viewSize.width), Float(state.viewSize.height)),
             centerScreen: SIMD2<Float>(Float(hover.viewPosition.x), Float(hover.viewPosition.y)),
             radiiScreen: SIMD2<Float>(rx, ry),
-            rotationRad: Float(hover.azimuth + hover.rollAngle),
-            isEraser: isEraser,
-            zOffset: Float(hover.zOffset),
+            shadowOffsetScreen: shadowOffset,
+            rotationRad: nibRotation,
+            cursorKind: cursorKind,
+            zOffset: z,
+            paperIsDark: paperIsDark ? 1 : 0,
             ringColor: ringColor,
-            fillColor: fillColor
+            fillColor: fillColor,
+            contrastRingColor: contrastRingColor
         )
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)

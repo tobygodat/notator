@@ -5,7 +5,7 @@ pub const DEFAULT_RESAMPLE_STEP_PT: f32 = 0.75;
 /// Tightest curvature-adaptive step on sharp bends / small cursive loops / rapid pressure changes.
 pub const ADAPTIVE_MIN_STEP_PT: f32 = 0.45;
 /// Widest curvature-adaptive step on straight / gentle curve segments.
-pub const ADAPTIVE_MAX_STEP_PT: f32 = 2.4;
+pub const ADAPTIVE_MAX_STEP_PT: f32 = 1.50;
 /// Minimum Euclidean distance between consecutive deduplicated control points.
 /// Suppresses sub-pixel 240Hz micro-jitter and rest-decay points that would otherwise
 /// receive equal angular weight in centripetal Catmull-Rom tangents.
@@ -275,24 +275,88 @@ pub fn resample_segment_into(
     let p1 = clean[seg_idx];
     let p2 = clean[seg_idx + 1];
 
-    // Reflected virtual phantom endpoints prevent endpoint distortion.
-    let p0_xy = if seg_idx == 0 {
-        (2.0 * p1.x - p2.x, 2.0 * p1.y - p2.y)
-    } else {
-        (clean[seg_idx - 1].x, clean[seg_idx - 1].y)
-    };
-    let p3_xy = if seg_idx + 2 >= n {
-        (2.0 * p2.x - p1.x, 2.0 * p2.y - p1.y)
-    } else {
-        (clean[seg_idx + 2].x, clean[seg_idx + 2].y)
-    };
-
+    // Reflected virtual phantom endpoints prevent endpoint distortion AND sharp-corner S-bulges.
+    // On smooth curves (`dot >= 0.65`), `p0_xy`/`p3_xy` stay unmodified centripetal Catmull-Rom;
+    // on sharp letter corners (`w`, `v`, `z`, `L`, `M`, `dot < 0.65`), smoothly reflecting the
+    // across-corner phantom keeps straight legs dead-straight right into the vertex with zero
+    // outward S-curve bumps while using the exact same 4-point stencil (bit-for-bit incremental parity).
     let chord = dist(p1.x, p1.y, p2.x, p2.y);
     if chord < 1e-4 {
         return;
     }
+    let d12 = ((p2.x - p1.x) / chord, (p2.y - p1.y) / chord);
+    let refl_p0 = (2.0 * p1.x - p2.x, 2.0 * p1.y - p2.y);
+    let p0_xy = if seg_idx == 0 {
+        refl_p0
+    } else {
+        let raw_p0 = (clean[seg_idx - 1].x, clean[seg_idx - 1].y);
+        let dx01 = p1.x - raw_p0.0;
+        let dy01 = p1.y - raw_p0.1;
+        let l01 = (dx01 * dx01 + dy01 * dy01).sqrt();
+        if l01 > 1e-4 {
+            let dot_in = ((dx01 / l01) * d12.0 + (dy01 / l01) * d12.1).clamp(-1.0, 1.0);
+            if dot_in < 0.65 {
+                let u = ((0.65 - dot_in) / 0.45).clamp(0.0, 1.0);
+                let blend = u * u * (3.0 - 2.0 * u);
+                (
+                    lerp(raw_p0.0, refl_p0.0, blend),
+                    lerp(raw_p0.1, refl_p0.1, blend),
+                )
+            } else {
+                raw_p0
+            }
+        } else {
+            refl_p0
+        }
+    };
+    let refl_p3 = (2.0 * p2.x - p1.x, 2.0 * p2.y - p1.y);
+    let p3_xy = if seg_idx + 2 >= n {
+        refl_p3
+    } else {
+        let raw_p3 = (clean[seg_idx + 2].x, clean[seg_idx + 2].y);
+        let dx23 = raw_p3.0 - p2.x;
+        let dy23 = raw_p3.1 - p2.y;
+        let l23 = (dx23 * dx23 + dy23 * dy23).sqrt();
+        if l23 > 1e-4 {
+            let dot_out = (d12.0 * (dx23 / l23) + d12.1 * (dy23 / l23)).clamp(-1.0, 1.0);
+            if dot_out < 0.65 {
+                let u = ((0.65 - dot_out) / 0.45).clamp(0.0, 1.0);
+                let blend = u * u * (3.0 - 2.0 * u);
+                (
+                    lerp(raw_p3.0, refl_p3.0, blend),
+                    lerp(raw_p3.1, refl_p3.1, blend),
+                )
+            } else {
+                raw_p3
+            }
+        } else {
+            refl_p3
+        }
+    };
     let dt = (p2.timestamp - p1.timestamp).max(1.0 / 240.0) as f32;
     let seg_speed = chord / dt;
+
+    // Continuous C0 velocity across segment boundaries using the exact same 4-point stencil
+    // `clean[seg_idx-1..=seg_idx+2]` as Catmull-Rom so incremental & full tessellation match
+    // bit-for-bit without step-function velocity jumps at control points.
+    let prev_speed = if seg_idx > 0 {
+        let p_prev = clean[seg_idx - 1];
+        let d_prev = dist(p_prev.x, p_prev.y, p1.x, p1.y);
+        let dt_prev = (p1.timestamp - p_prev.timestamp).max(1.0 / 240.0) as f32;
+        d_prev / dt_prev
+    } else {
+        seg_speed
+    };
+    let next_speed = if seg_idx + 2 < n {
+        let p_next = clean[seg_idx + 2];
+        let d_next = dist(p2.x, p2.y, p_next.x, p_next.y);
+        let dt_next = (p_next.timestamp - p2.timestamp).max(1.0 / 240.0) as f32;
+        d_next / dt_next
+    } else {
+        seg_speed
+    };
+    let speed_start = 0.5 * (prev_speed + seg_speed);
+    let speed_end = 0.5 * (seg_speed + next_speed);
 
     let local_step = step_override.unwrap_or_else(|| {
         adaptive_step_for_segment(p0_xy, p1, p2, p3_xy, chord)
@@ -345,7 +409,7 @@ pub fn resample_segment_into(
             azimuth_x: ax,
             azimuth_y: ay,
             roll_angle: lerp_angle(p1.roll_angle, p2.roll_angle, u),
-            speed_pt_per_sec: seg_speed,
+            speed_pt_per_sec: lerp(speed_start, speed_end, u),
         });
         prev_x = cx;
         prev_y = cy;
@@ -467,5 +531,56 @@ mod tests {
             let d = dist(w[0].x, w[0].y, w[1].x, w[1].y);
             assert!(d <= 1.25, "segment spacing too large: {d}");
         }
+    }
+
+    #[test]
+    fn corner_aware_catmull_rom_keeps_w_legs_straight_without_s_bulges() {
+        let verts = [
+            (100.0f32, 100.0),
+            (105.5, 114.0),
+            (111.0, 103.5),
+            (116.5, 114.0),
+            (122.0, 100.0),
+        ];
+        let mut pts = Vec::new();
+        let mut idx = 0usize;
+        for leg in 0..4 {
+            let a = verts[leg];
+            let b = verts[leg + 1];
+            for s in 0..12 {
+                if leg > 0 && s == 0 {
+                    continue;
+                }
+                let u = s as f32 / 11.0;
+                pts.push(StrokePoint::from_input(NotatorInputSample {
+                    x: a.0 + (b.0 - a.0) * u,
+                    y: a.1 + (b.1 - a.1) * u,
+                    timestamp: idx as f64 / 240.0,
+                    force: 0.45,
+                    ..Default::default()
+                }));
+                idx += 1;
+            }
+        }
+        let resampled = resample_catmull_rom_adaptive(&pts);
+        let mut max_err = 0.0f32;
+        for sp in &resampled {
+            let mut best = f32::MAX;
+            for leg in 0..4 {
+                let a = verts[leg];
+                let b = verts[leg + 1];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let t = (((sp.x - a.0) * dx + (sp.y - a.1) * dy) / (dx * dx + dy * dy))
+                    .clamp(0.0, 1.0);
+                let d = dist(sp.x, sp.y, a.0 + dx * t, a.1 + dy * t);
+                best = best.min(d);
+            }
+            max_err = max_err.max(best);
+        }
+        assert!(
+            max_err < 0.08,
+            "Catmull-Rom produced corner S-bulge on straight 'w': max_err={max_err}"
+        );
     }
 }

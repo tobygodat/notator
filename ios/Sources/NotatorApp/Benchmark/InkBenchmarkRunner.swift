@@ -734,7 +734,10 @@ final class InkBenchmarkRunner {
                 let endRes = bridge.strokeEnd()
                 canvasView.setStrokeActive(false)
                 if endRes.committed_changed != 0 {
-                    canvasView.invalidateDirtyRect(endRes.dirty_rect)
+                    canvasView.commitStrokeDirtyRect(
+                        endRes.dirty_rect,
+                        canFastStamp: endRes.erased_by_scribble == 0 && !bridge.lastCommittedStrokeIsHighlighter()
+                    )
                 }
                 sample.strokeEndSaveUs = (CACurrentMediaTime() - t0) * 1_000_000.0
 

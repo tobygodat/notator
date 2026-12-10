@@ -39,10 +39,12 @@ fn smoothing_factor(dt: f32, cutoff: f32) -> f32 {
     r / (r + 1.0)
 }
 
-/// Isotropic 2D One-Euro adaptive low-pass filter (Casiez et al., CHI 2012).
+/// Isotropic 2D One-Euro adaptive low-pass filter (Casiez et al., CHI 2012) with
+/// corner-release tracking.
 /// Uses a single shared 2D speed magnitude `hypot(edx, edy)` so `x` and `y` always share the
-/// exact same smoothing factor `alpha`, preserving straight lines at any angle and eliminating
-/// anisotropic axis-lag hooks at corners and stops.
+/// exact same smoothing factor `alpha` (preserving straight lines at any angle and eliminating
+/// anisotropic axis-lag hooks), while a jitter-immune 2-step directional corner detector releases
+/// causal lag right at sharp letter corners (`w`, `v`, `z`, `L`, `M`) so straight legs never bow.
 #[derive(Debug, Clone, Copy)]
 pub struct OneEuro2D {
     min_cutoff: f32,
@@ -53,6 +55,10 @@ pub struct OneEuro2D {
     dx_filter: LowPass,
     dy_filter: LowPass,
     last_pos: Option<(f32, f32)>,
+    last_step_dir: Option<(f32, f32)>,
+    dir_anchor: Option<(f32, f32)>,
+    prev_dir: Option<(f32, f32)>,
+    corner_boost: f32,
 }
 
 impl OneEuro2D {
@@ -66,25 +72,79 @@ impl OneEuro2D {
             dx_filter: LowPass::new(),
             dy_filter: LowPass::new(),
             last_pos: None,
+            last_step_dir: None,
+            dir_anchor: None,
+            prev_dir: None,
+            corner_boost: 0.0,
         }
     }
 
     pub fn filter(&mut self, x: f32, y: f32, dt: f32) -> (f32, f32) {
         let Some((prev_x, prev_y)) = self.last_pos else {
             self.last_pos = Some((x, y));
+            self.dir_anchor = Some((x, y));
+            self.last_step_dir = None;
+            self.prev_dir = None;
+            self.corner_boost = 0.0;
             self.dx_filter.filter(0.0, 1.0);
             self.dy_filter.filter(0.0, 1.0);
             return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0));
         };
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
-        let dx = (x - prev_x) / dt;
-        let dy = (y - prev_y) / dt;
+        let step_dx = x - prev_x;
+        let step_dy = y - prev_y;
+        let step_d = (step_dx * step_dx + step_dy * step_dy).sqrt();
+        let dx = step_dx / dt;
+        let dy = step_dy / dt;
         let a_d = smoothing_factor(dt, self.d_cutoff);
         let edx = self.dx_filter.filter(dx, a_d);
         let edy = self.dy_filter.filter(dy, a_d);
         let speed = (edx * edx + edy * edy).sqrt();
         let cutoff = self.min_cutoff + self.beta * speed;
-        let a = smoothing_factor(dt, cutoff);
+        let mut a = smoothing_factor(dt, cutoff);
+
+        // Smooth decaying corner-release envelope: prevents a sudden 1-sample knee when exiting
+        // sharp letter corners (`w`, `v`, `z`, `L`) while eliminating post-corner leg bowing.
+        self.corner_boost *= 0.62;
+        if step_d >= 0.25 {
+            let cur_step = (step_dx / step_d, step_dy / step_d);
+            let step_consistent = self
+                .last_step_dir
+                .is_some_and(|p| p.0 * cur_step.0 + p.1 * cur_step.1 > 0.55);
+            self.last_step_dir = Some(cur_step);
+
+            if let Some((ax, ay)) = self.dir_anchor {
+                let cdx = x - ax;
+                let cdy = y - ay;
+                let cdist = (cdx * cdx + cdy * cdy).sqrt();
+                if step_consistent && cdist >= 0.70 {
+                    let cur_dir = (cdx / cdist, cdy / cdist);
+                    if let Some((pdx, pdy)) = self.prev_dir {
+                        let dot = (pdx * cur_dir.0 + pdy * cur_dir.1).clamp(-1.0, 1.0);
+                        if dot < 0.65 {
+                            let turn = ((0.65 - dot) / 1.15).clamp(0.0, 1.0);
+                            self.corner_boost = self.corner_boost.max(turn.sqrt());
+                            // Re-align derivative filter on reversal so `speed` doesn't collapse to 0.
+                            let _ = self.dx_filter.filter(dx, 0.65 * self.corner_boost);
+                            let _ = self.dy_filter.filter(dy, 0.65 * self.corner_boost);
+                        }
+                    }
+                    if cdist >= 1.4 {
+                        self.prev_dir = Some(cur_dir);
+                        self.dir_anchor = Some((x, y));
+                    }
+                } else if !step_consistent && cdist >= 3.0 {
+                    // Re-anchor if jitter drifted without advancing cleanly.
+                    self.dir_anchor = Some((x, y));
+                }
+            } else {
+                self.dir_anchor = Some((x, y));
+            }
+        }
+        if self.corner_boost > 0.02 {
+            a = a + (0.76 - a).max(0.0) * self.corner_boost;
+        }
+
         self.last_pos = Some((x, y));
         (self.x_filter.filter(x, a), self.y_filter.filter(y, a))
     }
@@ -95,35 +155,49 @@ impl OneEuro2D {
         self.dx_filter.reset();
         self.dy_filter.reset();
         self.last_pos = None;
+        self.last_step_dir = None;
+        self.dir_anchor = None;
+        self.prev_dir = None;
+        self.corner_boost = 0.0;
     }
 }
 
-/// Full per-stroke input filter: isotropic 2D One-Euro on (x, y) + lightweight EMA on force/altitude.
+/// Full per-stroke input filter: isotropic 2D One-Euro on (x, y) + lightweight EMA on
+/// force, altitude, azimuth unit vector, and Pencil Pro barrel roll.
 #[derive(Debug, Clone)]
 pub struct StrokeFilter {
     smoothing: f32,
     pos_filter: OneEuro2D,
     force_ema: LowPass,
     altitude_ema: LowPass,
+    az_x_ema: LowPass,
+    az_y_ema: LowPass,
+    roll_cos_ema: LowPass,
+    roll_sin_ema: LowPass,
     last_timestamp: Option<f64>,
 }
 
 impl StrokeFilter {
     /// Creates a filter tuned from the user-facing `smoothing` knob in `[0.0, 1.0]`.
     /// - `0.0`: bypasses spatial smoothing (zero lag).
-    /// - `0.2..0.4`: removes slow micro-jitter while keeping fast handwriting crisp.
+    /// - `0.2..0.4`: nimble low-lag live feel while suppressing 240Hz micro-jitter
+    ///   (paired with corner-preserving Taubin polishing for silky glass-slip removal).
     /// - `1.0`: strong calligraphy stabilization.
     pub fn new(smoothing: f32) -> Self {
         let s = smoothing.clamp(0.0, 1.0);
-        // Perceptually logarithmic cutoff curve so low-to-mid stabilization (e.g. 20%-40%)
-        // meaningfully removes 240Hz micro-jitter while keeping fast handwriting responsive.
-        let min_cutoff = 14.0 * (1.2_f32 / 14.0).powf(s);
-        let beta = 0.14 * (0.015_f32 / 0.14).powf(s);
+        // Snappy perceptual cutoff curve: kills 240Hz micro-jitter with minimal causal lag while
+        // corner-segmented zero-phase smoothing polishes mid-frequency hand wobble right behind the nib.
+        let min_cutoff = 18.0 * (3.2_f32 / 18.0).powf(s);
+        let beta = 0.28 * (0.075_f32 / 0.28).powf(s);
         Self {
             smoothing: s,
-            pos_filter: OneEuro2D::new(min_cutoff, beta, 4.5),
+            pos_filter: OneEuro2D::new(min_cutoff, beta, 8.0),
             force_ema: LowPass::new(),
             altitude_ema: LowPass::new(),
+            az_x_ema: LowPass::new(),
+            az_y_ema: LowPass::new(),
+            roll_cos_ema: LowPass::new(),
+            roll_sin_ema: LowPass::new(),
             last_timestamp: None,
         }
     }
@@ -132,6 +206,10 @@ impl StrokeFilter {
         self.pos_filter.reset();
         self.force_ema.reset();
         self.altitude_ema.reset();
+        self.az_x_ema.reset();
+        self.az_y_ema.reset();
+        self.roll_cos_ema.reset();
+        self.roll_sin_ema.reset();
         self.last_timestamp = None;
     }
 
@@ -147,6 +225,7 @@ impl StrokeFilter {
 
     pub fn filter_sample(&mut self, sample: NotatorInputSample) -> StrokePoint {
         let mut pt = StrokePoint::from_input(sample);
+
         let dt = match self.last_timestamp {
             Some(prev_t) => {
                 let d = (pt.timestamp - prev_t) as f32;
@@ -166,18 +245,85 @@ impl StrokeFilter {
             pt.y = fy;
         }
 
-        // Light EMA on force & altitude suppresses wireless packet jitter without lag.
-        // Track rapid downward force release faster so lift-off pressure drops aren't smeared.
-        let base_force_alpha = 0.55 - 0.25 * self.smoothing;
+        self.filter_dynamics_in_place(&mut pt);
+        pt
+    }
+
+    /// Filters a UIKit ephemeral predicted sample on a transient clone of the active filter.
+    /// Bridges any causal One-Euro lag cleanly toward the live nib + predicted trajectory
+    /// while scaling reach smoothly with stabilization and stroke speed so curves & slowdowns
+    /// never rubber-band or jitter.
+    pub fn filter_predicted_sample(
+        &mut self,
+        sample: NotatorInputSample,
+        prev_pos: (f32, f32),
+        tip_tangent: Option<(f32, f32)>,
+        tip_speed_pt_per_sec: f32,
+    ) -> StrokePoint {
+        let mut pt = StrokePoint::from_input(sample);
+        let dx = pt.x - prev_pos.0;
+        let dy = pt.y - prev_pos.1;
+        let dist = (dx * dx + dy * dy).sqrt();
+
+        if dist > 1e-4 {
+            // Scale lookahead reach smoothly with stabilization AND stroke speed:
+            // - Brisk everyday writing at low/mid stabilization gets full low-latency reach right under the nib.
+            // - High stabilization or slow precision curves calmly attenuate predicted overshoot so the tip
+            //   never twitches or retracts abruptly when UIKit prediction fluctuates.
+            let stab_blend = (0.84 - 0.34 * self.smoothing).clamp(0.44, 0.84);
+            let speed_gate = ((tip_speed_pt_per_sec - 15.0) / 110.0).clamp(0.28, 1.0);
+            let mut blend = stab_blend * speed_gate;
+
+            if let Some((tx, ty)) = tip_tangent {
+                let dot = ((dx / dist) * tx + (dy / dist) * ty).clamp(-1.0, 1.0);
+                // Slightly broader alignment guard under higher stabilization keeps curved turns silky.
+                let guard_dot = 0.35 + 0.25 * self.smoothing;
+                if dot < guard_dot {
+                    let align = ((dot + 0.45) / (guard_dot + 0.45)).clamp(0.14, 1.0);
+                    blend *= align * align;
+                }
+            }
+            let max_step = (11.5 - 4.0 * self.smoothing).clamp(6.0, 11.5);
+            let step = (dist * blend).min(max_step);
+            let scale = step / dist;
+            pt.x = prev_pos.0 + dx * scale;
+            pt.y = prev_pos.1 + dy * scale;
+        }
+
+        self.filter_dynamics_in_place(&mut pt);
+        pt
+    }
+
+    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint) {
+        // Smooth force EMA suppresses Bluetooth packet jitter while tracking fast lift-off drops.
+        let base_force_alpha = 0.42 - 0.16 * self.smoothing;
         let force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
-            base_force_alpha.max(0.72)
+            base_force_alpha.max(0.68)
         } else {
             base_force_alpha
         };
-        let alt_alpha = 0.45 - 0.20 * self.smoothing;
+        let alt_alpha = 0.35 - 0.14 * self.smoothing;
+        // Azimuth jitters noticeably when Pencil is held upright; strong vector EMA stabilizes nibs.
+        let az_alpha = 0.22 - 0.08 * self.smoothing;
+        // Circular EMA on barrel roll keeps Pencil Pro rotation silky without 0/2pi wrap glitches.
+        let roll_alpha = 0.42 - 0.14 * self.smoothing;
+
         pt.force = self.force_ema.filter(pt.force, force_alpha);
         pt.altitude = self.altitude_ema.filter(pt.altitude, alt_alpha);
-        pt
+
+        let ax = self.az_x_ema.filter(pt.azimuth_x, az_alpha);
+        let ay = self.az_y_ema.filter(pt.azimuth_y, az_alpha);
+        let alen = (ax * ax + ay * ay).sqrt();
+        if alen > 1e-4 {
+            pt.azimuth_x = ax / alen;
+            pt.azimuth_y = ay / alen;
+        }
+
+        let rc = self.roll_cos_ema.filter(pt.roll_angle.cos(), roll_alpha);
+        let rs = self.roll_sin_ema.filter(pt.roll_angle.sin(), roll_alpha);
+        if rc * rc + rs * rs > 1e-6 {
+            pt.roll_angle = rs.atan2(rc);
+        }
     }
 }
 
@@ -274,7 +420,7 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
     for k in (2..n - 1).rev() {
         let tail_dt = end_pt.timestamp - points[k].timestamp;
         let tail_len = total_len - cum_len[k];
-        if tail_dt > 0.018 || tail_len > (total_len * 0.16).min(4.0) {
+        if tail_dt > 0.018 || tail_len > (total_len * 0.20).min(5.5) {
             break;
         }
         if tail_len < 0.15 {
@@ -326,9 +472,9 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
 
         // 0.87 rad (~50 deg) abrupt curvature break; 0.45 rad (~26 deg) when force plunges on lift;
         // 1.50 rad (~86 deg) sudden terminal reversal.
-        let sharp_hook = tail_dt <= 0.016 && tail_len <= 3.5 && max_excess > 0.87;
-        let low_force_flick = low_force_lift && tail_len <= 3.5 && max_excess > 0.45;
-        let reversal = tail_len <= 2.5 && max_excess > 1.50;
+        let sharp_hook = tail_dt <= 0.016 && tail_len <= 5.0 && max_excess > 0.87;
+        let low_force_flick = low_force_lift && tail_len <= 5.5 && max_excess > 0.45;
+        let reversal = tail_len <= 3.0 && max_excess > 1.50;
         if sharp_hook || low_force_flick || reversal {
             tail_cut = Some(k);
         }
@@ -551,70 +697,465 @@ pub fn catch_up_endpoint_to_raw_tail(
     true
 }
 
-/// Applies a gentle, corner-preserving zero-phase smoothing pass on stroke completion
-/// when Clean Ink / stabilization is enabled, removing residual hand micro-wobble without
-/// rounding intentional corners (`V`, `W`, `L`, `Z`, `h`, `r`), flattening tight loops
-/// (`b`, `e`, `o`), or moving endpoints.
-pub fn smooth_committed_points(points: &mut [StrokePoint], smoothing: f32) -> bool {
+/// Evaluates a polyline `pts` with monotonic cumulative arc lengths `cum_len` at exact
+/// arc-length position `target_s`, advancing `cursor` monotonically in O(1) amortized time.
+#[inline]
+fn eval_at_arc_len(
+    pts: &[(f32, f32)],
+    cum_len: &[f32],
+    target_s: f32,
+    cursor: &mut usize,
+) -> (f32, f32) {
+    let last = pts.len() - 1;
+    if target_s <= 0.0 {
+        return pts[0];
+    }
+    if target_s >= cum_len[last] {
+        return pts[last];
+    }
+    while *cursor + 1 < last && cum_len[*cursor + 1] < target_s {
+        *cursor += 1;
+    }
+    while *cursor > 0 && cum_len[*cursor] > target_s {
+        *cursor -= 1;
+    }
+    let s0 = cum_len[*cursor];
+    let s1 = cum_len[*cursor + 1];
+    let seg = s1 - s0;
+    let t = if seg > 1e-5 {
+        ((target_s - s0) / seg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = pts[*cursor];
+    let b = pts[*cursor + 1];
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+#[inline]
+fn rebuild_cum_len_slice(pts: &[(f32, f32)], cum: &mut [f32]) -> f32 {
+    cum[0] = 0.0;
+    for i in 1..pts.len() {
+        let dx = pts[i].0 - pts[i - 1].0;
+        let dy = pts[i].1 - pts[i - 1].1;
+        cum[i] = cum[i - 1] + (dx * dx + dy * dy).sqrt();
+    }
+    cum[pts.len() - 1]
+}
+
+#[inline]
+fn signed_turn_angle(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f32> {
+    let dx0 = p.0 - pb.0;
+    let dy0 = p.1 - pb.1;
+    let d0 = (dx0 * dx0 + dy0 * dy0).sqrt();
+    let dx1 = pf.0 - p.0;
+    let dy1 = pf.1 - p.1;
+    let d1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+    if d0 < 1e-4 || d1 < 1e-4 {
+        return None;
+    }
+    let cross = (dx0 * dy1 - dy0 * dx1) / (d0 * d1);
+    let dot = ((dx0 * dx1 + dy0 * dy1) / (d0 * d1)).clamp(-1.0, 1.0);
+    Some(cross.atan2(dot))
+}
+
+/// Unified stateless, corner-segmented, variation-diminishing zero-phase polyline smoother.
+///
+/// Computes the smoothed target purely from immutable `raw_xy` into `buf_a` (zero heap
+/// allocations when backed by stack buffers):
+/// 1. Dual-scale corner detection (`d_short = 2.0 pt`, `d_med = 4.2 pt`) locks genuine letter
+///    corners (`w`, `v`, `z`, `L`, `M`, `N`, `A`, `K`) while ignoring both straight-line tremor
+///    (`cos_med ≈ 1`) and smooth tight loops (`o`, `e`, `cos_short > 0.85`).
+/// 2. Two linear sweeps compute `max_span[i]`: arc-length distance to the nearest corner barrier.
+///    Every point's symmetric kernel radius is clamped to `max_span[i]`, making cross-corner
+///    bleeding between legs of a `w` mathematically impossible.
+/// 3. Strictly convex 5-tap Gaussian `[1, 4, 6, 4, 1]/16` arc-length passes polish wobble onto
+///    clean straight legs or arcs without ever creating Gibbs bumps or curvature sign flips.
+/// 4. A curvature-consistent radial restore activates *only* on genuine constant-sign arcs well
+///    away from corners so tight circles (`o`, `e`) preserve ~99% of their radius with zero shrinkage.
+#[allow(clippy::too_many_arguments)]
+fn smooth_polyline_in_buffers(
+    raw_xy: &[(f32, f32)],
+    buf_a: &mut [(f32, f32)],
+    buf_b: &mut [(f32, f32)],
+    cum: &mut [f32],
+    is_corner: &mut [bool],
+    max_span: &mut [f32],
+    left_is_endpoint: bool,
+    right_is_endpoint: bool,
+    smoothing: f32,
+) -> bool {
+    let m = raw_xy.len();
     let s = smoothing.clamp(0.0, 1.0);
-    if s <= 1e-3 || points.len() < 5 {
+    if s <= 1e-3 || m < 5 {
+        buf_a.copy_from_slice(raw_xy);
         return false;
     }
-    let passes = if s >= 0.45 { 2 } else { 1 };
-    let base_strength = 0.14 + 0.22 * s;
-    let max_disp = 0.35f32;
-    let mut prev_xy: Vec<(f32, f32)> = Vec::with_capacity(points.len());
-    let mut changed = false;
 
+    let total_len0 = rebuild_cum_len_slice(raw_xy, cum);
+    if total_len0 < 4.0 {
+        buf_a.copy_from_slice(raw_xy);
+        return false;
+    }
+
+    // 1. Dual-scale corner detection on immutable `raw_xy`.
+    is_corner.fill(false);
+    let short_span = 2.0f32;
+    let med_span = 4.2f32;
+    let mut sb = 0usize;
+    let mut sf = 0usize;
+    let mut mb = 0usize;
+    let mut mf = 0usize;
+    for i in 1..(m - 1) {
+        let si = cum[i];
+        let edge_d = si.min(total_len0 - si);
+        let ds = short_span.min(edge_d);
+        if ds < 0.55 {
+            continue;
+        }
+        let psb = eval_at_arc_len(raw_xy, cum, si - ds, &mut sb);
+        let psf = eval_at_arc_len(raw_xy, cum, si + ds, &mut sf);
+        let Some(ang_s) = signed_turn_angle(psb, raw_xy[i], psf) else {
+            continue;
+        };
+        let cos_s = ang_s.cos();
+        if cos_s < 0.35 {
+            is_corner[i] = true;
+            continue;
+        }
+        if cos_s < 0.72 {
+            let dm = med_span.min(edge_d);
+            if dm >= 0.90 {
+                let pmb = eval_at_arc_len(raw_xy, cum, si - dm, &mut mb);
+                let pmf = eval_at_arc_len(raw_xy, cum, si + dm, &mut mf);
+                if let Some(ang_m) = signed_turn_angle(pmb, raw_xy[i], pmf)
+                    && ang_m.cos() < 0.74
+                {
+                    is_corner[i] = true;
+                }
+            }
+        }
+    }
+
+    // 2. Compute distance to nearest corner/endpoint barrier so legs never bleed across corners.
+    let mut last_barrier = if left_is_endpoint { 0.0f32 } else { -1.0e6f32 };
+    for i in 0..m {
+        if is_corner[i] {
+            last_barrier = cum[i];
+        }
+        max_span[i] = (cum[i] - last_barrier).max(0.0);
+    }
+    let mut next_barrier = if right_is_endpoint {
+        total_len0
+    } else {
+        total_len0 + 1.0e6
+    };
+    for i in (0..m).rev() {
+        if is_corner[i] {
+            next_barrier = cum[i];
+        }
+        max_span[i] = max_span[i].min((next_barrier - cum[i]).max(0.0));
+    }
+
+    // 3. Pure convex 5-tap Gaussian [1, 4, 6, 4, 1]/16 arc-length passes (variation-diminishing).
+    let passes: usize = if s >= 0.65 {
+        3
+    } else if s >= 0.22 {
+        2
+    } else {
+        1
+    };
+    let r_span = 1.6 + 1.5 * s;
+    let alpha_smooth = (0.58 + 0.32 * s).min(0.90);
+    let max_total_disp = 0.55 + 0.65 * s;
+
+    buf_a.copy_from_slice(raw_xy);
     for _ in 0..passes {
-        prev_xy.clear();
-        prev_xy.extend(points.iter().map(|p| (p.x, p.y)));
-        for i in 1..(points.len() - 1) {
-            let p0 = prev_xy[i - 1];
-            let p1 = prev_xy[i];
-            let p2 = prev_xy[i + 1];
-            let dx01 = p1.0 - p0.0;
-            let dy01 = p1.1 - p0.1;
-            let d01 = (dx01 * dx01 + dy01 * dy01).sqrt();
-            let dx12 = p2.0 - p1.0;
-            let dy12 = p2.1 - p1.1;
-            let d12 = (dx12 * dx12 + dy12 * dy12).sqrt();
-            if d01 < 1e-4 || d12 < 1e-4 {
+        let total = rebuild_cum_len_slice(buf_a, cum);
+        buf_b[0] = buf_a[0];
+        buf_b[m - 1] = buf_a[m - 1];
+        let mut cm2 = 0usize;
+        let mut cm1 = 0usize;
+        let mut cp1 = 0usize;
+        let mut cp2 = 0usize;
+        for i in 1..(m - 1) {
+            let si = cum[i];
+            let d = r_span.min(max_span[i]).min(si).min(total - si);
+            if d < 0.35 {
+                buf_b[i] = buf_a[i];
                 continue;
             }
-            let cos_turn = ((dx01 * dx12 + dy01 * dy12) / (d01 * d12)).clamp(-1.0, 1.0);
-            // Lock sharp corners (turn >= 60 deg) so letter apexes stay crisp.
-            let w_corner = ((cos_turn - 0.5) / 0.45).clamp(0.0, 1.0);
-            if w_corner <= 1e-4 {
-                continue;
+            let pm2 = eval_at_arc_len(buf_a, cum, si - d, &mut cm2);
+            let pm1 = eval_at_arc_len(buf_a, cum, si - 0.5 * d, &mut cm1);
+            let pp1 = eval_at_arc_len(buf_a, cum, si + 0.5 * d, &mut cp1);
+            let pp2 = eval_at_arc_len(buf_a, cum, si + d, &mut cp2);
+            let p = buf_a[i];
+            let gx = (pm2.0 + 4.0 * pm1.0 + 6.0 * p.0 + 4.0 * pp1.0 + pp2.0) * 0.0625;
+            let gy = (pm2.1 + 4.0 * pm1.1 + 6.0 * p.1 + 4.0 * pp1.1 + pp2.1) * 0.0625;
+            buf_b[i] = (
+                p.0 + (gx - p.0) * alpha_smooth,
+                p.1 + (gy - p.1) * alpha_smooth,
+            );
+        }
+        buf_a.copy_from_slice(buf_b);
+    }
+
+    // 4. Curvature-consistent loop radius preservation: activates strictly on constant-sign
+    //    smooth arcs well away from corners (`o`, `e`, `c`, `S`).
+    let total = rebuild_cum_len_slice(buf_a, cum);
+    buf_b.copy_from_slice(buf_a);
+    let restore_k = (0.25 * passes as f32 * alpha_smooth).min(0.68);
+    let mut cb2 = 0usize;
+    let mut cb1 = 0usize;
+    let mut cf1 = 0usize;
+    let mut cf2 = 0usize;
+    for i in 1..(m - 1) {
+        let si = cum[i];
+        if max_span[i] >= r_span * 1.1 && si >= 2.0 * r_span && (total - si) >= 2.0 * r_span {
+            let pb2 = eval_at_arc_len(buf_a, cum, si - 2.0 * r_span, &mut cb2);
+            let pb1 = eval_at_arc_len(buf_a, cum, si - r_span, &mut cb1);
+            let pf1 = eval_at_arc_len(buf_a, cum, si + r_span, &mut cf1);
+            let pf2 = eval_at_arc_len(buf_a, cum, si + 2.0 * r_span, &mut cf2);
+            let p = buf_a[i];
+            if let (Some(ab), Some(ac), Some(af)) = (
+                signed_turn_angle(pb2, pb1, p),
+                signed_turn_angle(pb1, p, pf1),
+                signed_turn_angle(p, pf1, pf2),
+            ) {
+                let same_sign =
+                    (ab > 0.12 && ac > 0.12 && af > 0.12) || (ab < -0.12 && ac < -0.12 && af < -0.12);
+                if same_sign {
+                    let min_a = ab.abs().min(ac.abs()).min(af.abs());
+                    let g_curv = ((min_a - 0.12) / 0.14).clamp(0.0, 1.0);
+                    let steady = ((ab.abs().min(af.abs()) / ac.abs().max(1e-4) - 0.35) / 0.40)
+                        .clamp(0.0, 1.0);
+                    let w = g_curv * steady * restore_k;
+                    if w > 1e-4 {
+                        let mid_x = 0.5 * (pb1.0 + pf1.0);
+                        let mid_y = 0.5 * (pb1.1 + pf1.1);
+                        buf_b[i] = (p.0 - (mid_x - p.0) * w, p.1 - (mid_y - p.1) * w);
+                    }
+                }
             }
-            let strength = base_strength * w_corner;
-            let mid_x = 0.5 * (p0.0 + p2.0);
-            let mid_y = 0.5 * (p0.1 + p2.1);
-            let mut dx = (mid_x - p1.0) * strength;
-            let mut dy = (mid_y - p1.1) * strength;
-            let mag = (dx * dx + dy * dy).sqrt();
-            if mag > max_disp {
-                let scale = max_disp / mag;
-                dx *= scale;
-                dy *= scale;
+        }
+
+        // Bound total displacement from original anchor to preserve letter intent.
+        let mut nx = buf_b[i].0;
+        let mut ny = buf_b[i].1;
+        let odx = nx - raw_xy[i].0;
+        let ody = ny - raw_xy[i].1;
+        let omag = (odx * odx + ody * ody).sqrt();
+        if omag > max_total_disp {
+            let sc = max_total_disp / omag;
+            nx = raw_xy[i].0 + odx * sc;
+            ny = raw_xy[i].1 + ody * sc;
+        }
+        buf_b[i] = (nx, ny);
+    }
+    buf_a.copy_from_slice(buf_b);
+    true
+}
+
+/// Applies the corner-segmented, zero-phase, variation-diminishing Clean Ink smoother to a
+/// completed stroke when stabilization is enabled.
+///
+/// Straight legs of sharp-cornered letters (`W`, `V`, `Z`, `L`, `M`) stay dead-straight with zero
+/// bumps or corner rounding, hand wobble along smooth strokes is polished cleanly, and tight loops
+/// (`b`, `e`, `o`, `a`) retain their full radius.
+pub fn smooth_committed_points(points: &mut [StrokePoint], smoothing: f32) -> bool {
+    let s = smoothing.clamp(0.0, 1.0);
+    let n = points.len();
+    if s <= 1e-3 || n < 5 {
+        return false;
+    }
+
+    let orig_xy: Vec<(f32, f32)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let mut buf_a = orig_xy.clone();
+    let mut buf_b = orig_xy.clone();
+    let mut cum = vec![0.0f32; n];
+    let mut is_corner = vec![false; n];
+    let mut max_span = vec![0.0f32; n];
+
+    if !smooth_polyline_in_buffers(
+        &orig_xy,
+        &mut buf_a,
+        &mut buf_b,
+        &mut cum,
+        &mut is_corner,
+        &mut max_span,
+        true,
+        true,
+        s,
+    ) {
+        return false;
+    }
+
+    let mut changed = false;
+    for i in 1..(n - 1) {
+        let dx = buf_a[i].0 - points[i].x;
+        let dy = buf_a[i].1 - points[i].y;
+        if dx * dx + dy * dy > 1e-10 {
+            points[i].x = buf_a[i].0;
+            points[i].y = buf_a[i].1;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Stateless progressive live trailing-window stabilization ("StreamLine").
+///
+/// Evaluates the exact same corner-segmented, variation-diminishing zero-phase target directly
+/// from immutable `raw_anchor` using fixed stack buffers (ZERO heap allocations on the 240Hz
+/// touch path!). Unlike cumulative sliding-window filters (which over-smooth and ring as the
+/// window passes), every settled sample converges cleanly once behind the nib and freezes at its
+/// exact final committed position — yielding zero bumps on `w`/`v`/`z`/`L` and zero pop on lift.
+///
+/// Returns the earliest modified point index so `IncrementalTessellator::rebuild_from_raw_index`
+/// re-tessellates only the tiny trailing tail.
+pub fn smooth_trailing_window(
+    points: &mut [StrokePoint],
+    raw_anchor: &[StrokePoint],
+    smoothing: f32,
+) -> Option<usize> {
+    const MAX_WIN: usize = 48;
+    let s = smoothing.clamp(0.0, 1.0);
+    let n = points.len();
+    if s <= 1e-3 || n < 7 || raw_anchor.len() != n {
+        return None;
+    }
+
+    let win_start = n.saturating_sub(MAX_WIN);
+    let win_len = n - win_start;
+    if win_len < 7 {
+        return None;
+    }
+
+    // Stack-allocated fixed buffers -> ZERO heap allocations on the 240Hz touch path!
+    let mut orig_xy = [(0.0f32, 0.0f32); MAX_WIN];
+    let mut buf_a = [(0.0f32, 0.0f32); MAX_WIN];
+    let mut buf_b = [(0.0f32, 0.0f32); MAX_WIN];
+    let mut cum = [0.0f32; MAX_WIN];
+    let mut is_corner = [false; MAX_WIN];
+    let mut max_span = [0.0f32; MAX_WIN];
+
+    for k in 0..win_len {
+        let o = raw_anchor[win_start + k];
+        orig_xy[k] = (o.x, o.y);
+    }
+
+    if !smooth_polyline_in_buffers(
+        &orig_xy[..win_len],
+        &mut buf_a[..win_len],
+        &mut buf_b[..win_len],
+        &mut cum[..win_len],
+        &mut is_corner[..win_len],
+        &mut max_span[..win_len],
+        win_start == 0,
+        true,
+        s,
+    ) {
+        return None;
+    }
+
+    // When `win_start > 0`, keep an 8-point read-only left context margin so interior points see
+    // the exact same left context as the full stroke and never wobble at the window boundary.
+    let edit_start = if win_start == 0 { 1 } else { 8 };
+    let edit_end = win_len - 2;
+    if edit_start >= edit_end {
+        return None;
+    }
+
+    let mut first_changed: Option<usize> = None;
+    for k in edit_start..edit_end {
+        let g = win_start + k;
+        let tip_fade = ((edit_end - k) as f32 / 4.0).clamp(0.0, 1.0);
+        let blend = tip_fade * tip_fade * (3.0 - 2.0 * tip_fade);
+        let nx = orig_xy[k].0 + (buf_a[k].0 - orig_xy[k].0) * blend;
+        let ny = orig_xy[k].1 + (buf_a[k].1 - orig_xy[k].1) * blend;
+        let dx = nx - points[g].x;
+        let dy = ny - points[g].y;
+        if dx * dx + dy * dy > 1e-8 {
+            points[g].x = nx;
+            points[g].y = ny;
+            if first_changed.is_none() {
+                first_changed = Some(g);
             }
-            if mag > 1e-5 {
-                points[i].x = p1.0 + dx;
-                points[i].y = p1.1 + dy;
-                changed = true;
-            }
+        }
+    }
+    first_changed
+}
+
+/// Finalizes pen-lift smoothing against immutable `raw_anchor` using the exact same stateless
+/// target as `smooth_trailing_window`.
+///
+/// The already-settled stroke body moves by ~0.00 pt; only the final ~4 samples right behind the
+/// lift point finish settling (capped at `<= 0.22 pt` per point) for an invisible zero-pop lift.
+pub fn smooth_committed_points_against_anchor(
+    points: &mut [StrokePoint],
+    raw_anchor: &[StrokePoint],
+    smoothing: f32,
+) -> bool {
+    let s = smoothing.clamp(0.0, 1.0);
+    let n = points.len();
+    if s <= 1e-3 || n < 5 {
+        return false;
+    }
+    if raw_anchor.len() != n {
+        return smooth_committed_points(points, s);
+    }
+
+    let orig_xy: Vec<(f32, f32)> = raw_anchor.iter().map(|p| (p.x, p.y)).collect();
+    let mut buf_a = orig_xy.clone();
+    let mut buf_b = orig_xy.clone();
+    let mut cum = vec![0.0f32; n];
+    let mut is_corner = vec![false; n];
+    let mut max_span = vec![0.0f32; n];
+
+    if !smooth_polyline_in_buffers(
+        &orig_xy,
+        &mut buf_a,
+        &mut buf_b,
+        &mut cum,
+        &mut is_corner,
+        &mut max_span,
+        true,
+        true,
+        s,
+    ) {
+        return false;
+    }
+
+    let max_lift_step = 0.22f32;
+    let mut changed = false;
+    for i in 1..(n - 1) {
+        let mut nx = buf_a[i].0;
+        let mut ny = buf_a[i].1;
+        let ldx = nx - points[i].x;
+        let ldy = ny - points[i].y;
+        let lmag = (ldx * ldx + ldy * ldy).sqrt();
+        if lmag > max_lift_step {
+            let sc = max_lift_step / lmag;
+            nx = points[i].x + ldx * sc;
+            ny = points[i].y + ldy * sc;
+        }
+        let fdx = nx - points[i].x;
+        let fdy = ny - points[i].y;
+        if fdx * fdx + fdy * fdy > 1e-10 {
+            points[i].x = nx;
+            points[i].y = ny;
+            changed = true;
         }
     }
     changed
 }
 
 /// Applies a late Apple Pencil estimation patch (`estimation_id`) to a point list in-place.
-/// Returns the index of the patched point if found.
-pub fn patch_estimated_point(
+/// Returns `(patched_index, abs_delta_force, abs_delta_altitude)` if found.
+pub fn patch_estimated_point_with_delta(
     points: &mut [StrokePoint],
     sample: NotatorInputSample,
-) -> Option<usize> {
+) -> Option<(usize, f32, f32)> {
     if sample.estimation_id == 0 {
         return None;
     }
@@ -623,12 +1164,23 @@ pub fn patch_estimated_point(
         .rposition(|p| p.estimation_id == sample.estimation_id)?;
     let incoming = StrokePoint::from_input(sample);
     let target = &mut points[idx];
+    let df = (incoming.force - target.force).abs();
+    let da = (incoming.altitude - target.altitude).abs();
     target.force = incoming.force;
     target.altitude = incoming.altitude;
     target.azimuth_x = incoming.azimuth_x;
     target.azimuth_y = incoming.azimuth_y;
     target.roll_angle = incoming.roll_angle;
-    Some(idx)
+    Some((idx, df, da))
+}
+
+/// Applies a late Apple Pencil estimation patch (`estimation_id`) to a point list in-place.
+/// Returns the index of the patched point if found.
+pub fn patch_estimated_point(
+    points: &mut [StrokePoint],
+    sample: NotatorInputSample,
+) -> Option<usize> {
+    patch_estimated_point_with_delta(points, sample).map(|(idx, _, _)| idx)
 }
 
 #[cfg(test)]
@@ -1021,5 +1573,235 @@ mod tests {
             "hooked stem must stay near x=50: got {}",
             hook_pts.last().unwrap().x
         );
+    }
+
+    #[test]
+    fn taubin_smoothing_reduces_glass_wobble_without_shrinking_tight_loops() {
+        // 1. Tight 6pt-radius circle ('o') must NOT shrink under Taubin smoothing.
+        let cx = 50.0f32;
+        let cy = 50.0f32;
+        let r = 6.0f32;
+        let n = 48usize;
+        let mut circle: Vec<StrokePoint> = (0..=n)
+            .map(|i| {
+                let ang = (i as f32 / n as f32) * TAU;
+                StrokePoint::from_input(NotatorInputSample {
+                    x: cx + r * ang.cos(),
+                    y: cy + r * ang.sin(),
+                    timestamp: i as f64 / 240.0,
+                    force: 0.25,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        smooth_committed_points(&mut circle, 0.40);
+        let mean_r: f32 = circle
+            .iter()
+            .map(|p| ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt())
+            .sum::<f32>()
+            / circle.len() as f32;
+        assert!(
+            (mean_r - r).abs() / r < 0.025,
+            "Taubin smoothing shrank tight loop too much: orig_r={r}, mean_r={mean_r}"
+        );
+
+        // 2. Dense 240Hz slippery-glass wobble along a gentle line must be meaningfully reduced.
+        let mut wobbly: Vec<StrokePoint> = (0..80)
+            .map(|i| {
+                let x = i as f32 * 0.65;
+                // Spatial wavelength ~4.5pt (classic slippery-glass tremor)
+                let wobble = ((x / 4.5) * TAU).sin() * 0.55;
+                StrokePoint::from_input(NotatorInputSample {
+                    x,
+                    y: 40.0 + wobble,
+                    timestamp: i as f64 / 240.0,
+                    force: 0.22,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let err_before: f32 = wobbly[8..72].iter().map(|p| (p.y - 40.0).abs()).sum();
+        assert!(smooth_committed_points(&mut wobbly, 0.35));
+        let err_after: f32 = wobbly[8..72].iter().map(|p| (p.y - 40.0).abs()).sum();
+        assert!(
+            err_after < err_before * 0.65,
+            "expected significant glass-slip wobble reduction: before={err_before}, after={err_after}"
+        );
+    }
+
+    #[test]
+    fn stroke_filter_stabilizes_azimuth_and_wraps_barrel_roll_smoothly() {
+        let mut filter = StrokeFilter::new(0.30);
+        let mut raw_az_var = 0.0f32;
+        let mut filt_az_var = 0.0f32;
+        for i in 0..40 {
+            let jitter_ang = if i % 2 == 0 { 0.45f32 } else { -0.45f32 };
+            let roll = if i < 20 { 3.10f32 } else { -3.10f32 }; // crosses ±pi cleanly
+            let out = filter.filter_sample(NotatorInputSample {
+                x: i as f32 * 2.0,
+                y: 20.0,
+                timestamp: i as f64 / 240.0,
+                force: 0.22,
+                azimuth_x: jitter_ang.cos(),
+                azimuth_y: jitter_ang.sin(),
+                roll_angle: roll,
+                ..Default::default()
+            });
+            if i >= 6 {
+                raw_az_var += jitter_ang.abs();
+                filt_az_var += out.azimuth_angle().abs();
+            }
+            if i >= 20 {
+                // Smooth circular wrap near ±pi MUST stay near ±pi, never jump near 0!
+                assert!(
+                    out.roll_angle.abs() > 2.8,
+                    "barrel roll jumped through 0 instead of wrapping ±pi: {}",
+                    out.roll_angle
+                );
+            }
+        }
+        assert!(
+            filt_az_var < raw_az_var * 0.40,
+            "azimuth jitter should be damped: raw={raw_az_var}, filt={filt_az_var}"
+        );
+    }
+
+    #[test]
+    fn live_trailing_smoothing_polishes_wobble_without_moving_tip_or_shrinking_loops() {
+        let mut pts = Vec::new();
+        let mut raw = Vec::new();
+        for i in 0..70 {
+            let x = i as f32 * 0.7;
+            let wobble = ((x / 4.5) * TAU).sin() * 0.55;
+            let sp = StrokePoint::from_input(NotatorInputSample {
+                x,
+                y: 40.0 + wobble,
+                timestamp: i as f64 / 240.0,
+                force: 0.22,
+                ..Default::default()
+            });
+            pts.push(sp);
+            raw.push(sp);
+            if pts.len() >= 7 {
+                let tip_before = (pts[pts.len() - 1].x, pts[pts.len() - 1].y);
+                let _ = smooth_trailing_window(&mut pts, &raw, 0.40);
+                // Live nib endpoint must NEVER lag or shift under trailing-window stabilization.
+                assert_eq!((pts[pts.len() - 1].x, pts[pts.len() - 1].y), tip_before);
+            }
+        }
+        let err_raw: f32 = raw[8..62].iter().map(|p| (p.y - 40.0).abs()).sum();
+        let err_live: f32 = pts[8..62].iter().map(|p| (p.y - 40.0).abs()).sum();
+        assert!(
+            err_live < err_raw * 0.65,
+            "live trailing smoothing should polish glass wobble progressively: raw={err_raw}, live={err_live}"
+        );
+    }
+
+    #[test]
+    fn predicted_filter_damps_slow_stabilized_overshoot() {
+        let mut fast_filter = StrokeFilter::new(0.20);
+        let mut calm_filter = StrokeFilter::new(0.85);
+        let sample = NotatorInputSample {
+            x: 112.0,
+            y: 50.0,
+            timestamp: 0.05,
+            force: 0.25,
+            is_predicted: 1,
+            ..Default::default()
+        };
+        let fast_pt = fast_filter.filter_predicted_sample(sample, (100.0, 50.0), Some((1.0, 0.0)), 420.0);
+        let slow_pt = calm_filter.filter_predicted_sample(sample, (100.0, 50.0), Some((1.0, 0.0)), 25.0);
+        assert!(
+            (fast_pt.x - 100.0) > (slow_pt.x - 100.0) * 2.0,
+            "slow/high-stabilization prediction should attenuate smoothly: fast={}, slow={}",
+            fast_pt.x - 100.0,
+            slow_pt.x - 100.0
+        );
+    }
+
+    #[test]
+    fn corner_segmented_smoothing_keeps_w_straight_without_bumps_or_lift_pop() {
+        let verts = [
+            (100.0f32, 100.0),
+            (106.0, 116.0),
+            (112.0, 104.0),
+            (118.0, 116.0),
+            (124.0, 100.0),
+        ];
+        let mut tagged = Vec::new();
+        let mut t = 0.0f64;
+        for leg in 0..4 {
+            let a = verts[leg];
+            let b = verts[leg + 1];
+            for s in 0..16 {
+                if leg > 0 && s == 0 {
+                    continue;
+                }
+                let u = s as f32 / 15.0;
+                tagged.push((
+                    NotatorInputSample {
+                        x: a.0 + (b.0 - a.0) * u,
+                        y: a.1 + (b.1 - a.1) * u,
+                        force: 0.45,
+                        altitude: 1.0,
+                        azimuth_x: 1.0,
+                        azimuth_y: 0.0,
+                        timestamp: t,
+                        ..Default::default()
+                    },
+                    leg,
+                ));
+                t += 1.0 / 240.0;
+            }
+        }
+
+        for &smoothing in &[0.30f32, 0.70] {
+            let mut filter = StrokeFilter::new(smoothing);
+            let mut pts = vec![filter.filter_sample(tagged[0].0)];
+            let mut raw = pts.clone();
+            for chunk in tagged[1..].chunks(2) {
+                for &(sample, _) in chunk {
+                    let p = filter.filter_sample(sample);
+                    pts.push(p);
+                    raw.push(p);
+                }
+                if pts.len() >= 7 {
+                    let _ = smooth_trailing_window(&mut pts, &raw, smoothing);
+                }
+            }
+            let before_lift = pts.clone();
+            let _ = smooth_committed_points_against_anchor(&mut pts, &raw, smoothing);
+
+            let mut max_leg_dev = 0.0f32;
+            let mut max_lift_pop = 0.0f32;
+            let mut max_smoother_worse = 0.0f32;
+            for (i, &(_, leg)) in tagged.iter().enumerate() {
+                let a = verts[leg];
+                let b = verts[leg + 1];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let len = (dx * dx + dy * dy).sqrt();
+                let d_raw = (((raw[i].x - a.0) * (-dy) + (raw[i].y - a.1) * dx) / len).abs();
+                let d_end = (((pts[i].x - a.0) * (-dy) + (pts[i].y - a.1) * dx) / len).abs();
+                max_leg_dev = max_leg_dev.max(d_end);
+                max_smoother_worse = max_smoother_worse.max(d_end - d_raw);
+                let pop = ((pts[i].x - before_lift[i].x).powi(2)
+                    + (pts[i].y - before_lift[i].y).powi(2))
+                .sqrt();
+                max_lift_pop = max_lift_pop.max(pop);
+            }
+            assert!(
+                max_leg_dev < 0.75,
+                "w straight leg bowed too much at s={smoothing}: max_leg_dev={max_leg_dev}"
+            );
+            assert!(
+                max_smoother_worse < 0.05,
+                "smoother added bumps to straight leg at s={smoothing}: worse=+{max_smoother_worse}"
+            );
+            assert!(
+                max_lift_pop < 0.05,
+                "pen lift popped on live-smoothed 'w' at s={smoothing}: pop={max_lift_pop}"
+            );
+        }
     }
 }

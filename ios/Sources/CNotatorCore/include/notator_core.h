@@ -39,7 +39,8 @@ typedef enum NotatorToolKind {
     NOTATOR_TOOL_HIGHLIGHTER      = 4,
     NOTATOR_TOOL_ERASER_STROKE    = 5,
     NOTATOR_TOOL_ERASER_PRECISION = 6,
-    NOTATOR_TOOL_LASSO            = 7
+    NOTATOR_TOOL_LASSO            = 7,
+    NOTATOR_TOOL_BRUSH_PEN        = 8
 } NotatorToolKind;
 
 typedef enum NotatorPaperSurface {
@@ -102,20 +103,21 @@ typedef struct NotatorInputSample {
 } NotatorInputSample;
 
 /* Flat GPU-ready vertex for MTLPrimitiveType.triangle (40 bytes, 4-byte aligned).
- * Ribbon segments emit 2 triangles (6 verts) across v in [-1, +1]; caps emit triangle fans
- * with v = 0 at center and v = 1 on rim. `edge_dist` stores the rib core `half_width` in pt
- * (AA feather = 0.75 pt), so fragment shaders evaluate exact signed distance as:
- *   sd = edge_dist - abs(v) * (edge_dist + 0.75) */
+ * Ribbon segments emit 2 triangles (6 verts) with uv = (0, ±1); caps, discs, and round joins
+ * emit radial fans with uv = (0, 0) at center and unit circle (cos, sin) on rim. `edge_dist`
+ * stores the rib core `half_width` in pt (AA feather = 0.75 pt), so fragment shaders evaluate
+ * exact analytic signed distance as:
+ *   sd = edge_dist - length(uv) * (edge_dist + 0.75) */
 typedef struct NotatorInkVertex {
     float x;         /* canvas x in points */
     float y;         /* canvas y in points */
-    float u;         /* cumulative arc length in points */
-    float v;         /* signed cross-stroke coordinate [-1.0, +1.0] (0 at cap center, 1 on rim) */
+    float u;         /* radial SDF x coordinate (0 on ribbon quads, cos/sin on circular caps/joins) */
+    float v;         /* radial SDF y coordinate ([-1, +1] across ribbon, 0 at cap center) */
     float r;         /* red [0.0, 1.0] */
     float g;         /* green [0.0, 1.0] */
     float b;         /* blue [0.0, 1.0] */
     float a;         /* alpha [0.0, 1.0] */
-    float edge_dist; /* core stroke half-width in points; shader evaluates sd = edge_dist - abs(v) * (edge_dist + 0.75) */
+    float edge_dist; /* core stroke half-width in points; shader evaluates sd = edge_dist - length(uv) * (edge_dist + 0.75) */
     float grain;     /* pencil paper-tooth intensity [0.0, 1.0] */
 } NotatorInkVertex;
 
@@ -333,6 +335,8 @@ const NotatorInkVertex *notator_active_vertices(const NotatorEngine *engine, siz
 bool                    notator_active_is_highlighter(const NotatorEngine *engine);
 const NotatorInkVertex *notator_predicted_vertices(const NotatorEngine *engine, size_t *out_count);
 const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine *engine, size_t *out_count);
+const NotatorInkVertex *notator_last_committed_stroke_vertices(const NotatorEngine *engine, size_t *out_count);
+bool                    notator_last_committed_stroke_is_highlighter(const NotatorEngine *engine);
 
 /* Queries all committed strokes intersecting `rect` in z-order for the requested render pass. */
 const NotatorInkVertex *notator_query_rect_vertices(

@@ -472,6 +472,21 @@ struct ToolSettingsPopover: View {
             NotatorFluidSlider(value: $store.toolSettings.pressureDynamics, in: 0...1)
         }
 
+        if store.toolSettings.penTip != .fineliner {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Tip Sharpness")
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.inkPrimary)
+                    Spacer()
+                    Text("\(Int(round(store.toolSettings.tipSharpness * 100)))%")
+                        .font(NotatorTokens.Typography.numericReadout)
+                        .foregroundStyle(NotatorTokens.inkSecondary)
+                }
+                NotatorFluidSlider(value: $store.toolSettings.tipSharpness, in: 0...1)
+            }
+        }
+
         Toggle("Clean Ink", isOn: $store.toolSettings.cleanInk)
             .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
@@ -755,26 +770,72 @@ struct SizeSliderPopover: View {
                             .strokeBorder(NotatorTokens.borderSubtle, lineWidth: 1)
                     )
                 Canvas { ctx, size in
-                    var path = Path()
-                    let yMid = size.height * 0.5
-                    path.move(to: CGPoint(x: 24, y: yMid + 5))
-                    path.addCurve(
-                        to: CGPoint(x: size.width - 24, y: yMid - 4),
-                        control1: CGPoint(x: size.width * 0.35, y: yMid - 18),
-                        control2: CGPoint(x: size.width * 0.65, y: yMid + 18)
-                    )
+                    let p0 = CGPoint(x: 24, y: size.height * 0.5 + 6)
+                    let c1 = CGPoint(x: size.width * 0.34, y: size.height * 0.5 - 20)
+                    let c2 = CGPoint(x: size.width * 0.66, y: size.height * 0.5 + 20)
+                    let p3 = CGPoint(x: size.width - 24, y: size.height * 0.5 - 5)
+
                     let rgba = store.toolSettings.resolvedStrokeSIMD(for: currentSurface)
                     let col: Color = if store.toolSettings.activeTool == .eraser {
                         NotatorTokens.inkMuted.opacity(0.45)
                     } else {
                         Color(.sRGB, red: Double(rgba.x), green: Double(rgba.y), blue: Double(rgba.z), opacity: Double(rgba.w))
                     }
-                    let strokeWidth = max(CGFloat(currentWidthMM) * 2.835, 1.2)
-                    ctx.stroke(
-                        path,
-                        with: .color(col),
-                        style: StrokeStyle(lineWidth: min(strokeWidth, 36), lineCap: .round, lineJoin: .round)
-                    )
+                    let baseWidth = min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
+                    let isFountain = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .fountain
+                    let isBrush = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .brush
+                    let isHighlighter = store.toolSettings.activeTool == .highlighter
+                    let isPencil = store.toolSettings.activeTool == .pencil
+                    let pSens = CGFloat(store.toolSettings.pressureDynamics)
+                    let sharpness = CGFloat(store.toolSettings.tipSharpness)
+
+                    let steps = 28
+                    func cubic(_ t: CGFloat) -> CGPoint {
+                        let u = 1 - t
+                        let x = u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x
+                        let y = u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y
+                        return CGPoint(x: x, y: y)
+                    }
+
+                    if isHighlighter {
+                        var path = Path()
+                        path.move(to: p0)
+                        path.addCurve(to: p3, control1: c1, control2: c2)
+                        ctx.stroke(
+                            path,
+                            with: .color(col),
+                            style: StrokeStyle(lineWidth: min(max(baseWidth, 4), 32), lineCap: .butt, lineJoin: .round)
+                        )
+                    } else if (isFountain || isBrush) && pSens > 0.05 {
+                        // Expressive variable-width curve matching Fountain Pen / Brush Pen dynamics + Tip Sharpness
+                        let minScale: CGFloat = isBrush ? (0.34 - 0.14 * sharpness) : (0.56 - 0.16 * sharpness)
+                        let swellBoost: CGFloat = isBrush ? 1.15 : (0.72 + 0.24 * sharpness)
+                        for i in 0..<steps {
+                            let t0 = CGFloat(i) / CGFloat(steps)
+                            let t1 = CGFloat(i + 1) / CGFloat(steps)
+                            let tm = (t0 + t1) * 0.5
+                            let swell = sin(tm * .pi)
+                            let factor = (1.0 - pSens) + pSens * (minScale + swellBoost * swell)
+                            var seg = Path()
+                            seg.move(to: cubic(t0))
+                            seg.addLine(to: cubic(t1))
+                            ctx.stroke(
+                                seg,
+                                with: .color(col),
+                                style: StrokeStyle(lineWidth: max(baseWidth * factor, 0.8), lineCap: .round, lineJoin: .round)
+                            )
+                        }
+                    } else {
+                        var path = Path()
+                        path.move(to: p0)
+                        path.addCurve(to: p3, control1: c1, control2: c2)
+                        let previewColor = isPencil ? col.opacity(0.76) : col
+                        ctx.stroke(
+                            path,
+                            with: .color(previewColor),
+                            style: StrokeStyle(lineWidth: baseWidth, lineCap: .round, lineJoin: .round)
+                        )
+                    }
                 }
             }
             .frame(height: 72)
@@ -1500,6 +1561,11 @@ struct OverflowMenuPopover: View {
                 title: "Stroke Smoothing",
                 symbol: "scribble.variable",
                 isOn: $store.toolSettings.cleanInk
+            )
+            menuToggleRow(
+                title: "Reduce Latency",
+                symbol: "bolt",
+                isOn: $store.toolSettings.reduceLatency
             )
             menuToggleRow(
                 title: "Scribble to Erase",

@@ -39,6 +39,7 @@ public enum ToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
 public enum PenTip: UInt8, CaseIterable, Identifiable, Codable, Sendable {
     case ballpoint = 0
     case fountain = 1
+    case brush = 3
     case fineliner = 2
 
     public var id: UInt8 { rawValue }
@@ -47,6 +48,7 @@ public enum PenTip: UInt8, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .ballpoint: "Ballpoint"
         case .fountain: "Fountain"
+        case .brush: "Brush"
         case .fineliner: "Fineliner"
         }
     }
@@ -254,7 +256,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     public var penTip: PenTip = .fountain
     public var smoothing: Float = 0.30          // 0.0 ... 1.0 (default 30%)
     public var pressureDynamics: Float = 0.72   // 0.0 ... 1.0
+    public var tipSharpness: Float = 0.55       // 0.0 ... 1.0 (taper & nib contrast)
     public var cleanInk: Bool = true
+    public var reduceLatency: Bool = true       // Low-latency predicted ink (GoodNotes-style)
 
     // Pencil settings
     public var pencilTiltToShade: Bool = true
@@ -518,6 +522,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             switch penTip {
             case .fountain: NOTATOR_TOOL_FOUNTAIN_PEN
             case .ballpoint: NOTATOR_TOOL_BALLPOINT
+            case .brush: NOTATOR_TOOL_BRUSH_PEN
             case .fineliner: NOTATOR_TOOL_MONOLINE
             }
         case .pencil:
@@ -533,7 +538,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         let rgba = resolvedStrokeSIMD(for: surface)
         let tiltSensitivity: Float = switch activeTool {
         case .pencil: pencilTiltToShade ? pencilSoftness : 0.0
-        case .pen where penTip == .fountain: 0.75
+        case .pen where penTip == .fountain || penTip == .brush || penTip == .ballpoint: tipSharpness
         case .highlighter: 0.5
         default: 0.0
         }

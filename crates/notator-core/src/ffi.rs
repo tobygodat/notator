@@ -1076,6 +1076,35 @@ pub unsafe extern "C" fn notator_scribble_highlight_vertices(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_last_committed_stroke_vertices(
+    engine: *const NotatorEngine,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        write_slice_ptr(engine.last_committed_stroke_vertices(), out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_last_committed_stroke_is_highlighter(
+    engine: *const NotatorEngine,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return false;
+        };
+        engine.last_committed_stroke_is_highlighter()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_query_rect_vertices(
     engine: *mut NotatorEngine,
     rect: NotatorRect,
@@ -1579,6 +1608,12 @@ mod tests {
             let end_res = notator_stroke_end(engine);
             assert_eq!(end_res.committed_changed, 1);
             assert_eq!(notator_page_stroke_count(engine), 1);
+
+            // Fast single-stroke tile stamp accessor
+            let mut last_len = 0usize;
+            let last_ptr = notator_last_committed_stroke_vertices(engine, &mut last_len);
+            assert!(!last_ptr.is_null() && last_len > 0 && last_len.is_multiple_of(3));
+            assert!(!notator_last_committed_stroke_is_highlighter(engine));
 
             // Tile query
             let mut tile_len = 0usize;

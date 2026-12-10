@@ -724,6 +724,7 @@ final class WritingStripCanvasUIView: UIView {
             lockedTileZoom: lockedTileZoom,
             allowTilePrefetch: false,
             pruneCache: false,
+            allowPDFDetailUpgrade: false,
             benchmarkFrameId: -1
         )
         renderer.render(
@@ -949,7 +950,8 @@ final class WritingStripCanvasUIView: UIView {
         }
 
         if isAnimatingGlide {
-            finishGlideImmediately()
+            store?.commitActivePageOpenIfNeeded()
+        finishGlideImmediately()
         }
         cancelAutoAdvanceTimer()
 

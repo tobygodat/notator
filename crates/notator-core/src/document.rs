@@ -8,7 +8,7 @@ use crate::autosave::{BackgroundPageWriter, PageSaveJob};
 use crate::codec::{SnapshotStroke, StoredStroke, decode_page_strokes, encode_page_snapshot};
 use crate::filter::{
     StrokeFilter, catch_up_endpoint_to_raw_tail, patch_estimated_point, smooth_committed_points,
-    trim_endpoint_hooks_detailed,
+    smooth_committed_points_against_anchor, smooth_trailing_window, trim_endpoint_hooks_detailed,
 };
 use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
 use crate::shape::{
@@ -221,6 +221,8 @@ struct ActiveInkStroke {
     filter: StrokeFilter,
     points: Vec<StrokePoint>,
     raw_tail: RawTailXY,
+    raw_points: Vec<StrokePoint>,
+    live_smoothed: bool,
     tess: IncrementalTessellator,
     snapped: Option<SnappedShape>,
     snap_options: ShapeSnapOptions,
@@ -336,12 +338,12 @@ impl PageDocument {
 
     fn stroke_bounds_for_window(points: &[StrokePoint], idx: usize, width_pt: f32) -> NotatorRect {
         let start = idx.saturating_sub(2);
-        let end = (idx + 2).min(points.len().saturating_sub(1));
+        let end = (idx + 6).min(points.len().saturating_sub(1));
         let mut r = NotatorRect::EMPTY;
         for p in &points[start..=end] {
             r.include_point(p.x, p.y);
         }
-        r.expand(width_pt.max(2.0) * 1.6 + 2.0)
+        r.expand(width_pt.max(2.0) * 2.2 + 4.0)
     }
 }
 
@@ -1036,6 +1038,8 @@ impl NotatorEngine {
                 let pt = filter.filter_sample(sample);
                 let mut points = Vec::with_capacity(64);
                 points.push(pt);
+                let mut raw_points = Vec::with_capacity(64);
+                raw_points.push(pt);
                 let tess = IncrementalTessellator::new(style, pt);
                 let active_count = tess.vertices().len() as u32;
                 let dirty = tess.bounds();
@@ -1045,6 +1049,8 @@ impl NotatorEngine {
                     filter,
                     points,
                     raw_tail: RawTailXY::new((sample.x, sample.y)),
+                    raw_points,
+                    live_smoothed: false,
                     tess,
                     snapped: None,
                     snap_options: ShapeSnapOptions::default(),
@@ -1114,6 +1120,8 @@ impl NotatorEngine {
                     let last = *samples.last().unwrap();
                     adjust_snapped_shape_with_options(snapped, last.x, last.y, active.snap_options);
                     active.points = snapped.points.clone();
+                    active.raw_points = active.points.clone();
+                    active.live_smoothed = false;
                     active.tess.reset_and_rebuild(&active.points);
                     return NotatorStrokeUpdateResult {
                         dirty_rect: old_bounds
@@ -1133,8 +1141,30 @@ impl NotatorEngine {
                     let pt = active.filter.filter_sample(s);
                     segment_dirty.include_point(pt.x, pt.y);
                     active.points.push(pt);
+                    active.raw_points.push(pt);
                 }
                 let tail_dirty = active.tess.append_points(&active.points, old_raw_len);
+
+                // Progressive live trailing-window stabilization ("StreamLine"): smoothly polishes
+                // curves right behind the nib while drawing so pen lift never visibly pops or snaps.
+                if active.smoothing > 1e-3
+                    && active.points.len() >= 7
+                    && style.tool.is_ink_tool()
+                    && !style.tool.is_highlighter()
+                    && let Some(first_changed) = smooth_trailing_window(
+                        &mut active.points,
+                        &active.raw_points,
+                        active.smoothing,
+                    )
+                {
+                    active.live_smoothed = true;
+                    active
+                        .tess
+                        .rebuild_from_raw_index(&active.points, first_changed);
+                    for p in &active.points[first_changed..] {
+                        segment_dirty.include_point(p.x, p.y);
+                    }
+                }
                 let active_count = active.tess.vertices().len() as u32;
                 let active_bounds = active.tess.bounds();
                 let pad = style.width_pt.max(2.0) * 1.8 + 4.0;
@@ -1220,15 +1250,30 @@ impl NotatorEngine {
             };
         }
 
-        // Pass predicted touches through a transient clone of `active.filter` so position,
-        // force, and altitude stay 100% continuous with the active filtered nib (zero snap).
-        self.pred_points_scratch.clear();
-        let mut pred_filter = active.filter.clone();
-        for &s in samples {
-            self.pred_points_scratch.push(pred_filter.filter_sample(s));
-        }
-
+        // Bridge any One-Euro causal lag smoothly from the active filtered tip toward the
+        // physical nib + UIKit predicted trajectory while keeping dynamics continuous.
         if let Some(anchor) = active.tess.tail_anchor() {
+            self.pred_points_scratch.clear();
+            let mut pred_filter = active.filter.clone();
+            let mut prev_pos = (anchor.last_sample.x, anchor.last_sample.y);
+            let mut tip_tan = if anchor.single_point_active {
+                None
+            } else {
+                Some((anchor.last_sample.tangent_x, anchor.last_sample.tangent_y))
+            };
+            let tip_speed = anchor.last_sample.speed_pt_per_sec;
+            for &s in samples {
+                let pt = pred_filter.filter_predicted_sample(s, prev_pos, tip_tan, tip_speed);
+                let dx = pt.x - prev_pos.0;
+                let dy = pt.y - prev_pos.1;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 0.3 {
+                    tip_tan = Some((dx / d, dy / d));
+                }
+                prev_pos = (pt.x, pt.y);
+                self.pred_points_scratch.push(pt);
+            }
+
             self.predicted_bounds = tessellate_predicted_tail_into(
                 anchor,
                 &self.pred_points_scratch,
@@ -1284,6 +1329,7 @@ impl NotatorEngine {
             if let Some(ref mut active) = self.active_ink
                 && let Some(idx) = patch_estimated_point(&mut active.points, sample)
             {
+                let _ = patch_estimated_point(&mut active.raw_points, sample);
                 active_changed = true;
                 if idx + 1 == active.points.len() {
                     patched_last_active = true;
@@ -1409,6 +1455,8 @@ impl NotatorEngine {
         let old_bounds = active.tess.bounds();
         let kind = snapped.kind;
         active.points = snapped.points.clone();
+        active.raw_points = active.points.clone();
+        active.live_smoothed = false;
         active.snap_options = options;
         active.snapped = Some(snapped);
         active.scribble_targets.clear();
@@ -1565,6 +1613,8 @@ impl NotatorEngine {
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
         let mut points = active.points;
+        let raw_points = active.raw_points;
+        let live_smoothed = active.live_smoothed;
         let mut needs_retess = false;
         if snapped_kind == NotatorShapeKind::None && active.style.tool.is_ink_tool() {
             let is_highlighter = active.style.tool.is_highlighter();
@@ -1583,11 +1633,15 @@ impl NotatorEngine {
                     needs_retess = true;
                 }
             }
-            if !is_highlighter
-                && active.smoothing > 1e-3
-                && smooth_committed_points(&mut points, active.smoothing)
-            {
-                needs_retess = true;
+            if !is_highlighter && active.smoothing > 1e-3 {
+                let polished = if live_smoothed && !trim.any() && raw_points.len() == points.len() {
+                    smooth_committed_points_against_anchor(&mut points, &raw_points, active.smoothing)
+                } else if live_smoothed {
+                    smooth_committed_points(&mut points, active.smoothing * 0.45)
+                } else {
+                    smooth_committed_points(&mut points, active.smoothing)
+                };
+                needs_retess |= polished;
             }
         }
         let mut finalized = if needs_retess {
@@ -1803,6 +1857,22 @@ impl NotatorEngine {
 
     pub fn scribble_highlight_vertices(&self) -> &[NotatorInkVertex] {
         &self.scribble_highlight_vertices
+    }
+
+    /// Returns the vertices of the most recently committed stroke on the active page,
+    /// enabling O(1) incremental tile stamping on stroke end without re-drawing existing strokes.
+    pub fn last_committed_stroke_vertices(&self) -> &[NotatorInkVertex] {
+        self.page
+            .as_ref()
+            .and_then(|p| p.strokes.last())
+            .map_or(&[], |s| s.vertices.as_slice())
+    }
+
+    pub fn last_committed_stroke_is_highlighter(&self) -> bool {
+        self.page
+            .as_ref()
+            .and_then(|p| p.strokes.last())
+            .is_some_and(|s| s.style.tool.is_highlighter())
     }
 
     pub fn query_rect_vertices(

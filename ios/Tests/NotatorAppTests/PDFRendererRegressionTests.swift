@@ -23,25 +23,21 @@ final class PDFRendererRegressionTests: XCTestCase {
 
     // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
 
-    func testWarmPDFEditsNeverRerasterizePDFAndPreserveOpticalMultiplyBlend() throws {
+    func testWarmPDFEditsNeverRerasterizePDFAndPreserveOpticalMultiplyBlend() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
         defer { fixture.cleanup() }
 
         let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
 
-        // 1. Cold render: rasterizes visible PDF tiles once and allocates 0 composite tiles for clean PDF.
-        fixture.pdfStore.resetTileRasterizationCount()
-        let coldMetrics = fixture.renderer.renderOffscreen(
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        fixture.renderer.renderOffscreen(
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
         )
-        let coldRasters = fixture.pdfStore.tileRasterizationCount
-        XCTAssertEqual(coldRasters, 4)
-        XCTAssertEqual(coldMetrics.pdfTileRasterCount, 4)
-        XCTAssertEqual(fixture.renderer.tileCache.pdfTileCount, 4)
-        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 0)
-        XCTAssertEqual(fixture.renderer.tileCache.currentMemoryBytes, 4 * TileCache.bytesPerTile)
+        XCTAssertEqual(fixture.renderer.tileCache.tileCount, 0)
+        XCTAssertEqual(fixture.renderer.pdfTextureCache.currentMemoryBytes, base.byteCost)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
 
         // Verify cold PDF pixels: white paper, pure black bar, red TL, blue BR.
         let whitePx = readPixel(targetTex, x: 350, y: 125)
@@ -50,15 +46,6 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertLessThan(blackBarPx.r, 5)
         XCTAssertLessThan(blackBarPx.g, 5)
         XCTAssertLessThan(blackBarPx.b, 5)
-
-        // 2. Warm idle frame -> 0 PDF rasterizations, 4 cache hits.
-        let idleMetrics = fixture.renderer.renderOffscreen(
-            into: targetTex,
-            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
-        )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
-        XCTAssertEqual(idleMetrics.pdfTileRasterCount, 0)
-        XCTAssertEqual(idleMetrics.pdfTileCacheHitCount, 4)
 
         // 3. Warm Pen write -> 0 PDF rasterizations, only touched tile allocates composite.
         var penSettings = ToolSettings()
@@ -81,9 +68,10 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: penSettings)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
-        XCTAssertEqual(penMetrics.pdfTileRasterCount, 0)
-        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 1)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
+        XCTAssertEqual(penMetrics.dirtyTileCount, 1)
+        XCTAssertEqual(fixture.renderer.tileCache.tileCount, 1)
 
         // 4. Warm overlapping Yellow Highlighters -> 0 PDF rasterizations, non-compounding + black text preserved.
         var hlSettings = ToolSettings()
@@ -107,7 +95,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         let singleHLWhite = readPixel(targetTex, x: 255, y: 125)
         let singleHLBlack = readPixel(targetTex, x: 160, y: 125)
         XCTAssertLessThanOrEqual(singleHLBlack.r, 4)
@@ -130,7 +119,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         let doubleHLWhite = readPixel(targetTex, x: 255, y: 125)
         let doubleHLBlack = readPixel(targetTex, x: 160, y: 125)
         XCTAssertLessThanOrEqual(doubleHLWhite.maxChannelDelta(from: singleHLWhite), 2)
@@ -151,7 +141,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: eraserSettings)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
         // 6. Warm Lasso edit -> 0 PDF rasterizations.
         var lassoSettings = ToolSettings()
@@ -172,7 +163,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
         // 7. Warm Dark appearance + surface/template change -> 0 PDF rasterizations & white PDF preserved.
         var darkAppearancePage = fixture.page0
@@ -183,7 +175,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: darkAppearancePage, bridge: fixture.bridge, isDarkAppearance: true)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         let pdfBgInDark = readPixel(targetTex, x: 450, y: 400)
         XCTAssertGreaterThan(pdfBgInDark.r, 250)
         XCTAssertGreaterThan(pdfBgInDark.g, 250)
@@ -201,8 +194,9 @@ final class PDFRendererRegressionTests: XCTestCase {
             undoCount += 1
         }
         XCTAssertGreaterThanOrEqual(undoCount, 3)
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
-        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 0)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
+        XCTAssertEqual(fixture.renderer.tileCache.tileCount, 0)
 
         var redoCount = 0
         while fixture.bridge.canRedo() && redoCount < 12 {
@@ -215,12 +209,13 @@ final class PDFRendererRegressionTests: XCTestCase {
             redoCount += 1
         }
         XCTAssertEqual(redoCount, undoCount)
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
     }
 
     // MARK: - Live vs Committed Highlighting of Already-Inked Text & PDF Text
 
-    func testLiveHighlightingMatchesCommittedAppearanceOnPDFAndDarkPaper() throws {
+    func testLiveHighlightingMatchesCommittedAppearanceOnPDFAndDarkPaper() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
         defer { fixture.cleanup() }
@@ -229,6 +224,7 @@ final class PDFRendererRegressionTests: XCTestCase {
         let liveTex = makeOffscreenTexture(device: device, width: 612, height: 792)
         let committedTex = makeOffscreenTexture(device: device, width: 612, height: 792)
 
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
         // Commit a Terracotta pen stroke on PDF page 0
         var penSettings = ToolSettings()
         penSettings.activeTool = .pen
@@ -244,7 +240,6 @@ final class PDFRendererRegressionTests: XCTestCase {
         )
         _ = fixture.renderer.renderOffscreen(into: targetTex, state: makeFrameState(page: fixture.page0, bridge: fixture.bridge))
         let terracottaBaseline = readPixel(targetTex, x: 340, y: 125)
-        let rastersAfterCold = fixture.pdfStore.tileRasterizationCount
 
         // Begin LIVE highlighter over black PDF bar (x=160), white PDF (x=255), and Terracotta ink (x=340)
         var hlSettings = ToolSettings()
@@ -279,7 +274,8 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: committedTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, rastersAfterCold)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
         let committedBlackBar = readPixel(committedTex, x: 160, y: 125)
         let committedWhiteHL = readPixel(committedTex, x: 255, y: 125)
@@ -344,7 +340,7 @@ final class PDFRendererRegressionTests: XCTestCase {
 
     // MARK: - Rotated PDFs, Non-Zero CropBox, Zoom LOD & Identity Switching
 
-    func testPDFRotationsCropBoxZoomLODAndIdentitySwitching() throws {
+    func testPDFRotationsCropBoxZoomLODAndIdentitySwitching() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
         defer { fixture.cleanup() }
@@ -364,6 +360,7 @@ final class PDFRendererRegressionTests: XCTestCase {
                 pdfAssetId: fixture.imported.assetId,
                 pdfPageIndex: idx
             )
+            _ = try await loadBaseTexture(page: page, renderer: fixture.renderer)
             let w = Int(sz.width)
             let h = Int(sz.height)
             let tex = makeOffscreenTexture(device: device, width: w, height: h)
@@ -379,29 +376,19 @@ final class PDFRendererRegressionTests: XCTestCase {
             XCTAssertLessThan(br.r, 50, "Page \(idx) visual BR should be BLUE, got \(br)")
         }
 
-        // Zoom stability within same LOD bucket vs crossing LOD bucket
+        // Crossing ink LOD buckets while pinching reuses the PDF base.
         let tex = makeOffscreenTexture(device: device, width: 612, height: 792)
-        fixture.renderer.tileCache.evictAll()
-        fixture.pdfStore.resetTileRasterizationCount()
-        _ = fixture.renderer.renderOffscreen(
-            into: tex,
-            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 1.0), bridge: fixture.bridge)
-        )
-        let z1Rasters = fixture.pdfStore.tileRasterizationCount
-        XCTAssertEqual(z1Rasters, 4)
-
-        _ = fixture.renderer.renderOffscreen(
-            into: tex,
-            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 0.95), bridge: fixture.bridge)
-        )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, z1Rasters)
-
-        _ = fixture.renderer.renderOffscreen(
-            into: tex,
-            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 1.5), bridge: fixture.bridge)
-        )
-        XCTAssertGreaterThan(fixture.pdfStore.tileRasterizationCount, z1Rasters)
-        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.pdfTileCount, 9)
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        for zoom: CGFloat in [1.0, 0.95, 3.0, 1.0] {
+            var frame = makeFrameState(
+                page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: zoom), bridge: fixture.bridge
+            )
+            frame.allowPDFDetailUpgrade = false
+            fixture.renderer.renderOffscreen(into: tex, state: frame)
+            XCTAssertEqual(fixture.renderer.pdfTextureCache.currentMemoryBytes, base.byteCost)
+            XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
+        }
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
 
         // Missing PDF asset fallback on dark paper adapts properly
         let missingPage = PageSummary(
@@ -419,6 +406,13 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: tex,
             state: makeFrameState(page: missingPage, bridge: fixture.bridge, isDarkAppearance: true)
         )
+        _ = try await waitForTexture {
+            fixture.renderer.pdfTextureCache.isBaseUnavailable(for: missingPage) ? true : nil
+        }
+        fixture.renderer.renderOffscreen(
+            into: tex,
+            state: makeFrameState(page: missingPage, bridge: fixture.bridge, isDarkAppearance: true)
+        )
         let fallbackBg = readPixel(tex, x: 300, y: 300)
         XCTAssertLessThan(fallbackBg.r, 45)
         XCTAssertLessThan(fallbackBg.g, 45)
@@ -427,14 +421,14 @@ final class PDFRendererRegressionTests: XCTestCase {
 
     // MARK: - Shared Budget Eviction Priority, Deduplication & In-Flight Safety
 
-    func testSharedMemoryBudgetPrefersEvictingCompositeBeforeWarmPDFAndStaysSafeInFlight() throws {
+    func testInkCacheEvictionKeepsWarmPDFAndStaysSafeInFlight() async throws {
         let device = try requireMetalDevice()
-        let fixture = try makeFixture(device: device, tileCacheMaxBytes: 6 * TileCache.bytesPerTile)
+        let fixture = try makeFixture(device: device, tileCacheMaxBytes: 2 * TileCache.bytesPerTile)
         defer { fixture.cleanup() }
 
         let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
 
-        // Annotate ALL 4 tiles of page0 (4 PDF + 4 composite = 8 MB > 6 MB shared cap!).
+        // Annotate four ink tiles with room for two in the ink cache.
         var penSettings = ToolSettings()
         penSettings.activeTool = .pen
         penSettings.penTip = .fineliner
@@ -444,17 +438,13 @@ final class PDFRendererRegressionTests: XCTestCase {
             _ = drawStroke(bridge: fixture.bridge, points: [(c.0 - 20, c.1), (c.0 + 20, c.1)], tStart: Double(i + 1))
         }
 
-        fixture.pdfStore.resetTileRasterizationCount()
-        _ = fixture.renderer.renderOffscreen(
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        fixture.renderer.renderOffscreen(
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
         )
-        let coldRasters = fixture.pdfStore.tileRasterizationCount
-        XCTAssertEqual(coldRasters, 4)
-        // Budget strictly enforced AND all 4 immutable PDF tiles survived while composite tiles evicted first!
-        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
-        XCTAssertEqual(fixture.renderer.tileCache.pdfTileCount, 4)
-        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 2)
+        XCTAssertEqual(fixture.renderer.tileCache.tileCount, 2)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
         // Subsequent warm edit across all 4 tiles still causes ZERO PDF re-rasterizations!
         fixture.renderer.tileCache.invalidatePage(fixture.page0.id)
@@ -462,8 +452,9 @@ final class PDFRendererRegressionTests: XCTestCase {
             into: targetTex,
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
         )
-        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
-        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.capacityBytes)
 
         // Mid-flight async render + immediate evictAll() + recovery render must remain safe and clean.
         _ = fixture.renderer.renderOffscreen(
@@ -481,10 +472,29 @@ final class PDFRendererRegressionTests: XCTestCase {
             state: makeFrameState(page: fixture.page0, bridge: fixture.bridge),
             waitUntilCompleted: true
         )
-        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.capacityBytes)
         let recoveredTL = readPixel(targetTex, x: 45, y: 45)
         XCTAssertGreaterThan(recoveredTL.r, 200)
         XCTAssertLessThan(recoveredTL.g, 50)
+    }
+
+    private func loadBaseTexture(page: PageSummary, renderer: MetalInkRenderer) async throws -> PDFBasePageTexture {
+        // Match the visible-page state set by the canvas before the worker installs the result.
+        renderer.pdfTextureCache.prunePages(keeping: [page.id])
+        renderer.pdfTextureCache.updateVisiblePages([page.id])
+        return try await waitForTexture {
+            renderer.pdfTextureCache.baseTexture(for: page, priority: 0)
+        }
+    }
+
+    private func waitForTexture<T>(_ ready: () -> T?) async throws -> T {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(4)
+        while clock.now < deadline {
+            if let value = ready() { return value }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return try XCTUnwrap(ready(), "PDF worker did not finish before the deadline")
     }
 
     // MARK: - Helpers
