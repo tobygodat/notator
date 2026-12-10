@@ -415,7 +415,7 @@ final class MetalInkRenderer {
         var maxVisibleIdx = -1
         let activeIsHL = state.bridge.activeStrokeIsHighlighter()
         // During a zoom gesture one flattened tile covers both layers at the locked LOD.
-        let layerActivePaper = state.lockedTileZoom == nil || activeIsHL
+        var layerActivePaper = state.lockedTileZoom == nil || activeIsHL
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
         for i in 0..<layouts.count {
             if layouts[i].docFrame.intersects(visibleDocRect) {
@@ -448,7 +448,7 @@ final class MetalInkRenderer {
         // A zoom-out exposes more page area. Fit the supersampled tiles in the cache so
         // consecutive frames don't evict and re-rasterize the same visible content.
         if minVisibleIdx <= maxVisibleIdx {
-            while lodBucket > nativeLOD.bucket {
+            while true {
                 var visibleTileCount = 0
                 for idx in minVisibleIdx...maxVisibleIdx {
                     let layout = layouts[idx]
@@ -459,6 +459,10 @@ final class MetalInkRenderer {
                     visibleTileCount += bounds.x.count * bounds.y.count * passes
                 }
                 if visibleTileCount <= tileCache.tileBudget { break }
+                if lodBucket <= nativeLOD.bucket {
+                    layerActivePaper = false
+                    break
+                }
                 lodBucket -= 1
                 tileWorldPts = CGFloat(TileCache.tilePixelSize) / pow(1.25, CGFloat(lodBucket))
             }
@@ -623,6 +627,7 @@ final class MetalInkRenderer {
                             )
                             let queryRect = NotatorRect.from(tileRect.insetBy(dx: -4, dy: -4))
 
+                            var refreshedPaperUnderlay = false
                             let hlKey = TileKey(
                                 pageId: layout.page.id,
                                 tileX: tx,
@@ -637,21 +642,17 @@ final class MetalInkRenderer {
                                 hasRemainingDirtyTiles = true
                                 visibleUnderlayTilesScratch.append(existingHL)
                             } else if !usePDF {
-                                // The underlay is opaque. Only cache pixels that land inside the page.
-                                let pixelsPerPoint = CGFloat(TileCache.tilePixelSize) / tileWorldPts
-                                let pagePixels = CGRect(
-                                    x: 0, y: 0,
-                                    width: ceil(min(tileWorldPts, layout.docFrame.width - tileRect.minX) * pixelsPerPoint),
-                                    height: ceil(min(tileWorldPts, layout.docFrame.height - tileRect.minY) * pixelsPerPoint)
-                                )
-                                if let tile = tileCache.tile(for: hlKey, pageRect: tileRect, pixelCrop: pagePixels) {
+                                if let tile = tileCache.tile(for: hlKey, pageRect: tileRect) {
                                     let wasRendered = tile.hasRenderedContent
                                     rasterizePaperTile(tile, commandBuffer: commandBuffer, page: layout.page,
                                                       bridge: state.bridge, arena: &arena)
                                     tile.isDirty = false
                                     tile.hasRenderedContent = true
                                     dirtyCount += 1
-                                    if wasRendered { refreshDirtyCount += 1 }
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                        refreshedPaperUnderlay = true
+                                    }
                                     visibleUnderlayTilesScratch.append(tile)
                                 }
                             } else {
@@ -696,7 +697,7 @@ final class MetalInkRenderer {
                             if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
                                 visibleTilesScratch.append(existingInk)
                             } else if let existingInk = tileCache.existingTile(for: inkKey),
-                                      canDeferRefresh(existingInk) {
+                                      !refreshedPaperUnderlay && canDeferRefresh(existingInk) {
                                 hasRemainingDirtyTiles = true
                                 visibleTilesScratch.append(existingInk)
                             } else {
@@ -707,7 +708,10 @@ final class MetalInkRenderer {
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_INK
                                 ) { inkBuf in
-                                    guard let crop = annotationPixelBounds(inkBuf, in: tileRect),
+                                    guard inkBuf.count >= 3 else { return }
+                                    // A paper tile reserves room for new pen stamps anywhere in the cell.
+                                    let crop = usePDF ? annotationPixelBounds(inkBuf, in: tileRect) : nil
+                                    guard (!usePDF || crop != nil),
                                           let tile = tileCache.tile(for: inkKey, pageRect: tileRect, pixelCrop: crop)
                                     else { return }
                                     rasterizePDFInkTile(
@@ -720,7 +724,7 @@ final class MetalInkRenderer {
                                     tile.isDirty = false
                                     tile.hasRenderedContent = true
                                     dirtyCount += 1
-                                    if wasRendered {
+                                    if wasRendered && !refreshedPaperUnderlay {
                                         refreshDirtyCount += 1
                                     }
                                     visibleTilesScratch.append(tile)
@@ -1109,11 +1113,55 @@ final class MetalInkRenderer {
             }
         }
 
-        if !activeIsHL {
+        let highlightBehindCachedInk = activeIsHL && (layerActivePaper ||
+            (activePage.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: activePage)))
+        if !highlightBehindCachedInk {
+            let activePipeline = if activeIsHL {
+                activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline
+            } else {
+                shaders.inkPipeline
+            }
             encodeLiveStroke(
-                state: state, pipeline: shaders.inkPipeline, encoder: encoder, viewProj: viewProj,
-                page: activePage, zoom: zoomF, arena: &arena
+                state: state, pipeline: activePipeline,
+                encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
+                arena: &arena
             )
+        }
+
+        // If the two-layer working set exceeds the tile budget, keep flattened paper and restore ink under
+        // the live marker so its appearance matches the committed behind-ink pass.
+        if activeIsHL && !highlightBehindCachedInk {
+            let restoreStart = renderStart.map { _ in CACurrentMediaTime() }
+            let bytesBeforeRestore = arena.totalBytesWritten
+            var minX = Float.infinity
+            var minY = Float.infinity
+            var maxX = -Float.infinity
+            var maxY = -Float.infinity
+            state.bridge.withActiveVertices { vertices in
+                for vertex in vertices {
+                    minX = min(minX, vertex.x)
+                    minY = min(minY, vertex.y)
+                    maxX = max(maxX, vertex.x)
+                    maxY = max(maxY, vertex.y)
+                }
+            }
+            if minX <= maxX, minY <= maxY {
+                let rect = NotatorRect(min_x: minX, min_y: minY, max_x: maxX, max_y: maxY)
+                state.bridge.withPageRectVertices(
+                    pageId: activePage.id, rect: NotatorRect.from(rect.cgRect.insetBy(dx: -8, dy: -8)),
+                    pass: NOTATOR_PASS_INK
+                ) { vertices in
+                    encodeVertices(
+                        vertices, pipeline: shaders.inkPipeline, encoder: encoder,
+                        viewProj: viewProj, page: activePage, zoom: zoomF,
+                        opacityScale: 1.0, overrideColor: .zero, arena: &arena
+                    )
+                }
+            }
+            if let restoreStart {
+                metrics.restoreInkMs = (CACurrentMediaTime() - restoreStart) * 1000
+                metrics.restoredInkUploadBytes = arena.totalBytesWritten - bytesBeforeRestore
+            }
         }
 
         // Layer 3B: Scribble-to-Erase live terracotta highlight wash (#D97757 @ 35%)
@@ -1391,7 +1439,7 @@ final class MetalInkRenderer {
         arena: inout FrameVertexArena
     ) {
         let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-        let tileProj = Self.makeTileProjection(tileRect: tile.textureRect)
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
         let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
 
         // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
@@ -1436,8 +1484,8 @@ final class MetalInkRenderer {
             fillColor: page.paperSurface.fillRGBA,
             ruleColor: page.paperSurface.ruleRGBA,
             marginColor: page.paperSurface.marginRGBA,
-            tileOriginPage: SIMD2<Float>(Float(tile.textureRect.minX), Float(tile.textureRect.minY)),
-            tileSizePage: SIMD2<Float>(Float(tile.textureRect.width), Float(tile.textureRect.height)),
+            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
+            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
             pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
             spacing: page.template.spacingPoints,
             templateKind: UInt32(page.template.rawValue),

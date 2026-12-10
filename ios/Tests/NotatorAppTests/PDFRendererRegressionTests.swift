@@ -648,6 +648,73 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertTrue(metrics.hasRemainingDirtyTiles, "Unrelated tile refreshes should remain budgeted")
     }
 
+    func testSettledPaperReusesVisibleTilesBeyondTwoLayerBudget() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        var pen = ToolSettings()
+        pen.penTip = .fineliner
+        pen.penSizePresetsMm = [0.6, 0.6, 0.6]
+        fixture.bridge.setBrush(pen.toCBrushConfig(for: .purePaper))
+        for row in stride(from: 10, through: 782, by: 14) {
+            let y = Float(row)
+            let points = stride(from: 12, through: 600, by: 14).map { (Float($0), y) }
+            _ = drawStroke(bridge: fixture.bridge, points: points, tStart: Double(row))
+        }
+        let size = CGSize(width: 1024, height: 1366)
+        var frame = makeFrameState(
+            page: paper,
+            camera: CanvasCamera(offset: CGPoint(x: -201.6, y: -379.2), zoom: 2.4),
+            viewSize: size,
+            bridge: fixture.bridge,
+            toolSettings: pen
+        )
+        frame.contentScale = 2
+        let target = makeOffscreenTexture(device: device, width: 2048, height: 2732)
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(fixture.renderer.renderOffscreen(into: target, state: frame).dirtyTileCount, 0)
+    }
+
+    func testShortPencilLiftUploadsOnlyNewInkInWarmPaperTile() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        for row in stride(from: 44, through: 172, by: 2) {
+            let y = Float(row)
+            let points = stride(from: 96, through: 290, by: 6).map { (Float($0), y) }
+            _ = drawStroke(bridge: fixture.bridge, points: points, tStart: Double(row))
+        }
+        var pencil = ToolSettings()
+        pencil.activeTool = .pencil
+        fixture.bridge.setBrush(pencil.toCBrushConfig(for: .purePaper))
+        var frame = makeFrameState(page: paper, bridge: fixture.bridge, toolSettings: pencil)
+        frame.benchmarkFrameId = 0
+        fixture.renderer.onFrameGPUCompleted = { _, _ in }
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let steady = fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(steady.dirtyTileCount, 0)
+        let commit = drawStroke(
+            bridge: fixture.bridge,
+            points: stride(from: 100, through: 156, by: 2).map { (Float($0), Float(240)) },
+            tStart: 300
+        )
+        frame.fastStampDirtyRect = commit.cgRect
+        frame.fastStampPageId = paper.id
+        let lift = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let upload = try XCTUnwrap(lift.vertexUploadBytes)
+        var strokeBytes = 0
+        fixture.bridge.withLastCommittedStrokeVertices { strokeBytes = $0.count * MemoryLayout<NotatorInkVertex>.stride }
+        XCTAssertGreaterThan(strokeBytes, 0)
+        XCTAssertEqual(upload, strokeBytes)
+    }
+
     // MARK: - Helpers
 
     private struct TestFixture {
