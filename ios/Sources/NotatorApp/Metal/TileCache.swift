@@ -23,11 +23,12 @@ struct TileKey: Hashable, Sendable {
     }
 }
 
-/// Cached 512x512 BGRA8 Metal texture with dirty-rect tracking and LRU timestamp.
+/// The logical tile owns invalidation; its texture can cover a smaller, pixel-aligned region.
 final class CachedTile {
     let key: TileKey
     let texture: MTLTexture
-    var pageRect: CGRect
+    let pageRect: CGRect
+    let textureRect: CGRect
     var isDirty: Bool = true {
         didSet {
             if !isDirty { requiresImmediateRefresh = false }
@@ -38,10 +39,11 @@ final class CachedTile {
     var lastUsedFrame: UInt64 = 0
     let byteCost: Int
 
-    init(key: TileKey, texture: MTLTexture, pageRect: CGRect, byteCost: Int) {
+    init(key: TileKey, texture: MTLTexture, pageRect: CGRect, textureRect: CGRect, byteCost: Int) {
         self.key = key
         self.texture = texture
         self.pageRect = pageRect
+        self.textureRect = textureRect
         self.byteCost = byteCost
     }
 }
@@ -140,19 +142,24 @@ final class TileCache {
         return !existing.isDirty
     }
 
-    func tile(for key: TileKey, pageRect: CGRect) -> CachedTile? {
-        if let existing = tiles[key] {
+    func tile(for key: TileKey, pageRect: CGRect, pixelCrop: CGRect? = nil) -> CachedTile? {
+        let pixels = pixelCrop ?? CGRect(x: 0, y: 0, width: Self.tilePixelSize, height: Self.tilePixelSize)
+        let pointSize = pageRect.width / CGFloat(Self.tilePixelSize)
+        let textureRect = pixelCrop == nil ? pageRect : CGRect(
+            x: pageRect.minX + pixels.minX * pointSize, y: pageRect.minY + pixels.minY * pointSize,
+            width: pixels.width * pointSize, height: pixels.height * pointSize
+        )
+        if let existing = tiles[key], existing.textureRect == textureRect {
             existing.lastUsedFrame = frameCounter
             return existing
         }
 
-        evictIfNeeded(incomingBytes: Self.bytesPerTile)
-        guard totalBytes + Self.bytesPerTile <= memoryBudgetBytes else { return nil }
+        removeTile(for: key)
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
-            width: Self.tilePixelSize,
-            height: Self.tilePixelSize,
+            width: Int(pixels.width),
+            height: Int(pixels.height),
             mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
@@ -161,17 +168,21 @@ final class TileCache {
         guard let texture = device.makeTexture(descriptor: desc) else {
             return nil
         }
+        let byteCost = max(texture.allocatedSize, texture.width * texture.height * 4)
+        guard byteCost <= memoryBudgetBytes else { return nil }
+        evictIfNeeded(incomingBytes: byteCost)
         texture.label = "Notator.Tile.\(key.tileX)_\(key.tileY)_L\(key.lodBucket)"
 
         let entry = CachedTile(
             key: key,
             texture: texture,
             pageRect: pageRect,
-            byteCost: Self.bytesPerTile
+            textureRect: textureRect,
+            byteCost: byteCost
         )
         entry.lastUsedFrame = frameCounter
         tiles[key] = entry
-        totalBytes += Self.bytesPerTile
+        totalBytes += byteCost
         return entry
     }
 
@@ -179,7 +190,8 @@ final class TileCache {
     /// on the first frame after lift, when the active-ink overlay is gone.
     func prepareForStrokeStamp(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) {
         for tile in tiles.values where tile.key.pageId == pageId && tile.pageRect.intersects(dirtyPageRect) {
-            if tile.key.lodBucket != lodBucket {
+            let stampExtent = tile.pageRect.intersection(dirtyPageRect)
+            if tile.key.lodBucket != lodBucket || !tile.textureRect.contains(stampExtent) {
                 tile.isDirty = true
             }
             if tile.isDirty {
