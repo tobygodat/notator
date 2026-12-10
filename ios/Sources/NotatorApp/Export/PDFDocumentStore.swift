@@ -60,7 +60,7 @@ public final class PDFDocumentStore {
     private static let defaultPageSize = CGSize(width: 612, height: 792)
     private static let maxValidPageDimension: CGFloat = 14400
 
-    private let storageDirectory: URL
+    public nonisolated let storageDirectory: URL
     private let colorSpace: CGColorSpace =
         CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -265,7 +265,7 @@ public final class PDFDocumentStore {
     }
 
     /// File URL for a stored PDF asset.
-    public func assetURL(for assetId: String) -> URL {
+    public nonisolated func assetURL(for assetId: String) -> URL {
         let safeId = URL(fileURLWithPath: assetId).lastPathComponent
         return storageDirectory.appendingPathComponent("\(safeId).pdf", isDirectory: false)
     }
@@ -367,7 +367,7 @@ public final class PDFDocumentStore {
     /// Draws `page` upright into `targetYUpRect` within a standard CoreGraphics Y-up context.
     /// Explicitly computes cropBox normalization, `/Rotate` clockwise rotation, and uniform
     /// scale so zoomed tiles scale up cleanly (`CGPDFPage.getDrawingTransform` never scales > 1x).
-    private static func drawPDFPageYUp(
+    nonisolated static func drawPDFPageYUp(
         _ page: CGPDFPage,
         in cg: CGContext,
         targetYUpRect: CGRect

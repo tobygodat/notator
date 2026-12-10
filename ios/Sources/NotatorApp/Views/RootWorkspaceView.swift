@@ -327,9 +327,11 @@ private final class EdgePanPassThroughView: UIView, UIGestureRecognizerDelegate 
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        // Strictly ignore Apple Pencil touches so writing near the left edge is never intercepted!
-        if let touches = event?.allTouches, touches.contains(where: { $0.type == .pencil }) {
-            return false
+        // Strictly ignore Apple Pencil and multi-touch gestures so writing or pinching near the left edge is never intercepted.
+        if let touches = event?.allTouches {
+            if touches.contains(where: { $0.type == .pencil }) || touches.count > 1 {
+                return false
+            }
         }
         return point.x >= 0 && point.x <= edgeWidth
     }

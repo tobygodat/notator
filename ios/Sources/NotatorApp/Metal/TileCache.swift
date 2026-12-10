@@ -4,11 +4,22 @@ import Metal
 import UIKit
 
 /// Coordinate key for a committed 512x512 page tile at a quantized zoom LOD bucket.
+/// `pass == 0`: full paper+ink tile (procedural pages) or transparent premultiplied ink tile (PDF pages).
+/// `pass == 1`: transparent premultiplied max-blended highlighter tile (PDF pages).
 struct TileKey: Hashable, Sendable {
     let pageId: String
     let tileX: Int
     let tileY: Int
     let lodBucket: Int
+    let pass: UInt8
+
+    init(pageId: String, tileX: Int, tileY: Int, lodBucket: Int, pass: UInt8 = 0) {
+        self.pageId = pageId
+        self.tileX = tileX
+        self.tileY = tileY
+        self.lodBucket = lodBucket
+        self.pass = pass
+    }
 }
 
 /// Cached 512x512 BGRA8 Metal texture with dirty-rect tracking and LRU timestamp.
@@ -48,13 +59,15 @@ private final class NotificationToken {
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 48 * 1024 * 1024 // 48 MB cap
+    static let maxMemoryBytes: Int = 48 * 1024 * 1024 // 48 MB cap (trimmed to 24 MB while PDF caches are active)
+    static let pdfModeMemoryBytes: Int = 24 * 1024 * 1024
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
     private let device: MTLDevice
     private var tiles: [TileKey: CachedTile] = [:]
     private var activeLodByPage: [String: Int] = [:]
     private var totalBytes: Int = 0
+    private var memoryBudgetBytes: Int = maxMemoryBytes
     private var frameCounter: UInt64 = 0
     private var memoryWarningToken: NotificationToken?
     var onMemoryWarning: (() -> Void)?
@@ -87,6 +100,29 @@ final class TileCache {
 
     func beginFrame() {
         frameCounter &+= 1
+    }
+
+    func setMemoryBudget(_ bytes: Int) {
+        let clamped = max(bytes, Self.bytesPerTile * 8)
+        guard memoryBudgetBytes != clamped else { return }
+        memoryBudgetBytes = clamped
+        evictIfNeeded(incomingBytes: 0)
+    }
+
+    func hasTiles(forPageId pageId: String) -> Bool {
+        tiles.keys.contains(where: { $0.pageId == pageId })
+    }
+
+    func existingTile(for key: TileKey) -> CachedTile? {
+        guard let existing = tiles[key] else { return nil }
+        existing.lastUsedFrame = frameCounter
+        return existing
+    }
+
+    func removeTile(for key: TileKey) {
+        if let removed = tiles.removeValue(forKey: key) {
+            totalBytes = max(0, totalBytes - removed.byteCost)
+        }
     }
 
     func isCachedAndClean(for key: TileKey) -> Bool {
@@ -180,10 +216,10 @@ final class TileCache {
     var tileCount: Int { tiles.count }
 
     private func evictIfNeeded(incomingBytes: Int) {
-        guard totalBytes + incomingBytes > Self.maxMemoryBytes else { return }
+        guard totalBytes + incomingBytes > memoryBudgetBytes else { return }
         let sortedByAge = tiles.values.sorted { $0.lastUsedFrame < $1.lastUsedFrame }
         for victim in sortedByAge {
-            if totalBytes + incomingBytes <= Self.maxMemoryBytes {
+            if totalBytes + incomingBytes <= memoryBudgetBytes {
                 break
             }
             tiles.removeValue(forKey: victim.key)
