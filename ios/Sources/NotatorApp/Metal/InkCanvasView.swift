@@ -100,6 +100,8 @@ private final class AsyncDrawableFetcher: @unchecked Sendable {
 
     func acquire(maxWaitSeconds: CFTimeInterval) -> (drawable: CAMetalDrawable?, waitUs: Double, timedOut: Bool) {
         let t0 = CACurrentMediaTime()
+        let waitNs = Int(min(max(maxWaitSeconds, 0), 0.010) * 1_000_000_000)
+        let deadline = DispatchTime.now() + .nanoseconds(waitNs)
         lock.lock()
         if isStopped {
             lock.unlock()
@@ -133,26 +135,19 @@ private final class AsyncDrawableFetcher: @unchecked Sendable {
         mainThreadWaiting = true
         lock.unlock()
 
-        let waitNs = Int(min(max(maxWaitSeconds, 0.0001), 0.010) * 1_000_000_000.0)
-        let waitResult = signalSem.wait(timeout: .now() + .nanoseconds(waitNs))
-
-        var shouldDrainPendingSignal = false
+        let waitResult = signalSem.wait(timeout: deadline)
         lock.lock()
         if waitResult == .timedOut {
-            if mainThreadWaiting {
-                mainThreadWaiting = false
-            } else {
-                // Worker already cleared `mainThreadWaiting` and is about to signal `signalSem`.
-                shouldDrainPendingSignal = true
+            if !mainThreadWaiting {
+                // Publication raced the timeout. Consume its token before the next acquisition.
+                _ = signalSem.wait(timeout: .now())
             }
+            mainThreadWaiting = false
         }
         let drawable = readyDrawable
         readyDrawable = nil
         lock.unlock()
 
-        if shouldDrainPendingSignal {
-            signalSem.wait()
-        }
         let waitUs = (CACurrentMediaTime() - t0) * 1_000_000.0
         return (drawable, waitUs, drawable == nil)
     }
@@ -190,14 +185,11 @@ private final class AsyncDrawableFetcher: @unchecked Sendable {
             } else {
                 self.readyDrawable = fetched
             }
-            let shouldSignal = self.mainThreadWaiting
-            if shouldSignal {
+            if self.mainThreadWaiting {
                 self.mainThreadWaiting = false
-            }
-            self.lock.unlock()
-            if shouldSignal {
                 self.signalSem.signal()
             }
+            self.lock.unlock()
         }
     }
 }
