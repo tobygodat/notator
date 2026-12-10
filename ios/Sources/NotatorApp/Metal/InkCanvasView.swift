@@ -1376,25 +1376,20 @@ final class MetalInkCanvasUIView: UIView {
     func position(in notebookID: String) -> NotebookPosition? {
         guard notebookID == currentNotebookId, hasInitializedCamera, fitPageZoom > 0 else { return nil }
         let usable = usableViewportRect()
-        let relativeZoom: CGFloat
-        if writingStripReservedBottomHeight > 0.5 {
-            let isAtFitPage = abs(camera.zoom - fitPageZoom) < max(0.02 * fitPageZoom, 0.015)
-            if isAtFitPage {
-                relativeZoom = 1.0
-            } else {
-                let baseUsable = usableViewportRect(excludingWritingStrip: true)
-                let baseFitPage = computeFitMetrics(for: baseUsable, viewportWidth: bounds.width).fitPage
-                let referenceFitZoom = baseFitPage > 0 ? baseFitPage : fitPageZoom
-                relativeZoom = camera.zoom / referenceFitZoom
-            }
-        } else {
-            relativeZoom = camera.zoom / fitPageZoom
-        }
+        let fitsPage = writingStripReservedBottomHeight > 0.5
+            ? abs(camera.zoom - fitPageZoom) < max(0.02 * fitPageZoom, 0.015)
+            : camera.zoom == fitPageZoom
         return NotebookPosition(
             pageID: currentPage.id,
             pageCenter: screenToActivePage(CGPoint(x: usable.midX, y: usable.midY)),
-            relativeZoom: relativeZoom
+            relativeZoom: fitsPage ? 1.0 : camera.zoom / fullViewportFitZoom,
+            fitsPage: fitsPage
         )
+    }
+
+    private var fullViewportFitZoom: CGFloat {
+        guard writingStripReservedBottomHeight > 0.5 else { return fitPageZoom }
+        return computeFitMetrics(for: usableViewportRect(excludingWritingStrip: true), viewportWidth: bounds.width).fitPage
     }
 
     private func restoreNotebookPosition() {
@@ -1408,7 +1403,9 @@ final class MetalInkCanvasUIView: UIView {
         let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
         fitPageZoom = metrics.fitPage
         fitWidthZoom = metrics.fitWidth
-        let zoom = min(max(position.relativeZoom * fitPageZoom, minAllowedZoom), maxAllowedZoom)
+        let fitsPage = position.fitsPage ?? (position.relativeZoom == 1)
+        let savedZoom = fitsPage ? fitPageZoom : position.relativeZoom * fullViewportFitZoom
+        let zoom = min(max(savedZoom, minAllowedZoom), maxAllowedZoom)
         let origin = activePageLayout.docFrame.origin
         let offset = CGPoint(
             x: usable.midX - (origin.x + position.pageCenter.x) * zoom,
