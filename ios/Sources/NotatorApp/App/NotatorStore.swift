@@ -261,6 +261,7 @@ public final class NotatorStore {
             return
         }
 
+        if isBenchmarkRunning, canvasView !== view { cancelBenchmark() }
         self.canvasView = view
         tornDownSwappedCanvas = nil
         if !view.isSwappedOnInputModeChange {
@@ -1614,6 +1615,10 @@ public final class NotatorStore {
 
     public func startBenchmark(iterations: Int = 5, usePDF: Bool? = nil) {
         guard !isBenchmarkRunning, let canvasView else { return }
+        guard !canvasView.hasActiveTouch, !isWritingStripStrokeActive else {
+            showWhisper("Finish the gesture before starting the benchmark")
+            return
+        }
         if hasPendingPencilLatencyStart || isPencilLatencyRecording || isPencilLatencyFinalizing {
             cancelPencilLatencyRecording()
         }

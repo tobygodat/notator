@@ -166,6 +166,7 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public let usesPDF: Bool
     public let animatedZoomFrames: Int
     public let reduceMotionEnabled: Bool
+    public let unresolvedGPUFrames: Int
     public let gpuExecutionFailures: Int
     public let uiUpdateDrawableMisses: Int
     public let framesWithPDFBase: Int
@@ -229,6 +230,7 @@ private struct AsyncPresentationSnapshot {
 private final class AsyncGPUCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var resolvedPresentations = 0
+    private var resolvedGPUFrames = 0
     private var gpuDurationByFrame: [Double]
     /// Sentinel values: `-2.0` = handler never fired, `-1.0` = render aborted before commit,
     /// `0.0` = Metal skipped / simulator unsupported, `> 0` = hardware `drawable.presentedTime`.
@@ -252,6 +254,7 @@ private final class AsyncGPUCollector: @unchecked Sendable {
     func recordGPUDuration(_ ms: Double, frameId: Int) {
         lock.lock()
         if frameId >= 0 && frameId < gpuDurationByFrame.count {
+            if gpuDurationByFrame[frameId] == -1 { resolvedGPUFrames += 1 }
             gpuDurationByFrame[frameId] = ms
         }
         lock.unlock()
@@ -266,8 +269,8 @@ private final class AsyncGPUCollector: @unchecked Sendable {
         lock.unlock()
     }
 
-    func hasResolvedPresentations(count: Int) -> Bool {
-        lock.withLock { resolvedPresentations >= count }
+    func hasResolvedCallbacks(count: Int) -> Bool {
+        lock.withLock { resolvedPresentations >= count && resolvedGPUFrames >= count }
     }
 
     func snapshot(count: Int) -> AsyncPresentationSnapshot {
@@ -937,7 +940,7 @@ final class InkBenchmarkRunner {
                             repeat {
                                 try? await Task.sleep(for: .milliseconds(16))
                                 guard self.benchmarkNotebookId == notebookId else { return }
-                            } while self.collector?.hasResolvedPresentations(count: self.frameCounter) == false
+                            } while self.collector?.hasResolvedCallbacks(count: self.frameCounter) == false
                                 && CACurrentMediaTime() < deadline
                             self.finalizeBenchmark()
                         }
@@ -1086,6 +1089,7 @@ final class InkBenchmarkRunner {
             iterations: iterSummaries,
             workloadVersion: 2, usesPDF: benchmarkPDFAssetId != nil,
             animatedZoomFrames: animatedFrames, reduceMotionEnabled: reduceMotion,
+            unresolvedGPUFrames: gpuSnapshot.gpuByFrame.filter { $0 == -1 }.count,
             gpuExecutionFailures: gpuSnapshot.gpuByFrame.filter { $0 == -2 }.count,
             uiUpdateDrawableMisses: canvasView?.benchmarkDrawableMisses ?? 0,
             framesWithPDFBase: pdfFrames,

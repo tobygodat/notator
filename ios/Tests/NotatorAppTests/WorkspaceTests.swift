@@ -151,6 +151,13 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: PDFDocumentStore.shared.assetURL(for: asset).path))
 
         store.startBenchmark(iterations: 1, usePDF: false)
+        view.performPencilAction(.switchEraser, location: nil)
+        XCTAssertEqual(store.toolSettings.activeTool, .pen)
+        let replacement = canvas(for: store, page: try XCTUnwrap(store.activePage))
+        defer { withExtendedLifetime(replacement) {} }
+        XCTAssertFalse(store.isBenchmarkRunning)
+        XCTAssertEqual(store.activePage?.id, original.id)
+        store.startBenchmark(iterations: 1, usePDF: false)
         let interruptedFixture = try XCTUnwrap(store.activePage)
         store.closeActiveNotebookToLibrary()
         XCTAssertFalse(store.isBenchmarkRunning)

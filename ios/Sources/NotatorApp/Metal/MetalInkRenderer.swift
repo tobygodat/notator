@@ -1224,6 +1224,8 @@ final class MetalInkRenderer {
                     gpuCallback(frameId, -2)
                 } else if end >= start && start > 0 {
                     gpuCallback(frameId, (end - start) * 1000.0)
+                } else {
+                    gpuCallback(frameId, -3) // Completed without GPU timestamps.
                 }
             }
         }

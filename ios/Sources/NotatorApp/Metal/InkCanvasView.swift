@@ -487,9 +487,11 @@ final class MetalInkCanvasUIView: UIView {
         isPanning || isAnyPinching || isCameraPhysicsActive
     }
 
-    private var isUserInteracting: Bool {
-        activeStylusTouch != nil || !rulerTouches.isEmpty || isCameraMoving
+    var hasActiveTouch: Bool {
+        activeStylusTouch != nil || !rulerTouches.isEmpty || isPanning || isAnyPinching
     }
+
+    private var isUserInteracting: Bool { hasActiveTouch || isCameraPhysicsActive }
 
     // Optional live benchmark hooks (nil during normal writing)
     var benchmarkFrameTick: ((_ frameTimestamp: CFTimeInterval, _ now: CFTimeInterval) -> Int?)?
@@ -790,6 +792,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     func tearDownInputLoops() {
+        if store?.isBenchmarkRunning == true, store?.canvasView === self { store?.cancelBenchmark() }
         lastDisplayLinkTargetTimestamp = 0
         displayLinkProxy?.stop()
         displayLinkProxy = nil
@@ -3692,6 +3695,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard store?.isBenchmarkRunning != true else { return }
         // Batch delayed wireless Apple Pencil force/altitude/azimuth packets into ONE FFI call.
         // Only invalidate cached committed tiles when `committed_changed != 0`; active-stroke-only
         // updates trigger `requestRedraw()` with ZERO mid-stroke tile invalidations!
@@ -4106,7 +4110,7 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
     }
 
     func performPencilAction(_ action: UIPencilPreferredAction, location: CGPoint?) {
-        guard let store, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
+        guard let store, !store.isBenchmarkRunning, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
         let hoverAnchor = hoverState.isVisible
             ? hoverState.viewPosition
             : (store.writingStripHoverLocation(in: self) ?? CGPoint(x: bounds.midX, y: bounds.midY))
