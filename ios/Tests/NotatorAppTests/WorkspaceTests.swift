@@ -1,0 +1,126 @@
+import UIKit
+import XCTest
+@testable import NotatorApp
+
+final class WorkspaceTests: XCTestCase {
+    @MainActor
+    func testNotebookAndPenSetupSurviveReopen() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let database = directory.appendingPathComponent("notator.sqlite3")
+        let bridge = NotatorBridge(databaseURL: database)
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        store.dockEdge = .left
+        store.toolSettings.cleanInk = false
+        store.toolSettings.penCustomInkRGBA8 = 0xAA5511FF
+        store.saveCurrentAsPenPreset(at: 0)
+        store.selectTool(.pencil)
+        store.addPageToActiveNotebook()
+
+        let page = try XCTUnwrap(store.activePage)
+        let original = canvas(for: store, page: page)
+        original.fitToWidth(animated: false)
+        let expected = try XCTUnwrap(original.position(in: page.notebookId))
+        store.saveWorkspacePreferences()
+
+        let reopenedBridge = NotatorBridge(databaseURL: database)
+        defer { reopenedBridge.close() }
+        let reopened = NotatorStore(bridge: reopenedBridge, defaults: defaults)
+        XCTAssertEqual(reopened.dockEdge, .left)
+        XCTAssertEqual(reopened.toolSettings, store.toolSettings)
+        let restored = try XCTUnwrap(reopened.activePage)
+        XCTAssertEqual(restored.id, page.id)
+        let reloadedCanvas = canvas(for: reopened, page: restored)
+        let actual = try XCTUnwrap(reloadedCanvas.position(in: restored.notebookId))
+        XCTAssertEqual(actual.relativeZoom, expected.relativeZoom, accuracy: 0.001)
+        XCTAssertEqual(actual.pageCenter.x, expected.pageCenter.x, accuracy: 0.1)
+        XCTAssertEqual(actual.pageCenter.y, expected.pageCenter.y, accuracy: 0.1)
+        reopened.applyPenPreset(at: 0)
+        XCTAssertEqual(reopened.toolSettings.penCustomInkRGBA8, 0xAA5511FF)
+        XCTAssertFalse(reopened.toolSettings.cleanInk)
+    }
+
+    @MainActor
+    func testSystemPencilActionsUseSelectedToolsAndPalettes() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("notator.sqlite3"))
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        let view = canvas(for: store, page: try XCTUnwrap(store.activePage))
+        store.selectTool(.pencil)
+        view.performPencilAction(.switchEraser, location: nil)
+        XCTAssertEqual(store.toolSettings.activeTool, .eraser)
+        view.performPencilAction(.switchEraser, location: nil)
+        XCTAssertEqual(store.toolSettings.activeTool, .pencil)
+        view.performPencilAction(.switchPrevious, location: nil)
+        XCTAssertEqual(store.toolSettings.activeTool, .eraser)
+        view.performPencilAction(.showInkAttributes, location: nil)
+        XCTAssertEqual(store.activePopover, .toolSettings(.eraser))
+        view.performPencilAction(.showColorPalette, location: nil)
+        XCTAssertEqual(store.activePopover, .colorPalette(slotIndex: 0))
+        view.performPencilAction(.ignore, location: nil)
+        XCTAssertEqual(store.activePopover, .colorPalette(slotIndex: 0))
+        if #available(iOS 17.5, *) {
+            view.performPencilAction(.showContextualPalette, location: CGPoint(x: 200, y: 300))
+            XCTAssertTrue(store.isSqueezePaletteVisible)
+            XCTAssertEqual(store.squeezePaletteAnchor, CGPoint(x: 200, y: 300))
+        }
+    }
+
+    @MainActor
+    func testLowLatencyUIUpdateLinkActivationDoesNotTrap() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("notator.sqlite3"))
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        let page = try XCTUnwrap(store.activePage)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 834, height: 1194))
+        let view = canvas(for: store, page: page)
+        window.addSubview(view)
+        view.layoutIfNeeded()
+        defer { view.removeFromSuperview() }
+
+        XCTAssertEqual(view.metalLayer.maximumDrawableCount, 2)
+        store.setInputLoopMode(.uiUpdateLinkLowLatency)
+        view.requestRedraw()
+        if #available(iOS 18.0, *) {
+            XCTAssertEqual(store.inputLoopMode, .uiUpdateLinkLowLatency)
+            XCTAssertEqual(view.metalLayer.maximumDrawableCount, 3)
+            let replacement = MetalInkCanvasUIView(store: store, page: page)
+            XCTAssertEqual(replacement.metalLayer.maximumDrawableCount, 3)
+        }
+        store.setInputLoopMode(.metalDisplayLink)
+        XCTAssertEqual(store.inputLoopMode, .metalDisplayLink)
+        XCTAssertEqual(view.metalLayer.maximumDrawableCount, 2)
+    }
+
+    @MainActor
+    private func canvas(for store: NotatorStore, page: PageSummary) -> MetalInkCanvasUIView {
+        let view = MetalInkCanvasUIView(store: store, page: page)
+        store.attachCanvasView(view)
+        view.frame = CGRect(x: 0, y: 0, width: 834, height: 1194)
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        return view
+    }
+}

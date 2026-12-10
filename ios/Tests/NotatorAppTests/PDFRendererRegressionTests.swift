@@ -1,0 +1,702 @@
+import CNotatorCore
+import CoreGraphics
+import Foundation
+import Metal
+import XCTest
+@testable import NotatorApp
+
+@MainActor
+final class PDFRendererRegressionTests: XCTestCase {
+    private struct RGBA8: Equatable {
+        let r: UInt8
+        let g: UInt8
+        let b: UInt8
+        let a: UInt8
+
+        func maxChannelDelta(from other: RGBA8) -> Int {
+            max(
+                abs(Int(r) - Int(other.r)),
+                max(abs(Int(g) - Int(other.g)), abs(Int(b) - Int(other.b)))
+            )
+        }
+    }
+
+    // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
+
+    func testWarmPDFEditsNeverRerasterizePDFAndPreserveOpticalMultiplyBlend() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+
+        let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
+
+        // 1. Cold render: rasterizes visible PDF tiles once and allocates 0 composite tiles for clean PDF.
+        fixture.pdfStore.resetTileRasterizationCount()
+        let coldMetrics = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        )
+        let coldRasters = fixture.pdfStore.tileRasterizationCount
+        XCTAssertEqual(coldRasters, 4)
+        XCTAssertEqual(coldMetrics.pdfTileRasterCount, 4)
+        XCTAssertEqual(fixture.renderer.tileCache.pdfTileCount, 4)
+        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 0)
+        XCTAssertEqual(fixture.renderer.tileCache.currentMemoryBytes, 4 * TileCache.bytesPerTile)
+
+        // Verify cold PDF pixels: white paper, pure black bar, red TL, blue BR.
+        let whitePx = readPixel(targetTex, x: 350, y: 125)
+        let blackBarPx = readPixel(targetTex, x: 160, y: 125)
+        XCTAssertGreaterThan(whitePx.r, 250)
+        XCTAssertLessThan(blackBarPx.r, 5)
+        XCTAssertLessThan(blackBarPx.g, 5)
+        XCTAssertLessThan(blackBarPx.b, 5)
+
+        // 2. Warm idle frame -> 0 PDF rasterizations, 4 cache hits.
+        let idleMetrics = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(idleMetrics.pdfTileRasterCount, 0)
+        XCTAssertEqual(idleMetrics.pdfTileCacheHitCount, 4)
+
+        // 3. Warm Pen write -> 0 PDF rasterizations, only touched tile allocates composite.
+        var penSettings = ToolSettings()
+        penSettings.activeTool = .pen
+        penSettings.penTip = .fineliner
+        penSettings.penInkSwatchIndex = 1 // Terracotta #C96442
+        penSettings.penSizePresetsMm = [2.5, 2.5, 2.5]
+        penSettings.penQuickSizeSlot = 1
+        fixture.bridge.setBrush(penSettings.toCBrushConfig(for: .purePaper))
+        let penDirty = drawStroke(
+            bridge: fixture.bridge,
+            points: [(280, 125), (320, 125), (360, 125), (400, 125)],
+            tStart: 1.0
+        )
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: penDirty.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        let penMetrics = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: penSettings)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(penMetrics.pdfTileRasterCount, 0)
+        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 1)
+
+        // 4. Warm overlapping Yellow Highlighters -> 0 PDF rasterizations, non-compounding + black text preserved.
+        var hlSettings = ToolSettings()
+        hlSettings.activeTool = .highlighter
+        hlSettings.selectedHighlighterIndex = 0 // Warm Sun #F4D35E
+        hlSettings.highlighterOpacity = 0.32
+        hlSettings.highlighterSizePresetsMm = [8.0, 8.0, 8.0]
+        hlSettings.highlighterQuickSizeSlot = 1
+        fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .purePaper))
+
+        let hlDirty1 = drawStroke(
+            bridge: fixture.bridge,
+            points: [(90, 125), (160, 125), (255, 125), (340, 125)],
+            tStart: 2.0
+        )
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: hlDirty1.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        let singleHLWhite = readPixel(targetTex, x: 255, y: 125)
+        let singleHLBlack = readPixel(targetTex, x: 160, y: 125)
+        XCTAssertLessThanOrEqual(singleHLBlack.r, 4)
+        XCTAssertLessThanOrEqual(singleHLBlack.g, 4)
+        XCTAssertLessThanOrEqual(singleHLBlack.b, 4)
+        XCTAssertGreaterThan(singleHLWhite.r, 240)
+        XCTAssertLessThan(singleHLWhite.b, 215)
+
+        // Second overlapping highlighter stroke over same region must NOT self-darken.
+        let hlDirty2 = drawStroke(
+            bridge: fixture.bridge,
+            points: [(90, 125), (160, 125), (255, 125), (340, 125)],
+            tStart: 3.0
+        )
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: hlDirty2.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        let doubleHLWhite = readPixel(targetTex, x: 255, y: 125)
+        let doubleHLBlack = readPixel(targetTex, x: 160, y: 125)
+        XCTAssertLessThanOrEqual(doubleHLWhite.maxChannelDelta(from: singleHLWhite), 2)
+        XCTAssertLessThanOrEqual(doubleHLBlack.r, 4)
+
+        // 5. Warm Precision Erase -> 0 PDF rasterizations.
+        var eraserSettings = ToolSettings()
+        eraserSettings.activeTool = .eraser
+        eraserSettings.eraserMode = .precision
+        eraserSettings.eraserSizePresetsMm = [5.0, 5.0, 5.0]
+        fixture.bridge.setBrush(eraserSettings.toCBrushConfig(for: .purePaper))
+        let eraseDirty = drawStroke(bridge: fixture.bridge, points: [(355, 115), (365, 135)], tStart: 4.0)
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: eraseDirty.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: eraserSettings)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+
+        // 6. Warm Lasso edit -> 0 PDF rasterizations.
+        var lassoSettings = ToolSettings()
+        lassoSettings.activeTool = .lasso
+        fixture.bridge.setBrush(lassoSettings.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(
+            bridge: fixture.bridge,
+            points: [(260, 90), (420, 90), (420, 160), (260, 160), (260, 90)],
+            tStart: 5.0
+        )
+        if fixture.bridge.lassoSelectedCount() > 0 {
+            _ = fixture.bridge.lassoTranslate(dx: 10, dy: 6)
+            _ = fixture.bridge.lassoCommitTransform()
+            fixture.bridge.lassoClear()
+        }
+        fixture.renderer.tileCache.invalidatePage(fixture.page0.id)
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+
+        // 7. Warm Dark appearance + surface/template change -> 0 PDF rasterizations & white PDF preserved.
+        var darkAppearancePage = fixture.page0
+        darkAppearancePage.paperSurface = .warmCharcoalDark
+        darkAppearancePage.template = .grid
+        fixture.renderer.tileCache.invalidatePage(darkAppearancePage.id)
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: darkAppearancePage, bridge: fixture.bridge, isDarkAppearance: true)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        let pdfBgInDark = readPixel(targetTex, x: 450, y: 400)
+        XCTAssertGreaterThan(pdfBgInDark.r, 250)
+        XCTAssertGreaterThan(pdfBgInDark.g, 250)
+        XCTAssertGreaterThan(pdfBgInDark.b, 250)
+
+        // 8. Warm Undo all the way to empty + Redo -> 0 PDF rasterizations & composite tiles reclaimed.
+        var undoCount = 0
+        while fixture.bridge.canUndo() && undoCount < 12 {
+            _ = fixture.bridge.undo()
+            fixture.renderer.tileCache.invalidatePage(fixture.page0.id)
+            _ = fixture.renderer.renderOffscreen(
+                into: targetTex,
+                state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+            )
+            undoCount += 1
+        }
+        XCTAssertGreaterThanOrEqual(undoCount, 3)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 0)
+
+        var redoCount = 0
+        while fixture.bridge.canRedo() && redoCount < 12 {
+            _ = fixture.bridge.redo()
+            fixture.renderer.tileCache.invalidatePage(fixture.page0.id)
+            _ = fixture.renderer.renderOffscreen(
+                into: targetTex,
+                state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+            )
+            redoCount += 1
+        }
+        XCTAssertEqual(redoCount, undoCount)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+    }
+
+    // MARK: - Live vs Committed Highlighting of Already-Inked Text & PDF Text
+
+    func testLiveHighlightingMatchesCommittedAppearanceOnPDFAndDarkPaper() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+
+        let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
+        let liveTex = makeOffscreenTexture(device: device, width: 612, height: 792)
+        let committedTex = makeOffscreenTexture(device: device, width: 612, height: 792)
+
+        // Commit a Terracotta pen stroke on PDF page 0
+        var penSettings = ToolSettings()
+        penSettings.activeTool = .pen
+        penSettings.penTip = .fineliner
+        penSettings.penInkSwatchIndex = 1 // Terracotta
+        penSettings.penSizePresetsMm = [2.5, 2.5, 2.5]
+        penSettings.penQuickSizeSlot = 1
+        fixture.bridge.setBrush(penSettings.toCBrushConfig(for: .purePaper))
+        let inkDirty = drawStroke(bridge: fixture.bridge, points: [(280, 125), (340, 125), (400, 125)], tStart: 1.0)
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: inkDirty.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        _ = fixture.renderer.renderOffscreen(into: targetTex, state: makeFrameState(page: fixture.page0, bridge: fixture.bridge))
+        let terracottaBaseline = readPixel(targetTex, x: 340, y: 125)
+        let rastersAfterCold = fixture.pdfStore.tileRasterizationCount
+
+        // Begin LIVE highlighter over black PDF bar (x=160), white PDF (x=255), and Terracotta ink (x=340)
+        var hlSettings = ToolSettings()
+        hlSettings.activeTool = .highlighter
+        hlSettings.selectedHighlighterIndex = 0
+        hlSettings.highlighterOpacity = 0.32
+        hlSettings.highlighterSizePresetsMm = [8.0, 8.0, 8.0]
+        hlSettings.highlighterQuickSizeSlot = 1
+        fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(
+            bridge: fixture.bridge,
+            points: [(90, 125), (160, 125), (255, 125), (340, 125), (390, 125)],
+            tStart: 2.0,
+            commit: false
+        )
+        XCTAssertTrue(fixture.bridge.activeStrokeIsHighlighter())
+
+        _ = fixture.renderer.renderOffscreen(
+            into: liveTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
+        )
+        let liveBlackBar = readPixel(liveTex, x: 160, y: 125)
+        let liveWhiteHL = readPixel(liveTex, x: 255, y: 125)
+        let liveTerracotta = readPixel(liveTex, x: 340, y: 125)
+
+        let hlDirty = fixture.bridge.strokeEnd().dirty_rect
+        fixture.renderer.tileCache.invalidate(
+            pageId: fixture.page0.id,
+            dirtyPageRect: hlDirty.cgRect.insetBy(dx: -8, dy: -8)
+        )
+        _ = fixture.renderer.renderOffscreen(
+            into: committedTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: hlSettings)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, rastersAfterCold)
+
+        let committedBlackBar = readPixel(committedTex, x: 160, y: 125)
+        let committedWhiteHL = readPixel(committedTex, x: 255, y: 125)
+        let committedTerracotta = readPixel(committedTex, x: 340, y: 125)
+
+        XCTAssertLessThanOrEqual(liveBlackBar.r, 4)
+        XCTAssertLessThanOrEqual(liveBlackBar.g, 4)
+        XCTAssertLessThanOrEqual(liveBlackBar.b, 4)
+        XCTAssertLessThanOrEqual(liveBlackBar.maxChannelDelta(from: committedBlackBar), 2)
+        XCTAssertLessThanOrEqual(liveWhiteHL.maxChannelDelta(from: committedWhiteHL), 3)
+        XCTAssertLessThanOrEqual(liveTerracotta.maxChannelDelta(from: committedTerracotta), 3)
+        XCTAssertLessThanOrEqual(liveTerracotta.maxChannelDelta(from: terracottaBaseline), 3)
+
+        // Dark Charcoal procedural paper with Warm Ivory ink + live Yellow highlighter
+        let darkPageId = try XCTUnwrap(fixture.bridge.addPage(
+            notebookId: fixture.notebookId,
+            surface: .warmCharcoalDark,
+            template: .blank,
+            widthPt: 612,
+            heightPt: 792
+        ))
+        let darkPage = try XCTUnwrap(fixture.bridge.pageInfo(id: darkPageId))
+        XCTAssertTrue(fixture.bridge.openPage(id: darkPage.id))
+
+        var darkPen = ToolSettings()
+        darkPen.activeTool = .pen
+        darkPen.penTip = .fineliner
+        darkPen.penInkSwatchIndex = 0
+        darkPen.penSizePresetsMm = [2.8, 2.8, 2.8]
+        darkPen.penQuickSizeSlot = 1
+        fixture.bridge.setBrush(darkPen.toCBrushConfig(for: .warmCharcoalDark))
+        let darkDirty = drawStroke(bridge: fixture.bridge, points: [(160, 200), (220, 200), (280, 200)], tStart: 3.0)
+        fixture.renderer.tileCache.invalidate(pageId: darkPage.id, dirtyPageRect: darkDirty.cgRect.insetBy(dx: -8, dy: -8))
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: darkPage, bridge: fixture.bridge, isDarkAppearance: true)
+        )
+        let ivoryBaseline = readPixel(targetTex, x: 220, y: 200)
+
+        fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .warmCharcoalDark))
+        _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (340, 200)], tStart: 4.0, commit: false)
+        _ = fixture.renderer.renderOffscreen(
+            into: liveTex,
+            state: makeFrameState(page: darkPage, bridge: fixture.bridge, isDarkAppearance: true, toolSettings: hlSettings)
+        )
+        let liveDarkPaper = readPixel(liveTex, x: 130, y: 200)
+        let liveIvory = readPixel(liveTex, x: 220, y: 200)
+
+        let darkHlDirty = fixture.bridge.strokeEnd().dirty_rect
+        fixture.renderer.tileCache.invalidate(pageId: darkPage.id, dirtyPageRect: darkHlDirty.cgRect.insetBy(dx: -8, dy: -8))
+        _ = fixture.renderer.renderOffscreen(
+            into: committedTex,
+            state: makeFrameState(page: darkPage, bridge: fixture.bridge, isDarkAppearance: true, toolSettings: hlSettings)
+        )
+        let committedDarkPaper = readPixel(committedTex, x: 130, y: 200)
+        let committedIvory = readPixel(committedTex, x: 220, y: 200)
+
+        XCTAssertLessThanOrEqual(liveDarkPaper.maxChannelDelta(from: committedDarkPaper), 3)
+        XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: committedIvory), 3)
+        XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: ivoryBaseline), 3)
+    }
+
+    // MARK: - Rotated PDFs, Non-Zero CropBox, Zoom LOD & Identity Switching
+
+    func testPDFRotationsCropBoxZoomLODAndIdentitySwitching() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+
+        // All 4 rotations (0°, 90°, 180°, 270°) + page 4 with non-zero CropBox must land RED at visual TL, BLUE at BR.
+        XCTAssertEqual(fixture.imported.pageSizes.count, 5)
+        for idx in 0..<5 {
+            let sz = fixture.imported.pageSizes[idx]
+            let page = PageSummary(
+                id: "rot-crop-\(idx)",
+                notebookId: fixture.notebookId,
+                pageIndex: idx,
+                paperSurface: .purePaper,
+                template: .blank,
+                widthPoints: Float(sz.width),
+                heightPoints: Float(sz.height),
+                pdfAssetId: fixture.imported.assetId,
+                pdfPageIndex: idx
+            )
+            let w = Int(sz.width)
+            let h = Int(sz.height)
+            let tex = makeOffscreenTexture(device: device, width: w, height: h)
+            _ = fixture.renderer.renderOffscreen(
+                into: tex,
+                state: makeFrameState(page: page, viewSize: sz, bridge: fixture.bridge)
+            )
+            let tl = readPixel(tex, x: 45, y: 45)
+            let br = readPixel(tex, x: w - 45, y: h - 45)
+            XCTAssertGreaterThan(tl.r, 200, "Page \(idx) visual TL should be RED, got \(tl)")
+            XCTAssertLessThan(tl.g, 50, "Page \(idx) visual TL should be RED, got \(tl)")
+            XCTAssertGreaterThan(br.b, 200, "Page \(idx) visual BR should be BLUE, got \(br)")
+            XCTAssertLessThan(br.r, 50, "Page \(idx) visual BR should be BLUE, got \(br)")
+        }
+
+        // Zoom stability within same LOD bucket vs crossing LOD bucket
+        let tex = makeOffscreenTexture(device: device, width: 612, height: 792)
+        fixture.renderer.tileCache.evictAll()
+        fixture.pdfStore.resetTileRasterizationCount()
+        _ = fixture.renderer.renderOffscreen(
+            into: tex,
+            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 1.0), bridge: fixture.bridge)
+        )
+        let z1Rasters = fixture.pdfStore.tileRasterizationCount
+        XCTAssertEqual(z1Rasters, 4)
+
+        _ = fixture.renderer.renderOffscreen(
+            into: tex,
+            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 0.95), bridge: fixture.bridge)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, z1Rasters)
+
+        _ = fixture.renderer.renderOffscreen(
+            into: tex,
+            state: makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 1.5), bridge: fixture.bridge)
+        )
+        XCTAssertGreaterThan(fixture.pdfStore.tileRasterizationCount, z1Rasters)
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.pdfTileCount, 9)
+
+        // Missing PDF asset fallback on dark paper adapts properly
+        let missingPage = PageSummary(
+            id: "missing-pdf-page",
+            notebookId: fixture.notebookId,
+            pageIndex: 0,
+            paperSurface: .warmCharcoalDark,
+            template: .blank,
+            widthPoints: 612,
+            heightPoints: 792,
+            pdfAssetId: "pdf_missing_file",
+            pdfPageIndex: 0
+        )
+        _ = fixture.renderer.renderOffscreen(
+            into: tex,
+            state: makeFrameState(page: missingPage, bridge: fixture.bridge, isDarkAppearance: true)
+        )
+        let fallbackBg = readPixel(tex, x: 300, y: 300)
+        XCTAssertLessThan(fallbackBg.r, 45)
+        XCTAssertLessThan(fallbackBg.g, 45)
+        XCTAssertLessThan(fallbackBg.b, 45)
+    }
+
+    // MARK: - Shared Budget Eviction Priority, Deduplication & In-Flight Safety
+
+    func testSharedMemoryBudgetPrefersEvictingCompositeBeforeWarmPDFAndStaysSafeInFlight() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device, tileCacheMaxBytes: 6 * TileCache.bytesPerTile)
+        defer { fixture.cleanup() }
+
+        let targetTex = makeOffscreenTexture(device: device, width: 612, height: 792)
+
+        // Annotate ALL 4 tiles of page0 (4 PDF + 4 composite = 8 MB > 6 MB shared cap!).
+        var penSettings = ToolSettings()
+        penSettings.activeTool = .pen
+        penSettings.penTip = .fineliner
+        fixture.bridge.setBrush(penSettings.toCBrushConfig(for: .purePaper))
+        let tileCenters: [(Float, Float)] = [(120, 120), (560, 120), (120, 620), (560, 620)]
+        for (i, c) in tileCenters.enumerated() {
+            _ = drawStroke(bridge: fixture.bridge, points: [(c.0 - 20, c.1), (c.0 + 20, c.1)], tStart: Double(i + 1))
+        }
+
+        fixture.pdfStore.resetTileRasterizationCount()
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        )
+        let coldRasters = fixture.pdfStore.tileRasterizationCount
+        XCTAssertEqual(coldRasters, 4)
+        // Budget strictly enforced AND all 4 immutable PDF tiles survived while composite tiles evicted first!
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
+        XCTAssertEqual(fixture.renderer.tileCache.pdfTileCount, 4)
+        XCTAssertEqual(fixture.renderer.tileCache.compositeTileCount, 2)
+
+        // Subsequent warm edit across all 4 tiles still causes ZERO PDF re-rasterizations!
+        fixture.renderer.tileCache.invalidatePage(fixture.page0.id)
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        )
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, coldRasters)
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
+
+        // Mid-flight async render + immediate evictAll() + recovery render must remain safe and clean.
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge),
+            waitUntilCompleted: false
+        )
+        fixture.renderer.tileCache.evictAll()
+        fixture.renderer.trimIdleMemory()
+        XCTAssertEqual(fixture.renderer.tileCache.currentMemoryBytes, 0)
+        XCTAssertEqual(fixture.renderer.tileCache.tileCount, 0)
+
+        _ = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge),
+            waitUntilCompleted: true
+        )
+        XCTAssertLessThanOrEqual(fixture.renderer.tileCache.currentMemoryBytes, fixture.renderer.tileCache.maxMemoryBytes)
+        let recoveredTL = readPixel(targetTex, x: 45, y: 45)
+        XCTAssertGreaterThan(recoveredTL.r, 200)
+        XCTAssertLessThan(recoveredTL.g, 50)
+    }
+
+    // MARK: - Helpers
+
+    private struct TestFixture {
+        let tempDir: URL
+        let pdfStore: PDFDocumentStore
+        let imported: ImportedPDFInfo
+        let bridge: NotatorBridge
+        let notebookId: String
+        let page0: PageSummary
+        let renderer: MetalInkRenderer
+
+        @MainActor
+        func cleanup() {
+            bridge.close()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private func requireMetalDevice() throws -> MTLDevice {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in this test environment")
+        }
+        return device
+    }
+
+    private func makeFixture(
+        device: MTLDevice,
+        tileCacheMaxBytes: Int = TileCache.maxMemoryBytes
+    ) throws -> TestFixture {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notator-pdf-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let pdfURL = tempDir.appendingPathComponent("fixture.pdf")
+        try writeFixturePDF(to: pdfURL)
+
+        let pdfStore = PDFDocumentStore(storageDirectory: tempDir.appendingPathComponent("PDFs", isDirectory: true))
+        let imported = try pdfStore.importPDF(from: pdfURL)
+        let bridge = NotatorBridge(databaseURL: tempDir.appendingPathComponent("notator.sqlite"))
+        XCTAssertTrue(bridge.isReady)
+
+        let notebookId = try XCTUnwrap(bridge.createNotebookWithSize(
+            title: "PDF Regression",
+            folderId: nil,
+            surface: .purePaper,
+            template: .blank,
+            widthPt: 612,
+            heightPt: 792
+        ))
+        let detail = try XCTUnwrap(bridge.getNotebookDetail(id: notebookId))
+        var page0 = try XCTUnwrap(detail.pages.first)
+        XCTAssertTrue(bridge.setPagePDFBackground(pageId: page0.id, pdfAssetId: imported.assetId, pdfPageIndex: 0))
+        page0.pdfAssetId = imported.assetId
+        page0.pdfPageIndex = 0
+        XCTAssertTrue(bridge.openPage(id: page0.id))
+
+        let renderer = try XCTUnwrap(
+            MetalInkRenderer(device: device, tileCacheMaxBytes: tileCacheMaxBytes, pdfStore: pdfStore)
+        )
+        return TestFixture(
+            tempDir: tempDir,
+            pdfStore: pdfStore,
+            imported: imported,
+            bridge: bridge,
+            notebookId: notebookId,
+            page0: page0,
+            renderer: renderer
+        )
+    }
+
+    private func makeOffscreenTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        return device.makeTexture(descriptor: desc)!
+    }
+
+    private func readPixel(_ tex: MTLTexture, x: Int, y: Int) -> RGBA8 {
+        var bgra: [UInt8] = [0, 0, 0, 0]
+        tex.getBytes(&bgra, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+        return RGBA8(r: bgra[2], g: bgra[1], b: bgra[0], a: bgra[3])
+    }
+
+    private func makeSample(x: Float, y: Float, t: Double) -> NotatorInputSample {
+        NotatorInputSample(
+            x: x,
+            y: y,
+            timestamp: t,
+            force: 0.6,
+            altitude: Float.pi * 0.4,
+            azimuth_x: 1,
+            azimuth_y: 0,
+            roll_angle: 0,
+            estimation_id: 0,
+            is_predicted: 0,
+            _pad: (0, 0, 0, 0, 0, 0, 0)
+        )
+    }
+
+    private func drawStroke(
+        bridge: NotatorBridge,
+        points: [(Float, Float)],
+        tStart: Double,
+        commit: Bool = true
+    ) -> NotatorRect {
+        var dirty = bridge.strokeBegin(makeSample(x: points[0].0, y: points[0].1, t: tStart)).dirty_rect
+        var batch: [NotatorInputSample] = []
+        for i in 1..<points.count {
+            batch.append(makeSample(x: points[i].0, y: points[i].1, t: tStart + Double(i) * 0.008))
+        }
+        dirty = unionRect(dirty, bridge.strokeAppend(batch).dirty_rect)
+        if commit {
+            dirty = unionRect(dirty, bridge.strokeEnd().dirty_rect)
+        }
+        return dirty
+    }
+
+    private func unionRect(_ a: NotatorRect, _ b: NotatorRect) -> NotatorRect {
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        return NotatorRect(
+            min_x: min(a.min_x, b.min_x),
+            min_y: min(a.min_y, b.min_y),
+            max_x: max(a.max_x, b.max_x),
+            max_y: max(a.max_y, b.max_y)
+        )
+    }
+
+    private func makeFrameState(
+        page: PageSummary,
+        camera: CanvasCamera = CanvasCamera(offset: .zero, zoom: 1.0),
+        viewSize: CGSize = CGSize(width: 612, height: 792),
+        bridge: NotatorBridge,
+        isDarkAppearance: Bool = false,
+        toolSettings: ToolSettings = ToolSettings()
+    ) -> MetalInkRenderer.FrameState {
+        MetalInkRenderer.FrameState(
+            page: page,
+            pageLayouts: [],
+            activePageIndex: 0,
+            camera: camera,
+            viewSize: viewSize,
+            contentScale: 1.0,
+            deskColor: SIMD4<Float>(0.95, 0.94, 0.91, 1.0),
+            bridge: bridge,
+            dissolvingVertices: [],
+            hoverState: PencilHoverState(),
+            straightedge: StraightedgeState(),
+            isDarkAppearance: isDarkAppearance,
+            toolSettings: toolSettings,
+            currentTime: 1.0,
+            lockedTileZoom: nil,
+            allowTilePrefetch: false,
+            pruneCache: true,
+            benchmarkFrameId: -1
+        )
+    }
+
+    /// Writes a 5-page PDF: pages 0..3 cover `/Rotate` 0/90/180/270; page 4 tests a non-zero `/CropBox`.
+    private func writeFixturePDF(to url: URL) throws {
+        let w = 612
+        let h = 792
+        let pages: [(mediaBox: String, cropBox: String?, rotate: Int, content: String)] = [
+            ("[0 0 \(w) \(h)]", nil, 0,
+             "1 1 1 rg 0 0 \(w) \(h) re f 0 0 0 rg 80 \(h - 150) 160 50 re f 0.9 0.1 0.1 rg 20 \(h - 80) 60 60 re f 0.1 0.2 0.9 rg \(w - 80) 20 60 60 re f\n"),
+            ("[0 0 \(w) \(h)]", nil, 90,
+             "1 1 1 rg 0 0 \(w) \(h) re f 0.9 0.1 0.1 rg 10 10 90 90 re f 0.1 0.2 0.9 rg \(w - 100) \(h - 100) 90 90 re f\n"),
+            ("[0 0 \(w) \(h)]", nil, 180,
+             "1 1 1 rg 0 0 \(w) \(h) re f 0.9 0.1 0.1 rg \(w - 100) 10 90 90 re f 0.1 0.2 0.9 rg 10 \(h - 100) 90 90 re f\n"),
+            ("[0 0 \(w) \(h)]", nil, 270,
+             "1 1 1 rg 0 0 \(w) \(h) re f 0.9 0.1 0.1 rg \(w - 100) \(h - 100) 90 90 re f 0.1 0.2 0.9 rg 10 10 90 90 re f\n"),
+            // Page 4: MediaBox [0 0 712 892], CropBox [50 60 662 852] (effective size 612x792)
+            ("[0 0 712 892]", "[50 60 662 852]", 0,
+             "1 1 1 rg 0 0 712 892 re f 0.9 0.1 0.1 rg 70 \(60 + h - 80) 60 60 re f 0.1 0.2 0.9 rg \(50 + w - 80) 80 60 60 re f\n"),
+        ]
+
+        var pdf = "%PDF-1.4\n"
+        var offsets: [Int] = [0]
+
+        func addObject(_ body: String) {
+            let id = offsets.count
+            offsets.append(pdf.utf8.count)
+            pdf += "\(id) 0 obj\n\(body)\nendobj\n"
+        }
+
+        let pageIds = (0..<pages.count).map { 3 + $0 * 2 }
+        let kidsStr = pageIds.map { "\($0) 0 R" }.joined(separator: " ")
+
+        addObject("<< /Type /Catalog /Pages 2 0 R >>")
+        addObject("<< /Type /Pages /Kids [ \(kidsStr) ] /Count \(pages.count) >>")
+
+        for (idx, item) in pages.enumerated() {
+            let contentObjId = 4 + idx * 2
+            let cropEntry = item.cropBox.map { " /CropBox \($0)" } ?? ""
+            addObject("<< /Type /Page /Parent 2 0 R /MediaBox \(item.mediaBox)\(cropEntry) /Rotate \(item.rotate) /Contents \(contentObjId) 0 R >>")
+            addObject("<< /Length \(item.content.utf8.count) >>\nstream\n\(item.content)endstream")
+        }
+
+        let xrefOffset = pdf.utf8.count
+        pdf += "xref\n0 \(offsets.count)\n"
+        pdf += "0000000000 65535 f \n"
+        for i in 1..<offsets.count {
+            pdf += String(format: "%010d 00000 n \n", offsets[i])
+        }
+        pdf += "trailer\n<< /Size \(offsets.count) /Root 1 0 R >>\nstartxref\n\(xrefOffset)\n%%EOF\n"
+        try pdf.write(to: url, atomically: true, encoding: .utf8)
+    }
+}

@@ -1,4 +1,5 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
 use crate::types::{NotatorToolKind, StrokePoint, StrokeStyle};
 
@@ -12,6 +13,48 @@ pub struct StoredStroke {
     pub id: u64,
     pub style: StrokeStyle,
     pub points: Vec<StrokePoint>,
+}
+
+/// Cheaply cloneable, immutable stroke snapshot handed to the background encoder/writer.
+#[derive(Debug, Clone)]
+pub struct SnapshotStroke {
+    pub id: u64,
+    pub style: StrokeStyle,
+    pub points: Arc<Vec<StrokePoint>>,
+}
+
+trait StrokeEncodeView {
+    fn id(&self) -> u64;
+    fn style(&self) -> StrokeStyle;
+    fn points(&self) -> &[StrokePoint];
+}
+
+impl StrokeEncodeView for StoredStroke {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn style(&self) -> StrokeStyle {
+        self.style
+    }
+
+    fn points(&self) -> &[StrokePoint] {
+        &self.points
+    }
+}
+
+impl StrokeEncodeView for SnapshotStroke {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn style(&self) -> StrokeStyle {
+        self.style
+    }
+
+    fn points(&self) -> &[StrokePoint] {
+        &self.points
+    }
 }
 
 fn quantize_force(f: f32) -> u8 {
@@ -130,6 +173,15 @@ impl QuantizedStyle {
 /// - Stores `force`, `altitude`, `azimuth`, `roll_angle` as `u8` wrapping deltas across planar
 ///   streams with per-stroke constant-attribute flags so stationary pen angles cost 0 bytes/point.
 pub fn encode_page_strokes(strokes: &[StoredStroke]) -> Vec<u8> {
+    encode_strokes_impl(strokes)
+}
+
+/// Encodes an immutable background-save stroke snapshot without cloning point buffers.
+pub fn encode_page_snapshot(strokes: &[SnapshotStroke]) -> Vec<u8> {
+    encode_strokes_impl(strokes)
+}
+
+fn encode_strokes_impl<S: StrokeEncodeView>(strokes: &[S]) -> Vec<u8> {
     if strokes.is_empty() {
         return Vec::new();
     }
@@ -138,7 +190,7 @@ pub fn encode_page_strokes(strokes: &[StoredStroke]) -> Vec<u8> {
     let mut style_table: Vec<QuantizedStyle> = Vec::new();
     let mut stroke_style_indices: Vec<u16> = Vec::with_capacity(strokes.len());
     for s in strokes {
-        let qs = QuantizedStyle::from_style(s.style);
+        let qs = QuantizedStyle::from_style(s.style());
         let idx = if let Some(pos) = style_table.iter().position(|&x| x == qs) {
             pos
         } else {
@@ -169,12 +221,13 @@ pub fn encode_page_strokes(strokes: &[StoredStroke]) -> Vec<u8> {
     let mut roll_stream: Vec<u8> = Vec::new();
 
     for (stroke, &style_idx) in strokes.iter().zip(stroke_style_indices.iter()) {
-        raw.extend_from_slice(&stroke.id.to_le_bytes());
+        let points = stroke.points();
+        raw.extend_from_slice(&stroke.id().to_le_bytes());
         write_uvarint(&mut raw, style_idx as u32);
-        let pt_count = stroke.points.len().min(u32::MAX as usize) as u32;
+        let pt_count = points.len().min(u32::MAX as usize) as u32;
         write_uvarint(&mut raw, pt_count);
 
-        if let Some(first) = stroke.points.first() {
+        if let Some(first) = points.first() {
             let mut prev_x = (first.x * POS_SCALE).round() as i32;
             let mut prev_y = (first.y * POS_SCALE).round() as i32;
             let mut prev_dx: i16 = 0;
@@ -191,13 +244,13 @@ pub fn encode_page_strokes(strokes: &[StoredStroke]) -> Vec<u8> {
 
             // Detect per-stroke constant telemetry so uniform altitude/azimuth/roll takes 0 extra bytes.
             let mut flags = 0u8;
-            let alt_varies = stroke.points[1..]
+            let alt_varies = points[1..]
                 .iter()
                 .any(|p| quantize_altitude(p.altitude) != a0);
-            let az_varies = stroke.points[1..]
+            let az_varies = points[1..]
                 .iter()
                 .any(|p| quantize_angle(p.azimuth_angle() + PI) != az0);
-            let roll_varies = stroke.points[1..]
+            let roll_varies = points[1..]
                 .iter()
                 .any(|p| quantize_angle(p.roll_angle) != r0);
             if alt_varies {
@@ -220,7 +273,7 @@ pub fn encode_page_strokes(strokes: &[StoredStroke]) -> Vec<u8> {
             let mut prev_az = az0;
             let mut prev_roll = r0;
 
-            for pt in &stroke.points[1..] {
+            for pt in &points[1..] {
                 let qx = (pt.x * POS_SCALE).round() as i32;
                 let qy = (pt.y * POS_SCALE).round() as i32;
                 let dx = (qx - prev_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;

@@ -65,6 +65,220 @@ extension DisplayLinkProxy: CAMetalDisplayLinkDelegate {
 }
 #endif
 
+/// Off-main-thread `CAMetalLayer.nextDrawable()` prefetcher for `UIUpdateLink` mode so the
+/// main thread never blocks past `UIUpdateInfo.completionDeadlineTime` (per UIUpdateActionPhase.h).
+private final class AsyncDrawableFetcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.tobygodat.notator.drawableFetch", qos: .userInteractive)
+    private let lock = NSLock()
+    private let signalSem = DispatchSemaphore(value: 0)
+    private nonisolated(unsafe) weak var layer: CAMetalLayer?
+    private nonisolated(unsafe) var readyDrawable: CAMetalDrawable?
+    private var inFlight: Bool = false
+    private var discardOnArrival: Bool = false
+    private var mainThreadWaiting: Bool = false
+    private var isStopped: Bool = false
+
+    init(layer: CAMetalLayer) {
+        self.layer = layer
+    }
+
+    func prefetchIfNeeded() {
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            return
+        }
+        discardOnArrival = false
+        if readyDrawable != nil || inFlight {
+            lock.unlock()
+            return
+        }
+        inFlight = true
+        lock.unlock()
+        enqueueFetch()
+    }
+
+    func acquire(maxWaitSeconds: CFTimeInterval) -> (drawable: CAMetalDrawable?, waitUs: Double, timedOut: Bool) {
+        let t0 = CACurrentMediaTime()
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            return (nil, 0.0, false)
+        }
+        discardOnArrival = false
+        if let d = readyDrawable {
+            readyDrawable = nil
+            lock.unlock()
+            return (d, 0.0, false)
+        }
+        if !inFlight {
+            inFlight = true
+            lock.unlock()
+            enqueueFetch()
+            lock.lock()
+            if let d = readyDrawable {
+                readyDrawable = nil
+                lock.unlock()
+                return (d, (CACurrentMediaTime() - t0) * 1_000_000.0, false)
+            }
+            if !inFlight {
+                lock.unlock()
+                return (nil, (CACurrentMediaTime() - t0) * 1_000_000.0, true)
+            }
+        }
+        guard maxWaitSeconds > 0 else {
+            lock.unlock()
+            return (nil, 0.0, true)
+        }
+        mainThreadWaiting = true
+        lock.unlock()
+
+        let waitNs = Int(min(max(maxWaitSeconds, 0.0001), 0.010) * 1_000_000_000.0)
+        let waitResult = signalSem.wait(timeout: .now() + .nanoseconds(waitNs))
+
+        var shouldDrainPendingSignal = false
+        lock.lock()
+        if waitResult == .timedOut {
+            if mainThreadWaiting {
+                mainThreadWaiting = false
+            } else {
+                // Worker already cleared `mainThreadWaiting` and is about to signal `signalSem`.
+                shouldDrainPendingSignal = true
+            }
+        }
+        let drawable = readyDrawable
+        readyDrawable = nil
+        lock.unlock()
+
+        if shouldDrainPendingSignal {
+            signalSem.wait()
+        }
+        let waitUs = (CACurrentMediaTime() - t0) * 1_000_000.0
+        return (drawable, waitUs, drawable == nil)
+    }
+
+    func discardUnused() {
+        lock.lock()
+        readyDrawable = nil
+        if inFlight {
+            discardOnArrival = true
+        }
+        lock.unlock()
+    }
+
+    func stopAndDrain() {
+        lock.lock()
+        isStopped = true
+        readyDrawable = nil
+        discardOnArrival = true
+        lock.unlock()
+        queue.sync {}
+    }
+
+    private func enqueueFetch() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stopped = self.isStopped
+            self.lock.unlock()
+            let fetched: CAMetalDrawable? = stopped ? nil : self.layer?.nextDrawable()
+            self.lock.lock()
+            self.inFlight = false
+            if self.discardOnArrival || self.isStopped {
+                self.discardOnArrival = false
+                self.readyDrawable = nil
+            } else {
+                self.readyDrawable = fetched
+            }
+            let shouldSignal = self.mainThreadWaiting
+            if shouldSignal {
+                self.mainThreadWaiting = false
+            }
+            self.lock.unlock()
+            if shouldSignal {
+                self.signalSem.signal()
+            }
+        }
+    }
+}
+
+/// Opt-in iOS 18+ `UIUpdateLink` controller driving Notator's Metal render pass synchronized to
+/// `afterEventDispatch` and `afterLowLatencyEventDispatch` without running a redundant display link.
+@available(iOS 18.0, *)
+@MainActor
+private final class UIUpdateLinkController {
+    weak var owner: MetalInkCanvasUIView?
+    let updateLink: UIUpdateLink
+    let drawableFetcher: AsyncDrawableFetcher
+    var didRenderInCurrentUpdate: Bool = false
+
+    var isIdle: Bool {
+        !updateLink.requiresContinuousUpdates
+    }
+
+    init(view: MetalInkCanvasUIView) {
+        self.owner = view
+        self.drawableFetcher = AsyncDrawableFetcher(layer: view.metalLayer)
+        let link = UIUpdateLink(view: view)
+        self.updateLink = link
+
+        // Register all phase actions BEFORE setting `requiresContinuousUpdates` (UIKit traps if
+        // `requiresContinuousUpdates` is written on a `UIUpdateLink` with no phase actions yet).
+        link.addAction(to: .beforeEventDispatch) { [weak self] _, _ in
+            guard let self, let owner = self.owner else { return }
+            owner.recordUIUpdatePhaseInvocation(.beforeEventDispatch)
+            self.didRenderInCurrentUpdate = false
+            if owner.shouldPrefetchDrawableForUIUpdate() {
+                self.drawableFetcher.prefetchIfNeeded()
+            }
+        }
+        link.addAction(to: .afterEventDispatch) { [weak self] _, info in
+            guard let self, let owner = self.owner else { return }
+            owner.handleUIUpdatePhase(info: info, isLowLatencyPhase: false, controller: self)
+        }
+        link.addAction(to: .afterLowLatencyEventDispatch) { [weak self] _, info in
+            guard let self, let owner = self.owner else { return }
+            owner.handleUIUpdatePhase(info: info, isLowLatencyPhase: true, controller: self)
+        }
+        link.addAction(to: .afterUpdateComplete) { [weak self] _, _ in
+            guard let self, let owner = self.owner else { return }
+            owner.recordUIUpdatePhaseInvocation(.afterUpdateComplete)
+            self.drawableFetcher.discardUnused()
+            let shouldStayAwake = owner.shouldStayAwakeForDisplayLoop()
+            self.updateLink.requiresContinuousUpdates = shouldStayAwake
+            if !shouldStayAwake {
+                owner.handleDisplayLoopEnteredIdle()
+            }
+        }
+
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+        link.wantsLowLatencyEventDispatch = true
+        link.wantsImmediatePresentation = true
+        link.requiresContinuousUpdates = false
+        link.isEnabled = false
+    }
+
+    func activate() {
+        updateLink.isEnabled = true
+    }
+
+    func requestUpdate() {
+        if !updateLink.isEnabled {
+            updateLink.isEnabled = true
+        }
+        if !updateLink.requiresContinuousUpdates {
+            updateLink.requiresContinuousUpdates = true
+        }
+    }
+
+    func deactivate() {
+        updateLink.requiresContinuousUpdates = false
+        updateLink.isEnabled = false
+        drawableFetcher.stopAndDrain()
+        didRenderInCurrentUpdate = false
+    }
+}
+
 /// High-frequency 240Hz Apple Pencil + locked 120Hz ProMotion Metal canvas (`CAMetalLayer`).
 /// Strictly demand-driven: `CADisplayLink` locks at 120Hz ONLY while drawing, panning,
 /// zooming, hovering, dissolving, or benchmarking, and pauses immediately on idle (0% GPU idle).
@@ -103,10 +317,23 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    var writingStripReservedBottomHeight: CGFloat = 0 {
+        didSet {
+            if abs(oldValue - writingStripReservedBottomHeight) > 0.5 {
+                handleViewportGeometryChangedIfNeeded()
+            }
+        }
+    }
+
+    var isPrimaryStrokeActive: Bool {
+        activeStylusTouch != nil
+    }
+
     var toolSettings: ToolSettings {
         didSet {
             if oldValue != toolSettings {
                 panGesture?.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
+                writingStripTargetOverlay.isDrawWithFingerEnabled = toolSettings.drawWithFinger
                 if oldValue.isRulerVisible != toolSettings.isRulerVisible {
                     updateRulerVisibility(toolSettings.isRulerVisible)
                 }
@@ -120,6 +347,8 @@ final class MetalInkCanvasUIView: UIView {
 
     // Demand-driven display link (paused when idle -> 0% GPU!)
     private var displayLinkProxy: DisplayLinkProxy?
+    private var uiUpdateLinkBox: AnyObject?
+    private(set) var inputLoopMode: CanvasInputLoopMode = .metalDisplayLink
     private var needsRender: Bool = true
     private var isPanning: Bool = false
     private var isPinching: Bool = false
@@ -205,6 +434,12 @@ final class MetalInkCanvasUIView: UIView {
     var benchmarkFrameTick: ((_ frameTimestamp: CFTimeInterval, _ now: CFTimeInterval) -> Int?)?
     var benchmarkRenderMetricsSink: ((_ frameId: Int, _ metrics: MetalInkRenderer.RenderMetrics) -> Void)?
 
+    // Optional bounded opt-in physical Pencil latency diagnostics (nil when off -> zero hot-path overhead)
+    private var pencilLatencyRecorder: PencilLatencyRecorder?
+    private var pendingPencilLatencyBatch = PendingPencilTouchBatch()
+    private var pencilStrokeSessionCounter: UInt64 = 0
+    private var lastPencilStrokeEndTime: CFTimeInterval = 0
+
     // Camera, responsive screen-fit, and gesture tracking
     private(set) var camera = CanvasCamera()
     private var fitPageZoom: CGFloat = 1.0
@@ -213,6 +448,12 @@ final class MetalInkCanvasUIView: UIView {
     private var lastLayoutSize: CGSize = .zero
     private var lastSafeAreaInsets: UIEdgeInsets = .zero
     private var lastDockEdge: DockEdge = .bottom
+    private var lastWritingStripReservedBottomHeight: CGFloat = 0
+
+    // Single managed Writing Strip target-window overlay (hidden when strip is closed)
+    private let writingStripTargetOverlay = WritingStripTargetOverlayView()
+    private var writingStripTargetPageRect: CGRect? = nil
+    private var writingStripTargetPageId: String? = nil
 
     // Pinch & pan continuous tracking (non-sticky zoom, zero finger-lift teleport)
     private var lockedTileZoom: CGFloat? = nil
@@ -264,6 +505,7 @@ final class MetalInkCanvasUIView: UIView {
     private var predictedScratch: [NotatorInputSample] = []
     private var estimatedScratch: [NotatorInputSample] = []
     private var lastReportedAutoFade: Bool = false
+    private var didStartFingerStrokeForCurrentTap: Bool = false
 
     // 120Hz Translucent Straightedge / Ruler state
     private var straightedge = StraightedgeState()
@@ -309,6 +551,11 @@ final class MetalInkCanvasUIView: UIView {
         self.dockEdge = store.dockEdge
         self.lastDockEdge = store.dockEdge
         self.toolSettings = store.toolSettings
+        if store.inputLoopMode == .uiUpdateLinkLowLatency, #available(iOS 18.0, *) {
+            self.inputLoopMode = .uiUpdateLinkLowLatency
+        } else {
+            self.inputLoopMode = .metalDisplayLink
+        }
         super.init(frame: .zero)
 
         isMultipleTouchEnabled = true
@@ -326,9 +573,12 @@ final class MetalInkCanvasUIView: UIView {
         straightedge.isVisible = store.toolSettings.isRulerVisible
 
         configureMetalLayer()
+        configureWritingStripTargetOverlay()
         configureGestures()
         configurePencilInteraction()
-        configureDisplayLink()
+        if inputLoopMode == .metalDisplayLink {
+            configureDisplayLink()
+        }
         syncBrushToCore()
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: MetalInkCanvasUIView, _) in
@@ -349,10 +599,91 @@ final class MetalInkCanvasUIView: UIView {
         ml.pixelFormat = .bgra8Unorm
         ml.framebufferOnly = true
         ml.presentsWithTransaction = false
-        // Double-buffered swapchain paired with CAMetalDisplayLink (preferredFrameLatency = 1.0)
-        // eliminates the 3-frame FIFO stall (-8 ms wait) and saves ~22.4 MB of Retina framebuffer RAM.
-        ml.maximumDrawableCount = 2
+        configureDrawablePool()
         ml.contentsScale = UIScreen.main.scale
+    }
+
+    private func configureDrawablePool() {
+        // UIUpdateLink prefetches its next drawable while the previous frame awaits presentation.
+        metalLayer.maximumDrawableCount = inputLoopMode == .uiUpdateLinkLowLatency ? 3 : 2
+    }
+
+    private func configureWritingStripTargetOverlay() {
+        writingStripTargetOverlay.frame = bounds
+        writingStripTargetOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        writingStripTargetOverlay.isDrawWithFingerEnabled = toolSettings.drawWithFinger
+        writingStripTargetOverlay.onDragViewDelta = { [weak self] deltaView, finished in
+            guard let self else { return }
+            let invZoom = 1.0 / max(self.camera.zoom, 0.01)
+            let deltaPage = CGPoint(x: deltaView.x * invZoom, y: deltaView.y * invZoom)
+            self.store?.applyWritingStripTargetDragDelta(deltaPage, finished: finished)
+        }
+        addSubview(writingStripTargetOverlay)
+    }
+
+    func updateWritingStripTargetRect(_ pageRect: CGRect?, pageId: String?) {
+        writingStripTargetPageRect = pageRect
+        writingStripTargetPageId = pageId
+        syncWritingStripTargetOverlayFrame()
+    }
+
+    private func syncWritingStripTargetOverlayFrame() {
+        guard let pageRect = writingStripTargetPageRect,
+              let targetPageId = writingStripTargetPageId,
+              targetPageId == currentPage.id,
+              store?.isWritingStripVisible == true,
+              bounds.width > 10,
+              bounds.height > 10
+        else {
+            writingStripTargetOverlay.updateTarget(screenRect: nil, isAutoAdvanceEnabled: false)
+            return
+        }
+        let tl = activePageToScreen(pageRect.origin)
+        let br = activePageToScreen(CGPoint(x: pageRect.maxX, y: pageRect.maxY))
+        let screenRect = CGRect(
+            x: min(tl.x, br.x),
+            y: min(tl.y, br.y),
+            width: abs(br.x - tl.x),
+            height: abs(br.y - tl.y)
+        )
+        writingStripTargetOverlay.updateTarget(
+            screenRect: screenRect,
+            isAutoAdvanceEnabled: store?.writingStripAutoAdvance ?? true
+        )
+    }
+
+    /// Gently scrolls the main canvas only if `pageRect` is clipped outside the unobstructed viewport
+    /// above the Writing Strip (no-op when the full page is already visible).
+    func ensureActivePageRectVisible(_ pageRect: CGRect, animated: Bool = true) {
+        guard bounds.width > 10, bounds.height > 10, !isPanning, !isPinching, activeStylusTouch == nil else {
+            return
+        }
+        let usable = usableViewportRect()
+        let margin: CGFloat = 12
+        let safeUsable = usable.insetBy(dx: min(margin, usable.width * 0.1), dy: min(margin, usable.height * 0.1))
+        let tl = activePageToScreen(pageRect.origin)
+        let br = activePageToScreen(CGPoint(x: pageRect.maxX, y: pageRect.maxY))
+        let screenRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+
+        var dx: CGFloat = 0
+        if screenRect.minX < safeUsable.minX {
+            dx = safeUsable.minX - screenRect.minX
+        } else if screenRect.maxX > safeUsable.maxX {
+            dx = safeUsable.maxX - screenRect.maxX
+        }
+
+        var dy: CGFloat = 0
+        if screenRect.minY < safeUsable.minY {
+            dy = safeUsable.minY - screenRect.minY
+        } else if screenRect.maxY > safeUsable.maxY {
+            dy = safeUsable.maxY - screenRect.maxY
+        }
+
+        guard abs(dx) > 1.0 || abs(dy) > 1.0 else { return }
+        let raw = CGPoint(x: camera.offset.x + dx, y: camera.offset.y + dy)
+        let targetOffset = clampedOffsetRange(for: camera.zoom).clamp(raw)
+        guard hypot(targetOffset.x - camera.offset.x, targetOffset.y - camera.offset.y) > 1.0 else { return }
+        animateOrApplyCamera(targetZoom: camera.zoom, targetOffset: targetOffset, animated: animated)
     }
 
     private func configureDisplayLink() {
@@ -376,13 +707,35 @@ final class MetalInkCanvasUIView: UIView {
         self.displayLinkProxy = proxy
     }
 
+    /// When hosted inside `IsolatedInkCanvasHost` (`.id(store.inputLoopMode)`), SwiftUI recreates
+    /// this view with a pristine `CAMetalLayer` on A/B input-loop switches so `CAMetalDisplayLink`
+    /// and manual `nextDrawable()` never share a layer instance.
+    var isSwappedOnInputModeChange: Bool = false
+
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
-            displayLinkProxy?.stop()
-            displayLinkProxy = nil
-        } else if displayLinkProxy == nil {
+            tearDownInputLoops()
+        } else if inputLoopMode == .metalDisplayLink && displayLinkProxy == nil {
             configureDisplayLink()
+        }
+    }
+
+    func tearDownInputLoops() {
+        displayLinkProxy?.stop()
+        displayLinkProxy = nil
+        if #available(iOS 18.0, *), let ctrl = uiUpdateLinkBox as? UIUpdateLinkController {
+            ctrl.deactivate()
+        }
+        uiUpdateLinkBox = nil
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && inputLoopMode == .uiUpdateLinkLowLatency {
+            if #available(iOS 18.0, *) {
+                activateUIUpdateLinkIfPossible()
+            }
         }
     }
 
@@ -390,9 +743,12 @@ final class MetalInkCanvasUIView: UIView {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? UIScreen.main.scale
         metalLayer.contentsScale = scale
-        let drawableW = max(1, bounds.width * scale)
-        let drawableH = max(1, bounds.height * scale)
+        let drawableW = max(1, (bounds.width * scale).rounded())
+        let drawableH = max(1, (bounds.height * scale).rounded())
         if metalLayer.drawableSize.width != drawableW || metalLayer.drawableSize.height != drawableH {
+            if #available(iOS 18.0, *), let ctrl = uiUpdateLinkBox as? UIUpdateLinkController {
+                ctrl.drawableFetcher.discardUnused()
+            }
             metalLayer.drawableSize = CGSize(width: drawableW, height: drawableH)
         }
         handleViewportGeometryChangedIfNeeded()
@@ -430,7 +786,7 @@ final class MetalInkCanvasUIView: UIView {
             syncBrushToCore()
 
             if bounds.width > 10 && bounds.height > 10 {
-                applyPreferredFitMode(animated: false)
+                restoreNotebookPosition()
                 hasInitializedCamera = true
                 recordViewportGeometry()
             }
@@ -620,6 +976,96 @@ final class MetalInkCanvasUIView: UIView {
 
     // MARK: - Demand-Driven Rendering & Public Store Contract
 
+    var activeFrameLoopLabel: String {
+        if inputLoopMode == .uiUpdateLinkLowLatency {
+            if #available(iOS 18.0, *) {
+                #if targetEnvironment(simulator)
+                return "UIUpdateLink (Simulator — no HW low-latency)"
+                #else
+                return "UIUpdateLink (low latency requested, \(metalLayer.maximumDrawableCount) drawables)"
+                #endif
+            }
+        }
+        #if targetEnvironment(simulator)
+        return "CADisplayLink (Simulator fallback)"
+        #else
+        return "CAMetalDisplayLink (latency 1.0, 2 drawables)"
+        #endif
+    }
+
+    private var isDisplayLoopIdle: Bool {
+        if inputLoopMode == .uiUpdateLinkLowLatency {
+            if #available(iOS 18.0, *), let ctrl = uiUpdateLinkBox as? UIUpdateLinkController {
+                return ctrl.isIdle
+            }
+        }
+        return displayLinkProxy?.isPaused ?? true
+    }
+
+    func setInputLoopMode(_ mode: CanvasInputLoopMode) {
+        let effectiveMode: CanvasInputLoopMode = if mode == .uiUpdateLinkLowLatency, #available(iOS 18.0, *) {
+            .uiUpdateLinkLowLatency
+        } else {
+            .metalDisplayLink
+        }
+        guard effectiveMode != inputLoopMode else { return }
+        inputLoopMode = effectiveMode
+
+        if effectiveMode == .uiUpdateLinkLowLatency {
+            // Invalidate and detach CAMetalDisplayLink completely; QuartzCore forbids calling
+            // `CAMetalLayer.nextDrawable()` while a CAMetalDisplayLink is bound to the layer.
+            displayLinkProxy?.stop()
+            displayLinkProxy = nil
+            configureDrawablePool()
+            if #available(iOS 18.0, *) {
+                activateUIUpdateLinkIfPossible()
+            }
+        } else {
+            if #available(iOS 18.0, *), let ctrl = uiUpdateLinkBox as? UIUpdateLinkController {
+                ctrl.deactivate()
+            }
+            uiUpdateLinkBox = nil
+            configureDrawablePool()
+            if displayLinkProxy == nil {
+                configureDisplayLink()
+            }
+            if needsRender || shouldStayAwakeForDisplayLoop() {
+                displayLinkProxy?.isPaused = false
+            }
+        }
+        requestRedraw()
+    }
+
+    @available(iOS 18.0, *)
+    private func activateUIUpdateLinkIfPossible() {
+        displayLinkProxy?.stop()
+        displayLinkProxy = nil
+        guard window != nil else { return }
+        let ctrl: UIUpdateLinkController
+        if let existing = uiUpdateLinkBox as? UIUpdateLinkController {
+            ctrl = existing
+        } else {
+            ctrl = UIUpdateLinkController(view: self)
+            uiUpdateLinkBox = ctrl
+        }
+        ctrl.activate()
+        if needsRender || shouldStayAwakeForDisplayLoop() {
+            ctrl.requestUpdate()
+        }
+    }
+
+    func attachPencilLatencyRecorder(_ recorder: PencilLatencyRecorder?) {
+        pendingPencilLatencyBatch.reset()
+        pencilLatencyRecorder = recorder
+        if let recorder {
+            if !isBenchmarkActive {
+                renderer?.onFramePresented = recorder.makePresentedCallback
+            }
+        } else if !isBenchmarkActive {
+            renderer?.onFramePresented = nil
+        }
+    }
+
     func setBenchmarkActive(_ active: Bool) {
         isBenchmarkActive = active
         if active {
@@ -629,6 +1075,12 @@ final class MetalInkCanvasUIView: UIView {
 
     func requestRedraw() {
         needsRender = true
+        if inputLoopMode == .uiUpdateLinkLowLatency {
+            if #available(iOS 18.0, *), let ctrl = uiUpdateLinkBox as? UIUpdateLinkController {
+                ctrl.requestUpdate()
+            }
+            return
+        }
         if displayLinkProxy?.isPaused == true {
             displayLinkProxy?.isPaused = false
         }
@@ -793,6 +1245,50 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    func position(in notebookID: String) -> NotebookPosition? {
+        guard notebookID == currentNotebookId, hasInitializedCamera, fitPageZoom > 0 else { return nil }
+        let usable = usableViewportRect()
+        let relativeZoom: CGFloat
+        if writingStripReservedBottomHeight > 0.5 {
+            let isAtFitPage = abs(camera.zoom - fitPageZoom) < max(0.02 * fitPageZoom, 0.015)
+            if isAtFitPage {
+                relativeZoom = 1.0
+            } else {
+                let baseUsable = usableViewportRect(excludingWritingStrip: true)
+                let baseFitPage = computeFitMetrics(for: baseUsable, viewportWidth: bounds.width).fitPage
+                let referenceFitZoom = baseFitPage > 0 ? baseFitPage : fitPageZoom
+                relativeZoom = camera.zoom / referenceFitZoom
+            }
+        } else {
+            relativeZoom = camera.zoom / fitPageZoom
+        }
+        return NotebookPosition(
+            pageID: currentPage.id,
+            pageCenter: screenToActivePage(CGPoint(x: usable.midX, y: usable.midY)),
+            relativeZoom: relativeZoom
+        )
+    }
+
+    private func restoreNotebookPosition() {
+        guard let position = store?.position(for: currentNotebookId),
+              position.pageID == currentPage.id, position.relativeZoom.isFinite,
+              position.pageCenter.x.isFinite, position.pageCenter.y.isFinite else {
+            applyPreferredFitMode(animated: false)
+            return
+        }
+        let usable = usableViewportRect()
+        let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
+        fitPageZoom = metrics.fitPage
+        fitWidthZoom = metrics.fitWidth
+        let zoom = min(max(position.relativeZoom * fitPageZoom, minAllowedZoom), maxAllowedZoom)
+        let origin = activePageLayout.docFrame.origin
+        let offset = CGPoint(
+            x: usable.midX - (origin.x + position.pageCenter.x) * zoom,
+            y: usable.midY - (origin.y + position.pageCenter.y) * zoom
+        )
+        animateOrApplyCamera(targetZoom: zoom, targetOffset: clampedOffsetRange(for: zoom).clamp(offset), animated: false)
+    }
+
     private func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
         if persistPreference {
             store?.setPreferredFitMode(.fitWidth)
@@ -838,28 +1334,39 @@ final class MetalInkCanvasUIView: UIView {
         max(fitPageZoom * CanvasCamera.maxZoom, fitWidthZoom * 3.5)
     }
 
+    func usableViewportRect(excludingWritingStrip: Bool) -> CGRect {
+        usableViewportRect(
+            size: nil,
+            safeArea: nil,
+            dockEdge: nil,
+            writingStripBottomInset: excludingWritingStrip ? 0 : writingStripReservedBottomHeight
+        )
+    }
+
     private func usableViewportRect(
         size: CGSize? = nil,
         safeArea: UIEdgeInsets? = nil,
-        dockEdge: DockEdge? = nil
+        dockEdge: DockEdge? = nil,
+        writingStripBottomInset: CGFloat? = nil
     ) -> CGRect {
         let viewSize = size ?? bounds.size
         let sa = safeArea ?? safeAreaInsets
         let edge = dockEdge ?? self.dockEdge
+        let stripBottom = max(writingStripBottomInset ?? self.writingStripReservedBottomHeight, 0)
         let deskMargin: CGFloat = 24
         let chromeInset = NotatorTokens.Layout.chromeInset
         let topPill = NotatorTokens.Layout.topPillHeight
         let dockHeight = NotatorTokens.Layout.penDockHeight
 
         var top = sa.top + chromeInset + topPill + 20
-        var bottom = max(sa.bottom + deskMargin, deskMargin)
+        var bottom = max(sa.bottom + deskMargin, deskMargin) + stripBottom
         var left = max(sa.left + deskMargin, deskMargin)
         var right = max(sa.right + deskMargin, deskMargin)
 
         let sideDockAllowance = chromeInset + dockHeight + 16
         switch edge {
         case .bottom:
-            bottom = sa.bottom + chromeInset + dockHeight + 20
+            bottom = sa.bottom + chromeInset + dockHeight + 20 + stripBottom
         case .top:
             top = sa.top + chromeInset + topPill + chromeInset + dockHeight + 20
         case .left:
@@ -952,6 +1459,9 @@ final class MetalInkCanvasUIView: UIView {
             rawCameraOffset = targetOffset
             store?.isZoomInteracting = false
             syncZoomToStore(quantizedOnly: false)
+            if hasInitializedCamera {
+                store?.rememberCanvasPosition()
+            }
             if bridge.lassoSelectedCount() > 0 {
                 notifyLassoBounds()
             }
@@ -963,13 +1473,14 @@ final class MetalInkCanvasUIView: UIView {
         lastLayoutSize = bounds.size
         lastSafeAreaInsets = safeAreaInsets
         lastDockEdge = dockEdge
+        lastWritingStripReservedBottomHeight = writingStripReservedBottomHeight
     }
 
     private func handleViewportGeometryChangedIfNeeded() {
         guard bounds.width > 10, bounds.height > 10 else { return }
 
         if !hasInitializedCamera {
-            applyPreferredFitMode(animated: false)
+            restoreNotebookPosition()
             hasInitializedCamera = true
             recordViewportGeometry()
             if straightedge.isVisible && !hasPositionedRulerOnce {
@@ -981,14 +1492,16 @@ final class MetalInkCanvasUIView: UIView {
 
         let geometryChanged = bounds.size != lastLayoutSize ||
             safeAreaInsets != lastSafeAreaInsets ||
-            dockEdge != lastDockEdge
+            dockEdge != lastDockEdge ||
+            abs(writingStripReservedBottomHeight - lastWritingStripReservedBottomHeight) > 0.5
         guard geometryChanged else { return }
         guard activeStylusTouch == nil && !isStrokeActive && !isPanning && !isPinching else { return }
 
         let oldUsable = usableViewportRect(
             size: lastLayoutSize.width > 10 ? lastLayoutSize : bounds.size,
             safeArea: lastSafeAreaInsets,
-            dockEdge: lastDockEdge
+            dockEdge: lastDockEdge,
+            writingStripBottomInset: lastWritingStripReservedBottomHeight
         )
         let oldFitPageZoom = fitPageZoom
         let oldFitWidthZoom = fitWidthZoom
@@ -1069,6 +1582,7 @@ final class MetalInkCanvasUIView: UIView {
         rawPinchZoom = camera.zoom
         rawCameraOffset = camera.offset
         syncZoomToStore(quantizedOnly: false)
+        Task { [weak store] in store?.rememberCanvasPosition() }
         if bridge.lassoSelectedCount() > 0 {
             notifyLassoBounds()
         }
@@ -1320,8 +1834,145 @@ final class MetalInkCanvasUIView: UIView {
         needsRender = true
     }
 
+    fileprivate func shouldPrefetchDrawableForUIUpdate() -> Bool {
+        needsRender || isUserInteracting || isBenchmarkActive || !dissolvingGroups.isEmpty || hoverState.isVisible
+    }
+
+    fileprivate func shouldStayAwakeForDisplayLoop() -> Bool {
+        needsRender || isUserInteracting || isBenchmarkActive || !dissolvingGroups.isEmpty || hoverState.isVisible
+    }
+
+    fileprivate func handleDisplayLoopEnteredIdle() {
+        renderer?.trimIdleMemory()
+    }
+
+    func recordUIUpdatePhaseInvocation(
+        _ phase: UIUpdateLinkInstalledPhase,
+        isPerformingLowLatencyPhases: Bool = false,
+        isImmediatePresentationExpected: Bool = false
+    ) {
+        guard !isBenchmarkActive, let latencyRecorder = pencilLatencyRecorder else { return }
+        latencyRecorder.recordUIUpdatePhaseInvocation(
+            phase,
+            isPerformingLowLatencyPhases: isPerformingLowLatencyPhases,
+            isImmediatePresentationExpected: isImmediatePresentationExpected
+        )
+    }
+
+    @available(iOS 18.0, *)
+    fileprivate func handleUIUpdatePhase(
+        info: UIUpdateInfo,
+        isLowLatencyPhase: Bool,
+        controller: UIUpdateLinkController
+    ) {
+        if !isBenchmarkActive, let latencyRecorder = pencilLatencyRecorder {
+            latencyRecorder.recordUIUpdatePhaseInvocation(
+                isLowLatencyPhase ? .afterLowLatencyEventDispatch : .afterEventDispatch,
+                isPerformingLowLatencyPhases: info.isPerformingLowLatencyPhases,
+                isImmediatePresentationExpected: info.isImmediatePresentationExpected
+            )
+        }
+
+        let now = CACurrentMediaTime()
+        let modelTime = info.modelTime
+        let estPresent = info.estimatedPresentationTime
+        let frameDur: CFTimeInterval = if estPresent > modelTime {
+            min(max(estPresent - modelTime, 1.0 / 120.0), 1.0 / 30.0)
+        } else {
+            1.0 / 120.0
+        }
+
+        if !isLowLatencyPhase {
+            let hasStylusActivity = !isBenchmarkActive && (activeStylusTouch != nil || isStrokeActive || hoverState.isVisible)
+            let hasWorkToRender = needsRender || isCameraPhysicsActive || !dissolvingGroups.isEmpty || isBenchmarkActive
+            // Only query `isLowLatencyEventDispatchConfirmed` when we have active stylus work and
+            // intend to defer rendering to `afterLowLatencyEventDispatch` (per UIUpdateInfo.h).
+            if hasWorkToRender && hasStylusActivity && !info.isPerformingLowLatencyPhases {
+                let lowLatencyConfirmed = info.isLowLatencyEventDispatchConfirmed
+                pencilLatencyRecorder?.recordUIUpdateLowLatencyConfirmedDecision(confirmed: lowLatencyConfirmed)
+                if lowLatencyConfirmed {
+                    controller.drawableFetcher.prefetchIfNeeded()
+                    return
+                }
+            }
+            guard hasWorkToRender else { return }
+            renderFromUIUpdateLink(
+                controller: controller,
+                info: info,
+                frameTimestamp: modelTime,
+                presentationTimestamp: estPresent,
+                frameDuration: frameDur,
+                now: now,
+                usedLowLatencyPhase: false
+            )
+        } else {
+            let hasWorkToRender = needsRender ||
+                (!controller.didRenderInCurrentUpdate && (isCameraPhysicsActive || !dissolvingGroups.isEmpty || isBenchmarkActive))
+            guard hasWorkToRender else { return }
+            renderFromUIUpdateLink(
+                controller: controller,
+                info: info,
+                frameTimestamp: modelTime,
+                presentationTimestamp: estPresent,
+                frameDuration: frameDur,
+                now: now,
+                usedLowLatencyPhase: true
+            )
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private func renderFromUIUpdateLink(
+        controller: UIUpdateLinkController,
+        info: UIUpdateInfo,
+        frameTimestamp: CFTimeInterval,
+        presentationTimestamp: CFTimeInterval,
+        frameDuration: CFTimeInterval,
+        now: CFTimeInterval,
+        usedLowLatencyPhase: Bool
+    ) {
+        // Bound main-thread drawable wait strictly before `completionDeadlineTime` (leaving 2ms encode headroom).
+        let remainingToDeadline = info.completionDeadlineTime - CACurrentMediaTime()
+        let maxWait = min(max(remainingToDeadline - 0.0020, 0.0005), 0.0035)
+        let fetch = controller.drawableFetcher.acquire(maxWaitSeconds: maxWait)
+
+        guard let drawable = fetch.drawable else {
+            // Preserve `pendingPencilLatencyBatch` so the next presented frame honestly includes
+            // the missed-frame delay, and count the timeout skip explicitly.
+            pencilLatencyRecorder?.recordDrawableTimeoutSkip()
+            needsRender = true
+            return
+        }
+
+        let expectedW = Int(metalLayer.drawableSize.width.rounded())
+        let expectedH = Int(metalLayer.drawableSize.height.rounded())
+        if expectedW > 0 && expectedH > 0 &&
+            (drawable.texture.width != expectedW || drawable.texture.height != expectedH)
+        {
+            needsRender = true
+            return
+        }
+
+        controller.didRenderInCurrentUpdate = true
+        stepFrameAndRender(
+            frameTimestamp: frameTimestamp,
+            presentationTimestamp: presentationTimestamp,
+            frameDuration: frameDuration,
+            now: now,
+            preacquiredDrawable: drawable,
+            preacquiredDrawableWaitUs: fetch.waitUs,
+            usedLowLatencyPhase: usedLowLatencyPhase,
+            immediatePresentationExpected: info.isImmediatePresentationExpected,
+            pause: {}
+        )
+    }
+
     #if !targetEnvironment(simulator)
     func handleMetalDisplayLink(_ link: CAMetalDisplayLink, update: CAMetalDisplayLink.Update) {
+        guard inputLoopMode == .metalDisplayLink else {
+            link.isPaused = true
+            return
+        }
         let now = CACurrentMediaTime()
         let presentationTs = update.targetPresentationTimestamp
         let frameDur = presentationTs > update.targetTimestamp
@@ -1339,6 +1990,10 @@ final class MetalInkCanvasUIView: UIView {
     }
     #else
     func handleSimulatorDisplayLink(_ link: CADisplayLink) {
+        guard inputLoopMode == .metalDisplayLink else {
+            link.isPaused = true
+            return
+        }
         let now = CACurrentMediaTime()
         let frameDur = link.targetTimestamp > link.timestamp
             ? (link.targetTimestamp - link.timestamp)
@@ -1361,6 +2016,9 @@ final class MetalInkCanvasUIView: UIView {
         frameDuration: CFTimeInterval,
         now: CFTimeInterval,
         preacquiredDrawable: CAMetalDrawable?,
+        preacquiredDrawableWaitUs: Double = 0,
+        usedLowLatencyPhase: Bool = false,
+        immediatePresentationExpected: Bool = false,
         pause: () -> Void
     ) {
         // Drive synthetic 240Hz->120Hz benchmark workload when active
@@ -1385,12 +2043,15 @@ final class MetalInkCanvasUIView: UIView {
             drawFrame(
                 now: now,
                 preacquiredDrawable: preacquiredDrawable,
-                benchmarkFrameId: benchmarkFrameId
+                preacquiredDrawableWaitUs: preacquiredDrawableWaitUs,
+                benchmarkFrameId: benchmarkFrameId,
+                usedLowLatencyPhase: usedLowLatencyPhase,
+                immediatePresentationExpected: immediatePresentationExpected
             )
         }
 
         // Pause immediately when completely idle -> 0% GPU/CPU usage!
-        let shouldStayAwake = needsRender || isUserInteracting || isBenchmarkActive || animatingDissolve || hoverState.isVisible
+        let shouldStayAwake = shouldStayAwakeForDisplayLoop()
         if !shouldStayAwake {
             pause()
             renderer?.trimIdleMemory()
@@ -1400,11 +2061,30 @@ final class MetalInkCanvasUIView: UIView {
     private func drawFrame(
         now: CFTimeInterval,
         preacquiredDrawable: CAMetalDrawable? = nil,
-        benchmarkFrameId: Int = -1
+        preacquiredDrawableWaitUs: Double = 0,
+        benchmarkFrameId: Int = -1,
+        usedLowLatencyPhase: Bool = false,
+        immediatePresentationExpected: Bool = false
     ) {
         guard let renderer else { return }
         let isDark = traitCollection.userInterfaceStyle == .dark
         let deskHex: UInt32 = isDark ? 0x141413 : 0xF2F0E8
+
+        var effectivePresentationFrameId = benchmarkFrameId
+        var recordedLatencySlotId: Int = -1
+        if !isBenchmarkActive, let latencyRecorder = pencilLatencyRecorder, pendingPencilLatencyBatch.hasInput {
+            let batch = pendingPencilLatencyBatch
+            pendingPencilLatencyBatch.reset()
+            recordedLatencySlotId = latencyRecorder.beginFrame(
+                batch: batch,
+                renderStartTime: now,
+                usedLowLatencyPhase: usedLowLatencyPhase,
+                immediatePresentationExpected: immediatePresentationExpected
+            )
+            if recordedLatencySlotId >= 0 {
+                effectivePresentationFrameId = recordedLatencySlotId
+            }
+        }
 
         let state = MetalInkRenderer.FrameState(
             page: currentPage,
@@ -1423,13 +2103,22 @@ final class MetalInkCanvasUIView: UIView {
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
             allowTilePrefetch: !isStrokeActive && !isPinching,
-            benchmarkFrameId: benchmarkFrameId
+            benchmarkFrameId: effectivePresentationFrameId
         )
-        let metrics = renderer.render(
+        var metrics = renderer.render(
             into: metalLayer,
             preacquiredDrawable: preacquiredDrawable,
             state: state
         )
+        if writingStripTargetPageRect != nil {
+            syncWritingStripTargetOverlayFrame()
+        }
+        if preacquiredDrawable != nil && preacquiredDrawableWaitUs > 0 {
+            metrics.nextDrawableWaitUs = preacquiredDrawableWaitUs
+        }
+        if recordedLatencySlotId >= 0 {
+            pencilLatencyRecorder?.recordFrameSubmitted(slotId: recordedLatencySlotId, submitTime: CACurrentMediaTime())
+        }
         if benchmarkFrameId >= 0 {
             benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
         }
@@ -1478,6 +2167,9 @@ final class MetalInkCanvasUIView: UIView {
         // Single finger tap wakes auto-faded floating chrome (or clears lasso)
         singleFingerWakeTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         singleFingerWakeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        // A finger tap can also be an ink dot. Let the canvas finish that stroke.
+        singleFingerWakeTap.cancelsTouchesInView = false
+        singleFingerWakeTap.delaysTouchesEnded = false
         singleFingerWakeTap.numberOfTouchesRequired = 1
         singleFingerWakeTap.numberOfTapsRequired = 1
         singleFingerWakeTap.delegate = self
@@ -1786,6 +2478,7 @@ final class MetalInkCanvasUIView: UIView {
                 } else {
                     rawCameraOffset = camera.offset
                     syncActivePageForViewportCenter()
+                    store?.rememberCanvasPosition()
                     requestRedraw()
                 }
             } else {
@@ -1982,12 +2675,18 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handleTwoFingerTap() {
+        if let active = activeStylusTouch, active.type == .direct, lassoDragMode == .none {
+            finishActiveStroke(cancelled: true, touch: active, event: nil)
+        }
         guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         selectionFeedback.selectionChanged()
         store?.performUndo(showWhisperIfHidden: true)
     }
 
     @objc private func handleThreeFingerTap() {
+        if let active = activeStylusTouch, active.type == .direct, lassoDragMode == .none {
+            finishActiveStroke(cancelled: true, touch: active, event: nil)
+        }
         guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         selectionFeedback.selectionChanged()
         store?.performRedo(showWhisperIfHidden: true)
@@ -1995,6 +2694,10 @@ final class MetalInkCanvasUIView: UIView {
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
         guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
+        if didStartFingerStrokeForCurrentTap {
+            didStartFingerStrokeForCurrentTap = false
+            return
+        }
         if bridge.lassoSelectedCount() > 0 {
             let tapPt = recognizer.location(in: self)
             if hitTestLassoHandle(viewPoint: tapPt) == .none {
@@ -2002,6 +2705,7 @@ final class MetalInkCanvasUIView: UIView {
                 store?.lassoSelectedCount = 0
                 store?.lassoSelectionScreenRect = nil
                 requestRedraw()
+                store?.notifyWritingStripContentChanged()
             }
         }
         store?.wakeChromeFromTap()
@@ -2258,6 +2962,7 @@ final class MetalInkCanvasUIView: UIView {
         }
 
         invalidateDirtyRect(dirty, pageId: currentPage.id)
+        store?.notifyWritingStripContentChanged()
         notifyLassoBounds()
     }
 
@@ -2295,7 +3000,18 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
 
-        guard activeStylusTouch == nil else { return }
+        // If a second direct finger lands during a finger stroke, cancel the transient stroke
+        // so 2-finger pan/pinch/undo and 3-finger redo work without leaving stray ink dots.
+        if let active = activeStylusTouch,
+           active.type == .direct,
+           lassoDragMode == .none,
+           touches.contains(where: { $0 !== active && $0.type == .direct && !rulerTouches.contains($0) })
+        {
+            finishActiveStroke(cancelled: true, touch: active, event: nil)
+            return
+        }
+
+        guard activeStylusTouch == nil, !(store?.isWritingStripStrokeActive ?? false) else { return }
 
         // 2. Lasso transform handles / selection drag (accepts Pencil OR direct finger tapping selection/handles)
         if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {
@@ -2319,8 +3035,34 @@ final class MetalInkCanvasUIView: UIView {
         }
 
         // 3. Strict palm rejection: ignore direct palm touches when Pencil is active or finger drawing is off
+        didStartFingerStrokeForCurrentTap = false
         guard let touch = touches.first(where: { acceptsDrawingTouch($0) && !rulerTouches.contains($0) }) else {
             return
+        }
+
+        // Ignore simultaneous multi-finger touches so 2-finger Undo / pan / pinch and 3-finger Redo
+        // never start a stray finger stroke.
+        if touch.type == .direct {
+            let activeDirectCount = (event?.allTouches ?? touches).filter {
+                $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled && !rulerTouches.contains($0)
+            }.count
+            if activeDirectCount >= 2 {
+                return
+            }
+        }
+
+        // When drawing with finger, tapping while a popover or squeeze palette is open should
+        // dismiss it cleanly rather than dropping an accidental ink dot onto the page.
+        if touch.type == .direct,
+           let store,
+           store.activePopover != .none || store.isSqueezePaletteVisible
+        {
+            store.dismissPopoverIfNeeded()
+            store.isSqueezePaletteVisible = false
+            return
+        }
+        if touch.type == .direct {
+            didStartFingerStrokeForCurrentTap = true
         }
 
         // If a Pencil stroke begins, ensure finger pan/pinch gestures don't interfere
@@ -2363,6 +3105,7 @@ final class MetalInkCanvasUIView: UIView {
             activeRulerSnapEdge = .none
         }
 
+        let wasDisplayLoopIdleBeforeTouch = isDisplayLoopIdle
         activeStylusTouch = touch
         lassoDragMode = .none
         hoverState.isVisible = false
@@ -2385,8 +3128,9 @@ final class MetalInkCanvasUIView: UIView {
         setStrokeActive(true)
         syncBrushToCore()
 
+        let coalescedBegan = event?.coalescedTouches(for: touch)
         let res: NotatorStrokeUpdateResult
-        if let coalesced = event?.coalescedTouches(for: touch), coalesced.count > 1 {
+        if let coalesced = coalescedBegan, coalesced.count > 1 {
             _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false))
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
@@ -2396,6 +3140,27 @@ final class MetalInkCanvasUIView: UIView {
         } else {
             let sample = makeInputSample(from: touch, isPredicted: false)
             res = bridge.strokeBegin(sample)
+        }
+        if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
+            if touch.type == .pencil {
+                pencilStrokeSessionCounter &+= 1
+                let nowTs = activeStrokeStartTime
+                let idleGap = lastPencilStrokeEndTime == 0 || (nowTs - lastPencilStrokeEndTime) >= 0.25
+                let isFirstContactAfterIdle = wasDisplayLoopIdleBeforeTouch || idleGap
+                let lastSaveTs = store?.lastPageSaveCompletedTime ?? 0
+                let isAfterSave = isFirstContactAfterIdle &&
+                    lastSaveTs > 0 &&
+                    lastSaveTs >= lastPencilStrokeEndTime &&
+                    (nowTs - lastSaveTs) < 3.0
+                recordPencilLatencyTimestamps(
+                    touch: touch,
+                    coalesced: coalescedBegan,
+                    isFirstContactAfterIdle: isFirstContactAfterIdle,
+                    isFirstContactAfterSave: isAfterSave
+                )
+            } else {
+                latencyRecorder.recordExcludedNonPencilTouch()
+            }
         }
         handleStrokeUpdate(res, viewPoint: viewPt)
         scheduleHoldToSnapCheck()
@@ -2424,7 +3189,8 @@ final class MetalInkCanvasUIView: UIView {
 
         // Capture full 240Hz coalesced samples (reusing pre-allocated scratch buffer -> 0 heap allocs)
         coalescedScratch.removeAll(keepingCapacity: true)
-        if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
+        let coalescedMoved = event?.coalescedTouches(for: touch)
+        if let coalesced = coalescedMoved, !coalesced.isEmpty {
             for cTouch in coalesced {
                 coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
             }
@@ -2432,6 +3198,18 @@ final class MetalInkCanvasUIView: UIView {
             coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
         let res = bridge.strokeAppend(coalescedScratch)
+        if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
+            if touch.type == .pencil {
+                recordPencilLatencyTimestamps(
+                    touch: touch,
+                    coalesced: coalescedMoved,
+                    isFirstContactAfterIdle: false,
+                    isFirstContactAfterSave: false
+                )
+            } else {
+                latencyRecorder.recordExcludedNonPencilTouch()
+            }
+        }
 
         // Capture ephemeral predicted touches for zero-lag tail overlay
         predictedScratch.removeAll(keepingCapacity: true)
@@ -2481,8 +3259,13 @@ final class MetalInkCanvasUIView: UIView {
         let res = bridge.updateEstimatedSamples(estimatedScratch)
         if res.committed_changed != 0 && !res.dirty_rect.isEmpty {
             handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
+            if activeStylusTouch == nil {
+                store?.scheduleDebouncedPageSave()
+            }
+            store?.notifyWritingStripContentChanged()
         } else if res.active_changed != 0 {
             requestRedraw()
+            store?.notifyWritingStripContentChanged()
         }
     }
 
@@ -2552,30 +3335,52 @@ final class MetalInkCanvasUIView: UIView {
         if lassoDragMode != .none {
             lassoDragMode = .none
             activeRulerSnapEdge = .none
-            _ = bridge.lassoCommitTransform()
-            store?.scheduleDebouncedPageSave()
-            invalidateAllTiles(pageId: currentPage.id)
-            store?.refreshUndoRedoState()
+            let committed = bridge.lassoCommitTransform()
+            if committed {
+                store?.scheduleDebouncedPageSave()
+                store?.refreshUndoRedoState()
+            } else {
+                store?.resumePendingPageSaveIfNeeded()
+            }
+            requestRedraw()
+            store?.notifyWritingStripContentChanged()
             notifyLassoBounds()
             return
         }
 
         if cancelled {
+            pendingPencilLatencyBatch.reset()
             activeRulerSnapEdge = .none
             let dirty = bridge.strokeCancel()
             setStrokeActive(false)
             invalidateDirtyRect(dirty, pageId: currentPage.id)
+            store?.notifyWritingStripContentChanged()
+            store?.resumePendingPageSaveIfNeeded()
             scribbleSnapshotVertices.removeAll(keepingCapacity: true)
             return
         }
 
-        // Flush final coalesced tail sample before committing (while ruler snap lock is still active)
-        if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
-            coalescedScratch.removeAll(keepingCapacity: true)
+        // Flush final real touch sample(s) before committing (while ruler snap lock is still active)
+        let coalescedEnded = event?.coalescedTouches(for: touch)
+        coalescedScratch.removeAll(keepingCapacity: true)
+        if let coalesced = coalescedEnded, !coalesced.isEmpty {
             for cTouch in coalesced {
                 coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
             }
-            _ = bridge.strokeAppend(coalescedScratch)
+        } else {
+            coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
+        }
+        _ = bridge.strokeAppend(coalescedScratch)
+        if pencilLatencyRecorder != nil && !isBenchmarkActive && touch.type == .pencil {
+            recordPencilLatencyTimestamps(
+                touch: touch,
+                coalesced: (coalescedEnded?.isEmpty == false) ? coalescedEnded : nil,
+                isFirstContactAfterIdle: false,
+                isFirstContactAfterSave: false
+            )
+        }
+        if touch.type == .pencil {
+            lastPencilStrokeEndTime = CACurrentMediaTime()
         }
         activeRulerSnapEdge = .none
 
@@ -2601,7 +3406,9 @@ final class MetalInkCanvasUIView: UIView {
             store?.scheduleDebouncedPageSave()
         } else {
             requestRedraw()
+            store?.resumePendingPageSaveIfNeeded()
         }
+        store?.notifyWritingStripContentChanged()
 
         store?.refreshUndoRedoState()
 
@@ -2612,11 +3419,43 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    private func recordPencilLatencyTimestamps(
+        touch: UITouch,
+        coalesced: [UITouch]?,
+        isFirstContactAfterIdle: Bool,
+        isFirstContactAfterSave: Bool
+    ) {
+        var earliest = touch.timestamp
+        var latest = touch.timestamp
+        var count = 1
+        if let coalesced, !coalesced.isEmpty {
+            earliest = coalesced[0].timestamp
+            latest = coalesced[0].timestamp
+            count = coalesced.count
+            for idx in 1..<coalesced.count {
+                let ts = coalesced[idx].timestamp
+                if ts < earliest { earliest = ts }
+                if ts > latest { latest = ts }
+            }
+        }
+        pendingPencilLatencyBatch.accumulate(
+            earliestTimestamp: earliest,
+            latestTimestamp: latest,
+            strokeSessionId: pencilStrokeSessionCounter,
+            isFirstContactAfterIdle: isFirstContactAfterIdle,
+            isFirstContactAfterSave: isFirstContactAfterSave,
+            sampleCount: count
+        )
+    }
+
     private func handleStrokeUpdate(_ res: NotatorStrokeUpdateResult, viewPoint: CGPoint) {
         if res.committed_changed != 0 {
             invalidateDirtyRect(res.dirty_rect, pageId: currentPage.id)
         } else {
             requestRedraw()
+        }
+        if store?.isWritingStripVisible == true {
+            store?.notifyWritingStripContentChanged()
         }
 
         // Distraction-free auto-fade trigger: near top/bottom chrome or sustained > 1.2s.
@@ -2704,36 +3543,11 @@ final class MetalInkCanvasUIView: UIView {
             viewPt = straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
         }
         let pagePt = screenToActivePage(viewPt)
-
-        let normalizedForce: Float
-        if touch.maximumPossibleForce > 0.001 {
-            normalizedForce = Float(touch.force / touch.maximumPossibleForce)
-        } else {
-            normalizedForce = 0.5
-        }
-
-        let azimuthVec = touch.azimuthUnitVector(in: self)
-        let roll: Float
-        if #available(iOS 17.5, *) {
-            roll = Float(touch.rollAngle)
-        } else {
-            roll = 0
-        }
-
-        let estId: UInt64 = touch.estimationUpdateIndex?.uint64Value ?? 0
-
-        return NotatorInputSample(
-            x: Float(pagePt.x),
-            y: Float(pagePt.y),
-            timestamp: touch.timestamp,
-            force: normalizedForce,
-            altitude: Float(touch.altitudeAngle),
-            azimuth_x: Float(azimuthVec.dx),
-            azimuth_y: Float(azimuthVec.dy),
-            roll_angle: roll,
-            estimation_id: estId,
-            is_predicted: isPredicted ? 1 : 0,
-            _pad: (0, 0, 0, 0, 0, 0, 0)
+        return NotatorTouchInput.makeSample(
+            from: touch,
+            in: self,
+            pagePoint: pagePt,
+            isPredicted: isPredicted
         )
     }
 }
@@ -2788,10 +3602,12 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
 
 extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        let action = UIPencilInteraction.preferredTapAction
-        guard action != .ignore else { return }
-        selectionFeedback.selectionChanged()
-        store?.toggleToolAndEraser()
+        performPencilAction(UIPencilInteraction.preferredTapAction, location: nil)
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        performPencilAction(UIPencilInteraction.preferredTapAction, location: tap.hoverPose?.location)
     }
 
     @available(iOS 17.5, *)
@@ -2800,18 +3616,42 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
         didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze
     ) {
         guard squeeze.phase == .ended else { return }
-        let action = UIPencilInteraction.preferredSqueezeAction
-        guard action != .ignore else { return }
-        lightImpact.impactOccurred(intensity: 0.8)
-        let location: CGPoint
-        if let hoverPose = squeeze.hoverPose {
-            location = hoverPose.location
-        } else if hoverState.isVisible {
-            location = hoverState.viewPosition
+        performPencilAction(UIPencilInteraction.preferredSqueezeAction, location: squeeze.hoverPose?.location)
+    }
+
+    func performPencilAction(_ action: UIPencilPreferredAction, location: CGPoint?) {
+        guard let store, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
+        let hoverAnchor = hoverState.isVisible
+            ? hoverState.viewPosition
+            : (store.writingStripHoverLocation(in: self) ?? CGPoint(x: bounds.midX, y: bounds.midY))
+        if #available(iOS 17.5, *), action == .showContextualPalette {
+            store.toggleSqueezePalette(at: location ?? hoverAnchor)
         } else {
-            location = CGPoint(x: bounds.midX, y: bounds.midY)
+            switch action {
+            case .switchEraser:
+                store.isSqueezePaletteVisible = false
+                if store.toolSettings.activeTool == .eraser {
+                    store.selectTool(store.previousTool == .eraser ? .pen : store.previousTool)
+                } else {
+                    store.selectTool(.eraser)
+                }
+            case .switchPrevious:
+                store.isSqueezePaletteVisible = false
+                store.selectTool(store.previousTool)
+            case .showColorPalette:
+                store.togglePencilPopover(.colorPalette(slotIndex: min(max(store.toolSettings.selectedQuickColorSlot, 0), 2)))
+            case .showInkAttributes:
+                let tool = store.toolSettings.activeTool
+                if tool == .lasso {
+                    store.toggleSqueezePalette(at: location ?? hoverAnchor)
+                } else {
+                    store.togglePencilPopover(.toolSettings(tool))
+                }
+            default:
+                return
+            }
         }
-        store?.toggleSqueezePalette(at: location)
+        selectionFeedback.selectionChanged()
     }
 }
 
@@ -2822,14 +3662,37 @@ struct InkCanvasRepresentable: UIViewRepresentable {
     let page: PageSummary
     let toolSettings: ToolSettings
     let dockEdge: DockEdge
+    let writingStripReservedBottomHeight: CGFloat
     let canvasRevision: Int
+
+    init(
+        store: NotatorStore,
+        page: PageSummary,
+        toolSettings: ToolSettings,
+        dockEdge: DockEdge,
+        writingStripReservedBottomHeight: CGFloat = 0,
+        canvasRevision: Int
+    ) {
+        self.store = store
+        self.page = page
+        self.toolSettings = toolSettings
+        self.dockEdge = dockEdge
+        self.writingStripReservedBottomHeight = writingStripReservedBottomHeight
+        self.canvasRevision = canvasRevision
+    }
 
     func makeUIView(context: Context) -> MetalInkCanvasUIView {
         let view = MetalInkCanvasUIView(store: store, page: page)
+        view.isSwappedOnInputModeChange = true
         view.dockEdge = dockEdge
+        view.writingStripReservedBottomHeight = writingStripReservedBottomHeight
         store.attachCanvasView(view)
         context.coordinator.lastRevision = canvasRevision
         return view
+    }
+
+    static func dismantleUIView(_ uiView: MetalInkCanvasUIView, coordinator: Coordinator) {
+        uiView.tearDownInputLoops()
     }
 
     func updateUIView(_ uiView: MetalInkCanvasUIView, context: Context) {
@@ -2840,6 +3703,9 @@ struct InkCanvasRepresentable: UIViewRepresentable {
         }
         if uiView.dockEdge != dockEdge {
             uiView.dockEdge = dockEdge
+        }
+        if abs(uiView.writingStripReservedBottomHeight - writingStripReservedBottomHeight) > 0.5 {
+            uiView.writingStripReservedBottomHeight = writingStripReservedBottomHeight
         }
         if canvasRevision != context.coordinator.lastRevision {
             context.coordinator.lastRevision = canvasRevision

@@ -6,17 +6,30 @@ import UniformTypeIdentifiers
 /// `InkCanvasRepresentable.updateUIView`.
 private struct IsolatedInkCanvasHost: View {
     let store: NotatorStore
+    let writingStripReservedBottomHeight: CGFloat
+    @State private var hostToken = UUID()
 
     var body: some View {
         if let page = store.activePage {
-            InkCanvasRepresentable(
-                store: store,
-                page: page,
-                toolSettings: store.toolSettings,
-                dockEdge: store.dockEdge,
-                canvasRevision: store.canvasRevision
-            )
+            ZStack {
+                InkCanvasRepresentable(
+                    store: store,
+                    page: page,
+                    toolSettings: store.toolSettings,
+                    dockEdge: store.dockEdge,
+                    writingStripReservedBottomHeight: writingStripReservedBottomHeight,
+                    canvasRevision: store.canvasRevision
+                )
+                .id(store.canvasInputLoopIdentity)
+                .ignoresSafeArea()
+            }
             .ignoresSafeArea()
+            .onAppear {
+                store.registerCanvasHost(hostToken)
+            }
+            .onDisappear {
+                store.unregisterCanvasHost(hostToken)
+            }
         } else {
             NotatorTokens.surfaceDesk
                 .ignoresSafeArea()
@@ -46,12 +59,20 @@ struct EditorCanvasScreen: View {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
-    private var bottomFloatingPillOffset: CGFloat {
+    private func writingStripReservedHeight(for containerSize: CGSize) -> CGFloat {
+        WritingStripState.reservedBottomHeight(
+            for: containerSize,
+            isVisible: store.isWritingStripVisible && store.activePage != nil
+        )
+    }
+
+    private func bottomFloatingPillOffset(for containerSize: CGSize) -> CGFloat {
         let inset = NotatorTokens.Layout.chromeInset
+        let stripOffset = writingStripReservedHeight(for: containerSize)
         if store.dockEdge == .bottom {
-            return inset + NotatorTokens.Layout.penDockHeight + 12
+            return inset + NotatorTokens.Layout.penDockHeight + 12 + stripOffset
         }
-        return inset + 8
+        return inset + 8 + stripOffset
     }
 
     private var chromeOpacity: Double {
@@ -62,9 +83,14 @@ struct EditorCanvasScreen: View {
 
     var body: some View {
         GeometryReader { geo in
+            let stripReserved = writingStripReservedHeight(for: geo.size)
+            let bottomPillOffset = bottomFloatingPillOffset(for: geo.size)
             ZStack {
                 // 1. Edge-to-edge 120Hz Metal paper canvas (isolated from chrome state)
-                IsolatedInkCanvasHost(store: store)
+                IsolatedInkCanvasHost(
+                    store: store,
+                    writingStripReservedBottomHeight: stripReserved
+                )
 
                 // 2. Lasso Selection floating action pill (46pt height, 44x44pt buttons + inline recolor strip)
                 if store.lassoSelectedCount > 0, let selRect = store.lassoSelectionScreenRect {
@@ -72,7 +98,7 @@ struct EditorCanvasScreen: View {
                         ? min(192, max(geo.size.width * 0.5 - 12, 110))
                         : min(150, max(geo.size.width * 0.5 - 12, 110))
                     let minY: CGFloat = isLassoRecolorExpanded ? 116 : 86
-                    let maxY: CGFloat = max(minY, geo.size.height - bottomFloatingPillOffset - 40)
+                    let maxY: CGFloat = max(minY, geo.size.height - bottomPillOffset - 40)
                     let desiredY = selRect.minY - (isLassoRecolorExpanded ? 14 : 38)
                     lassoActionPill(containerWidth: geo.size.width)
                         .position(
@@ -113,7 +139,7 @@ struct EditorCanvasScreen: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(NotatorPressButtonStyle())
-                        .padding(.bottom, bottomFloatingPillOffset)
+                        .padding(.bottom, bottomPillOffset)
                         .accessibilityLabel("Paste Copied Strokes")
                     }
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
@@ -145,7 +171,7 @@ struct EditorCanvasScreen: View {
                         }
                         .opacity(Double(min(max(clamped * 1.15, 0.15), 1.0)))
                         .scaleEffect(reduceMotion ? 1.0 : (0.94 + 0.06 * clamped))
-                        .padding(.bottom, bottomFloatingPillOffset)
+                        .padding(.bottom, bottomPillOffset)
                     }
                     .allowsHitTesting(false)
                     .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: armed)
@@ -169,12 +195,26 @@ struct EditorCanvasScreen: View {
                 ZStack(alignment: store.dockEdge.alignment) {
                     Color.clear.allowsHitTesting(false)
                     FloatingPenDock(store: store, containerSize: geo.size)
-                        .padding(dockEdgePadding)
+                        .padding(dockEdgePadding(for: geo.size))
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
+                .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
+
+                // 4b. Optional Magnified Handwriting Strip (anchored bottom; keeps full page visible above)
+                if store.isWritingStripVisible, store.activePage != nil {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        WritingStripPanelView(store: store, containerSize: geo.size)
+                    }
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity)
+                    )
+                }
 
                 // 5. Focus Mode subtle restore pill in top-right corner when fully hidden
                 if store.focusMode {
@@ -239,6 +279,62 @@ struct EditorCanvasScreen: View {
                             .buttonStyle(NotatorPressButtonStyle())
                         }
                         .padding(.horizontal, 16)
+                        .frame(height: 44)
+                        .solidPopoverSurface(cornerRadius: 22)
+                        .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
+
+                // 7a. Opt-In Physical Pencil Latency Recording Pill (non-blocking)
+                if store.isPencilLatencyRecording || store.isPencilLatencyFinalizing {
+                    VStack {
+                        HStack(spacing: 10) {
+                            if store.isPencilLatencyFinalizing {
+                                ProgressView()
+                                    .tint(NotatorTokens.accentPrimary)
+                                Text("Finalizing latency…")
+                                    .font(NotatorTokens.Typography.numericReadout)
+                                    .foregroundStyle(NotatorTokens.inkPrimary)
+                            } else {
+                                Circle()
+                                    .fill(NotatorTokens.accentPrimary)
+                                    .frame(width: 8, height: 8)
+                                Text(
+                                    CanvasInputLoopMode.isPhysicalHardware
+                                        ? "Pencil Latency · \(store.inputLoopMode.shortName)"
+                                        : "Pencil Latency · Sim (N/A)"
+                                )
+                                .font(NotatorTokens.Typography.numericReadout)
+                                .foregroundStyle(NotatorTokens.inkPrimary)
+
+                                Button {
+                                    store.stopPencilLatencyRecording()
+                                } label: {
+                                    Text("Finish")
+                                        .font(NotatorTokens.Typography.sectionLabel)
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(NotatorTokens.accentPrimary))
+                                }
+                                .buttonStyle(NotatorPressButtonStyle())
+
+                                Button {
+                                    store.cancelPencilLatencyRecording()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(NotatorTokens.inkSecondary)
+                                        .frame(width: 28, height: 28)
+                                        .background(Circle().fill(NotatorTokens.surfaceControl))
+                                }
+                                .buttonStyle(NotatorPressButtonStyle())
+                                .accessibilityLabel("Cancel Pencil Latency Recording")
+                            }
+                        }
+                        .padding(.horizontal, 14)
                         .frame(height: 44)
                         .solidPopoverSurface(cornerRadius: 22)
                         .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
@@ -316,6 +412,7 @@ struct EditorCanvasScreen: View {
                 }
             }
             .coordinateSpace(name: "NotatorChrome")
+            .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
             .onChange(of: store.currentRelativeZoom) { _, newZoom in
                 updateZoomPillVisibility(relativeZoom: newZoom, interacting: store.isZoomInteracting)
             }
@@ -381,13 +478,40 @@ struct EditorCanvasScreen: View {
             )
             .presentationDetents([.large])
         }
+        .sheet(item: $store.latestPencilLatencyReport) { report in
+            PencilLatencyResultsSheet(
+                report: report,
+                currentInputMode: store.inputLoopMode,
+                onToggleInputMode: { nextMode in
+                    guard store.latestPencilLatencyReport?.id == report.id else { return }
+                    store.latestPencilLatencyReport = nil
+                    store.switchInputLoopModeAndStartPencilLatencyRecording(to: nextMode)
+                },
+                onRecordAgain: {
+                    guard store.latestPencilLatencyReport?.id == report.id else { return }
+                    store.latestPencilLatencyReport = nil
+                    store.startPencilLatencyRecording()
+                },
+                onDismiss: {
+                    guard store.latestPencilLatencyReport?.id == report.id else { return }
+                    store.latestPencilLatencyReport = nil
+                }
+            )
+            .presentationDetents([.large])
+        }
     }
 
-    private var dockEdgePadding: EdgeInsets {
+    private func dockEdgePadding(for containerSize: CGSize) -> EdgeInsets {
         let inset = NotatorTokens.Layout.chromeInset
+        let stripReserved = writingStripReservedHeight(for: containerSize)
         switch store.dockEdge {
         case .bottom:
-            return EdgeInsets(top: 0, leading: inset, bottom: inset, trailing: inset)
+            return EdgeInsets(
+                top: 0,
+                leading: inset,
+                bottom: inset + stripReserved,
+                trailing: inset
+            )
         case .top:
             return EdgeInsets(
                 top: NotatorTokens.Layout.topPillHeight + inset * 2,
@@ -396,9 +520,9 @@ struct EditorCanvasScreen: View {
                 trailing: inset
             )
         case .left:
-            return EdgeInsets(top: inset, leading: inset, bottom: inset, trailing: 0)
+            return EdgeInsets(top: inset, leading: inset, bottom: inset + stripReserved, trailing: 0)
         case .right:
-            return EdgeInsets(top: inset, leading: 0, bottom: inset, trailing: inset)
+            return EdgeInsets(top: inset, leading: 0, bottom: inset + stripReserved, trailing: inset)
         }
     }
 
@@ -486,10 +610,7 @@ struct EditorCanvasScreen: View {
                 // Clear
                 Button {
                     isLassoRecolorExpanded = false
-                    store.bridge.lassoClear()
-                    store.lassoSelectedCount = 0
-                    store.lassoSelectionScreenRect = nil
-                    store.canvasRevision &+= 1
+                    store.clearLassoSelection()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .medium))

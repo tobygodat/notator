@@ -74,6 +74,7 @@ case "$(uname -s)" in
                     -derivedDataPath "$DERIVED_DIR" \
                     ARCHS="$HOST_ARCH" \
                     ONLY_ACTIVE_ARCH=YES \
+                    ENABLE_CODE_COVERAGE=NO \
                     build
 
                 PRODUCTS_DIR="$DERIVED_DIR/Build/Products/$CONFIG_CAP-iphonesimulator"

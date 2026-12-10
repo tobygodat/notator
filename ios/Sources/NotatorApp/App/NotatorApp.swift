@@ -12,6 +12,7 @@ public struct NotatorApplication: App {
             RootWorkspaceView(store: store)
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase != .active {
+                        store.saveWorkspacePreferences()
                         store.flushPendingPageSave(force: true)
                     }
                 }

@@ -116,8 +116,31 @@ impl CatmullRomSegment {
     }
 }
 
+/// Folds a stationary sample (within `CLEAN_MIN_DIST_PT` of the initial touchdown anchor) into
+/// `anchor` by preserving peak force and deepest tilt (minimum altitude) while keeping `(x, y)`
+/// anchored at the touchdown point. Returns `true` if any attribute changed.
+#[inline]
+pub(crate) fn fold_stationary_point(anchor: &mut StrokePoint, sample: StrokePoint) -> bool {
+    let mut changed = false;
+    if sample.force > anchor.force {
+        anchor.force = sample.force;
+        anchor.azimuth_x = sample.azimuth_x;
+        anchor.azimuth_y = sample.azimuth_y;
+        anchor.roll_angle = sample.roll_angle;
+        changed = true;
+    }
+    if sample.altitude < anchor.altitude {
+        anchor.altitude = sample.altitude;
+        changed = true;
+    }
+    changed
+}
+
 /// Forward-only control point deduplication: appends any points in `raw_points[start_raw_idx..]`
 /// that are at least `CLEAN_MIN_DIST_PT` away from `clean.last()`.
+/// While the stroke is still a stationary dot (`clean.len() == 1`), folds peak pressure/tilt
+/// dynamics into `clean[0]` so stationary dots respond consistently in both incremental and
+/// committed rendering.
 /// Because this never looks ahead, incremental and full deduplication are bit-for-bit identical.
 pub fn dedup_control_points_incremental(
     raw_points: &[StrokePoint],
@@ -146,6 +169,8 @@ pub fn dedup_control_points_incremental(
             clean.push(p);
             clean_raw_indices.push(idx);
             added += 1;
+        } else if clean.len() == 1 {
+            fold_stationary_point(&mut clean[0], p);
         }
         idx += 1;
     }
