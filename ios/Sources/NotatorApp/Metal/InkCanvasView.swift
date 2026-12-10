@@ -2596,7 +2596,7 @@ final class MetalInkCanvasUIView: UIView {
 
         // Rebase simultaneous pan gesture if 1 finger remains down -> zero teleport
         panGesture.setTranslation(.zero, in: self)
-        lastPanTouchCount = panGesture.numberOfTouches
+        lastPanTouchCount = keepPanningIfSingleFinger ? 0 : panGesture.numberOfTouches
         rawCameraOffset = camera.offset
 
         var targetZoom = min(max(rawPinchZoom, minAllowedZoom), maxAllowedZoom)
@@ -2718,7 +2718,7 @@ final class MetalInkCanvasUIView: UIView {
             }
 
             // Rebase baseline whenever finger count changes mid-gesture -> zero finger-lift teleport!
-            if touchCount != lastPanTouchCount {
+            if touchCount != lastPanTouchCount || isPinching {
                 let wasPinching = isAnyPinching
                 isPanFallbackPinching = false
                 recognizer.setTranslation(.zero, in: self)
