@@ -317,10 +317,16 @@ final class PDFRendererRegressionTests: XCTestCase {
 
         fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .warmCharcoalDark))
         _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (340, 200)], tStart: 4.0, commit: false)
-        _ = fixture.renderer.renderOffscreen(
-            into: liveTex,
-            state: makeFrameState(page: darkPage, bridge: fixture.bridge, isDarkAppearance: true, toolSettings: hlSettings)
-        )
+        var liveFrame = makeFrameState(page: darkPage, bridge: fixture.bridge,
+                                       isDarkAppearance: true, toolSettings: hlSettings)
+        liveFrame.benchmarkFrameId = 0
+        fixture.renderer.onFrameGPUCompleted = { _, _ in }
+        _ = fixture.renderer.renderOffscreen(into: liveTex, state: liveFrame)
+        let repeated = fixture.renderer.renderOffscreen(into: liveTex, state: liveFrame)
+        var markerBytes = 0
+        fixture.bridge.withActiveVertices { markerBytes = $0.count * MemoryLayout<NotatorInkVertex>.stride }
+        XCTAssertGreaterThan(markerBytes, 0)
+        XCTAssertEqual(repeated.vertexUploadBytes, markerBytes)
         let liveDarkPaper = readPixel(liveTex, x: 130, y: 200)
         let liveIvory = readPixel(liveTex, x: 220, y: 200)
 
@@ -559,6 +565,35 @@ final class PDFRendererRegressionTests: XCTestCase {
         _ = fixture.renderer.renderOffscreen(into: target, state: frame)
         XCTAssertLessThan(readPixel(target, x: 240, y: 54).b, 140)
         print("Annotated PDF repeated-frame redraws = \(repeated.dirtyTileCount)")
+        XCTAssertEqual(repeated.dirtyTileCount, 0)
+    }
+
+    func testDensePDFAnnotationsReuseSpareTextureBudget() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        _ = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        for tool in [ToolKind.pen, .highlighter] {
+            var settings = ToolSettings()
+            settings.activeTool = tool
+            fixture.bridge.setBrush(settings.toCBrushConfig(for: .purePaper))
+            for row in stride(from: 5, through: 787, by: 14) {
+                let y = Float(row)
+                _ = drawStroke(bridge: fixture.bridge, points: [(4, y), (608, y)], tStart: Double(row))
+            }
+        }
+        let size = CGSize(width: 918, height: 1188)
+        var frame = makeFrameState(page: fixture.page0, camera: CanvasCamera(offset: .zero, zoom: 1.5),
+                                   viewSize: size, bridge: fixture.bridge)
+        frame.contentScale = 2
+        frame.allowPDFDetailUpgrade = false
+        let target = makeOffscreenTexture(device: device, width: 1836, height: 2376)
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let repeated = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let bytes = fixture.renderer.tileCache.currentMemoryBytes
+        XCTAssertGreaterThan(bytes, 24 * 1024 * 1024)
+        XCTAssertLessThanOrEqual(bytes, TileCache.maxMemoryBytes)
+        XCTAssertLessThanOrEqual(bytes + fixture.renderer.pdfTextureCache.currentMemoryBytes, 72 * 1024 * 1024)
         XCTAssertEqual(repeated.dirtyTileCount, 0)
     }
 

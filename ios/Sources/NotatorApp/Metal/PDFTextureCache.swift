@@ -446,7 +446,6 @@ final class PDFTextureCache {
     }
 
     var currentMemoryBytes: Int { baseBytes + detailBytes }
-    var hasCachedTextures: Bool { !baseTextures.isEmpty || !detailTextures.isEmpty }
 
     func beginFrame() {
         frameCounter &+= 1
