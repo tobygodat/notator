@@ -3708,12 +3708,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        var removedRuler = false
         if !rulerTouches.isEmpty {
             let before = rulerTouches.count
             rulerTouches.removeAll { touches.contains($0) }
             if rulerTouches.count != before {
-                removedRuler = true
                 if !rulerTouches.isEmpty {
                     rebaseRulerTouchBaseline()
                 }
@@ -3724,18 +3722,14 @@ final class MetalInkCanvasUIView: UIView {
             finishActiveStroke(cancelled: false, touch: touch, event: event)
             return
         }
-        if !removedRuler {
-            recoverOutOfBoundsIfIdle()
-        }
+        recoverOutOfBoundsIfIdle()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        var removedRuler = false
         if !rulerTouches.isEmpty {
             let before = rulerTouches.count
             rulerTouches.removeAll { touches.contains($0) }
             if rulerTouches.count != before {
-                removedRuler = true
                 if !rulerTouches.isEmpty {
                     rebaseRulerTouchBaseline()
                 }
@@ -3746,27 +3740,30 @@ final class MetalInkCanvasUIView: UIView {
             finishActiveStroke(cancelled: true, touch: touch, event: event)
             return
         }
-        if !removedRuler {
-            recoverOutOfBoundsIfIdle()
-        }
+        recoverOutOfBoundsIfIdle()
     }
 
     private func recoverOutOfBoundsIfIdle() {
         guard !isPanning, !isAnyPinching, activeStylusTouch == nil, rulerTouches.isEmpty, !isCameraPhysicsActive else {
             return
         }
-        let range = clampedOffsetRange(for: camera.zoom)
-        if range.isOutOfBounds(camera.offset) {
-            animateOrApplyCamera(
-                targetZoom: camera.zoom,
-                targetOffset: range.clamp(camera.offset),
-                animated: true
-            )
-        }
+        let zoom = min(max(camera.zoom, minAllowedZoom), maxAllowedZoom)
+        let range = clampedOffsetRange(for: zoom)
+        guard zoom != camera.zoom || range.isOutOfBounds(camera.offset) else { return }
+        let anchor = lastPinchCentroid
+        let ratio = zoom / camera.zoom
+        let offset = CGPoint(
+            x: anchor.x + (camera.offset.x - anchor.x) * ratio,
+            y: anchor.y + (camera.offset.y - anchor.y) * ratio
+        )
+        animateOrApplyCamera(targetZoom: zoom, targetOffset: range.clamp(offset), animated: true)
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
-        defer { handleViewportGeometryChangedIfNeeded() }
+        defer {
+            handleViewportGeometryChangedIfNeeded()
+            recoverOutOfBoundsIfIdle()
+        }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
