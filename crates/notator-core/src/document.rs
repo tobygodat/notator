@@ -1354,7 +1354,12 @@ impl NotatorEngine {
                     .rev()
                 {
                     if let Some(idx) = st.points.iter().rposition(|p| p.estimation_id == sample.estimation_id) {
-                        st.points[idx] = corrected_dynamics(st.points[idx], sample);
+                        let point = st.points[idx];
+                        let corrected = corrected_dynamics(point, sample);
+                        if corrected == point {
+                            break;
+                        }
+                        st.points[idx] = corrected;
                         committed_changed = true;
                         committed_patched_mask |= 1u8 << offset;
                         dirty = dirty.union(PageDocument::stroke_bounds_for_window(
