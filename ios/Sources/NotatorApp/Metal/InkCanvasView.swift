@@ -2853,6 +2853,7 @@ final class MetalInkCanvasUIView: UIView {
             requestRedraw()
 
         case .ended:
+            guard isPanning else { return }
             defer { handleViewportGeometryChangedIfNeeded() }
             let wasFallbackPinching = isPanFallbackPinching
             isPanning = false
@@ -2926,7 +2927,11 @@ final class MetalInkCanvasUIView: UIView {
         if shouldCancelNavigation(recognizer) {
             guard isPinching else { return }
             isPinching = false
-            settleCancelledNavigation()
+            if isPanning {
+                endPinchSession(keepPanningIfSingleFinger: true)
+            } else {
+                settleCancelledNavigation()
+            }
             return
         }
         guard activeStylusTouch?.type != .pencil, rulerTouches.isEmpty else { return }
