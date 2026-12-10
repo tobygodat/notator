@@ -1628,11 +1628,10 @@ final class MetalInkCanvasUIView: UIView {
             dockEdge: lastDockEdge,
             writingStripBottomInset: lastWritingStripReservedBottomHeight
         )
-        let oldFitPageZoom = fitPageZoom
-        let oldFitWidthZoom = fitWidthZoom
-        let wasAtFitPage = abs(camera.zoom - oldFitPageZoom) < max(0.02 * oldFitPageZoom, 0.015)
+        let previousFit = computeFitMetrics(for: oldUsable, viewportWidth: lastLayoutSize.width)
+        let wasAtFitPage = abs(camera.zoom - previousFit.fitPage) < max(0.02 * previousFit.fitPage, 0.015)
         let wasAtFitWidth = !wasAtFitPage &&
-            abs(camera.zoom - oldFitWidthZoom) < max(0.02 * oldFitWidthZoom, 0.015)
+            abs(camera.zoom - previousFit.fitWidth) < max(0.02 * previousFit.fitWidth, 0.015)
 
         recordViewportGeometry()
 
