@@ -497,7 +497,7 @@ struct ToolSettingsPopover: View {
     private func penPresetChip(preset: PenQuickPreset, index: Int) -> some View {
         let isActive = store.toolSettings.activePenPresetIndex == index
         let swatchIdx = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
-        let dotColor = NotatorTokens.inkSwatches[swatchIdx].color(for: currentSurface)
+        let dotColor = preset.customInkRGBA8.map(Color.fromPackedRGBA8) ?? NotatorTokens.inkSwatches[swatchIdx].color(for: currentSurface)
         let dotDiameter = min(max(CGFloat(preset.widthMm) * 6.5, 5.5), 11.5)
 
         return Button {
@@ -1591,6 +1591,14 @@ struct OverflowMenuPopover: View {
                 )
             )
             menuToggleRow(
+                title: "Writing Strip",
+                symbol: "text.magnifyingglass",
+                isOn: Binding(
+                    get: { store.isWritingStripVisible },
+                    set: { store.setWritingStripVisible($0) }
+                )
+            )
+            menuToggleRow(
                 title: "Draw with Finger",
                 symbol: "hand.draw",
                 isOn: $store.toolSettings.drawWithFinger
@@ -1617,9 +1625,47 @@ struct OverflowMenuPopover: View {
                 }
             }
 
+            if CanvasInputLoopMode.isUIUpdateLinkSupportedByOS {
+                menuToggleRow(
+                    title: "Low-Latency Input (A/B)",
+                    symbol: "bolt",
+                    isOn: Binding(
+                        get: { store.inputLoopMode == .uiUpdateLinkLowLatency },
+                        set: { enabled in
+                            store.setInputLoopMode(enabled ? .uiUpdateLinkLowLatency : .metalDisplayLink)
+                        }
+                    )
+                )
+                .disabled(store.isPencilLatencyRecording || store.isPencilLatencyFinalizing || store.isBenchmarkRunning)
+                .opacity((store.isPencilLatencyRecording || store.isPencilLatencyFinalizing || store.isBenchmarkRunning) ? 0.55 : 1.0)
+            } else {
+                menuActionRow(
+                    title: "Low-Latency Input (A/B)",
+                    symbol: "bolt",
+                    trailingText: "iOS 18+"
+                ) {}
+                .disabled(true)
+                .opacity(0.55)
+            }
+
+            menuActionRow(
+                title: store.isPencilLatencyRecording ? "Finish Pencil Latency" : "Record Pencil Latency",
+                symbol: store.isPencilLatencyRecording ? "stop.circle" : "stopwatch",
+                trailingText: CanvasInputLoopMode.isPhysicalHardware ? store.inputLoopMode.shortName : "Sim N/A",
+                isSelected: store.isPencilLatencyRecording
+            ) {
+                dismiss()
+                if store.isPencilLatencyRecording {
+                    store.stopPencilLatencyRecording()
+                } else {
+                    store.startPencilLatencyRecording()
+                }
+            }
+
             menuActionRow(
                 title: "Run 120Hz Benchmark",
-                symbol: "gauge.with.dots.needle.67percent"
+                symbol: "gauge.with.dots.needle.67percent",
+                trailingText: store.inputLoopMode == .uiUpdateLinkLowLatency ? store.inputLoopMode.shortName : nil
             ) {
                 dismiss()
                 store.startBenchmark(iterations: 5)

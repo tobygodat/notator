@@ -267,6 +267,13 @@ bool  notator_page_set_appearance(
 );
 bool  notator_page_open(NotatorEngine *engine, const char *page_id);
 bool  notator_page_save(NotatorEngine *engine);
+/* Non-blocking background autosave handoff (coalescing per-page; synchronous for ":memory:"). */
+bool  notator_page_save_async(NotatorEngine *engine);
+/* Flush barrier: waits until all queued/in-flight background writes commit (false on error). */
+bool  notator_saves_flush(NotatorEngine *engine);
+bool  notator_saves_has_pending(const NotatorEngine *engine);
+/* Returns latest unrecovered background save error (free with notator_string_free), or NULL. */
+char *notator_saves_last_error(const NotatorEngine *engine);
 char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
 
 /* ============================================================================

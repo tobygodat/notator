@@ -374,14 +374,14 @@ private final class PDFCacheNotificationToken {
 }
 
 /// Bounded 2-tier asynchronous GPU texture cache for PDF page backgrounds:
-/// - Tier 1 (Base page textures, 42 MB cap): 1 single background `cg.drawPDFPage` per page
+/// - Tier 1 (Base page textures, 36 MiB cap): 1 single background `cg.drawPDFPage` per page
 ///   with GPU mipmaps for crisp 120Hz scrolling across Fit Page & Fit Width.
-/// - Tier 2 (Zoomed viewport detail textures, 18 MB cap): 1 single background native-Retina
+/// - Tier 2 (Zoomed viewport detail textures, 12 MiB cap): 1 single background native-Retina
 ///   viewport texture when zoomed beyond Tier 1 density, keeping math formulas razor-sharp up to 500%.
 @MainActor
 final class PDFTextureCache {
-    static let maxBaseMemoryBytes: Int = 42 * 1024 * 1024   // Holds 5 full Letter pages with mipmaps (zero neighbor eviction)
-    static let maxDetailMemoryBytes: Int = 18 * 1024 * 1024 // 1-2 crisp zoomed viewport overlays
+    static let maxBaseMemoryBytes: Int = 36 * 1024 * 1024
+    static let maxDetailMemoryBytes: Int = 12 * 1024 * 1024
 
     static let maxBaseLongEdge: CGFloat = 1408.0
     static let maxBasePixels: Double = 1_500_000.0
@@ -394,6 +394,12 @@ final class PDFTextureCache {
     private var nextRequestId: UInt64 = 0
     private var frameCounter: UInt64 = 0
 
+    private struct PDFSource: Equatable {
+        let assetId: String
+        let pageIndex: Int
+    }
+
+    private var unavailableBaseSources: [String: PDFSource] = [:]
     private var baseTextures: [String: PDFBasePageTexture] = [:]
     private var baseBytes: Int = 0
     private var inFlightBase: [String: (requestId: UInt64, priority: Int)] = [:]
@@ -409,8 +415,11 @@ final class PDFTextureCache {
     /// Invoked on `@MainActor` whenever a background PDF texture finishes uploading and is ready to composite.
     var onTextureReady: (() -> Void)?
 
-    init(device: MTLDevice) {
+    private let pdfStore: PDFDocumentStore
+
+    init(device: MTLDevice, pdfStore: PDFDocumentStore = .shared) {
         self.device = device
+        self.pdfStore = pdfStore
         self.worker = PDFRenderWorker(device: device)
 
         self.worker.onResult = { [weak self] result in
@@ -443,10 +452,15 @@ final class PDFTextureCache {
         frameCounter &+= 1
     }
 
+    func isBaseUnavailable(for page: PageSummary) -> Bool {
+        guard let assetId = page.pdfAssetId, let pageIndex = page.pdfPageIndex else { return false }
+        return unavailableBaseSources[page.id] == PDFSource(assetId: assetId, pageIndex: pageIndex)
+    }
+
     /// Returns the cached Tier 1 base page texture if ready; otherwise enqueues an async background render.
     /// Never blocks the main thread.
     func baseTexture(for page: PageSummary, priority: Int) -> PDFBasePageTexture? {
-        guard let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex else { return nil }
+        guard let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex, !isBaseUnavailable(for: page) else { return nil }
         let pageSize = CGSize(
             width: CGFloat(max(page.widthPoints, 100)),
             height: CGFloat(max(page.heightPoints, 100))
@@ -486,7 +500,7 @@ final class PDFTextureCache {
 
         nextRequestId &+= 1
         let requestId = nextRequestId
-        let pdfURL = PDFDocumentStore.shared.assetURL(for: assetId)
+        let pdfURL = pdfStore.assetURL(for: assetId)
         let job = PDFRenderJob(
             key: .base(pageId: page.id),
             generation: generation,
@@ -588,7 +602,7 @@ final class PDFTextureCache {
 
         nextRequestId &+= 1
         let requestId = nextRequestId
-        let pdfURL = PDFDocumentStore.shared.assetURL(for: assetId)
+        let pdfURL = pdfStore.assetURL(for: assetId)
         let job = PDFRenderJob(
             key: .detail(pageId: page.id),
             generation: generation,
@@ -625,6 +639,7 @@ final class PDFTextureCache {
     /// Prunes offscreen PDF textures outside `keepPageIds` and cancels obsolete queued renders.
     func prunePages(keeping keepPageIds: Set<String>) {
         keptPageIds = keepPageIds
+        unavailableBaseSources = unavailableBaseSources.filter { keepPageIds.contains($0.key) }
         worker.cancelPending(keepingPageIds: keepPageIds)
         inFlightBase = inFlightBase.filter { keepPageIds.contains($0.key) }
         inFlightDetailSpecs = inFlightDetailSpecs.filter { keepPageIds.contains($0.key) }
@@ -660,6 +675,7 @@ final class PDFTextureCache {
         keptPageIds.removeAll(keepingCapacity: false)
         visiblePageIds.removeAll(keepingCapacity: false)
         inFlightBase.removeAll(keepingCapacity: false)
+        unavailableBaseSources.removeAll(keepingCapacity: false)
         inFlightDetailSpecs.removeAll(keepingCapacity: false)
         baseTextures.removeAll(keepingCapacity: false)
         detailTextures.removeAll(keepingCapacity: false)
@@ -678,6 +694,10 @@ final class PDFTextureCache {
         } else {
             if inFlightBase[job.pageId]?.requestId == job.requestId {
                 inFlightBase.removeValue(forKey: job.pageId)
+                unavailableBaseSources[job.pageId] = PDFSource(assetId: job.assetId, pageIndex: job.pdfPageIndex)
+                if visiblePageIds.contains(job.pageId) {
+                    onTextureReady?()
+                }
             }
         }
     }

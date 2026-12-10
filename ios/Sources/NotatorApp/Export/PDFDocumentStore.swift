@@ -1,7 +1,9 @@
 import CoreGraphics
 import Foundation
 import Metal
+#if canImport(UIKit)
 import UIKit
+#endif
 
 /// Metadata extracted from a newly imported PDF document.
 public struct ImportedPDFInfo: Sendable {
@@ -69,8 +71,12 @@ public final class PDFDocumentStore {
     private var scratchBuffer: [UInt8] = []
     private var memoryWarningToken: PDFStoreNotificationToken?
 
+    /// Total number of CPU PDF tile rasterizations executed by this store.
+    public private(set) var tileRasterizationCount: Int = 0
+
     public init(storageDirectory: URL? = nil) {
         self.storageDirectory = storageDirectory ?? Self.defaultStorageDirectory()
+        #if canImport(UIKit)
         let observer = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -81,6 +87,12 @@ public final class PDFDocumentStore {
             }
         }
         self.memoryWarningToken = PDFStoreNotificationToken(observer)
+        #endif
+    }
+
+    /// Resets `tileRasterizationCount` to zero (useful for verification and benchmarks).
+    public func resetTileRasterizationCount() {
+        tileRasterizationCount = 0
     }
 
     /// Copies a user-selected PDF into `Application Support/Notator/PDFs/<assetId>.pdf`,
@@ -181,7 +193,7 @@ public final class PDFDocumentStore {
     }
 
     /// Renders `tileRectInPage` (in top-left Y-down Notator page coordinates) using the
-    /// reusable BGRA8 scratch buffer and uploads it directly into `texture`.
+    /// reusable BGRA8 scratch buffer and uploads it directly into a CPU-accessible `texture`.
     public func uploadTile(
         assetId: String,
         pageIndex: Int,
@@ -189,6 +201,9 @@ public final class PDFDocumentStore {
         pageSize: CGSize,
         into texture: MTLTexture
     ) -> Bool {
+        guard texture.storageMode != .private else {
+            return false
+        }
         let width = texture.width
         let height = texture.height
         guard renderTileIntoScratch(
@@ -214,6 +229,73 @@ public final class PDFDocumentStore {
             uploaded = true
         }
         return uploaded
+    }
+
+    /// Renders `tileRectInPage` (in top-left Y-down Notator page coordinates) directly into
+    /// caller-provided BGRA8 memory (for example a `.shared` staging `MTLBuffer`), avoiding
+    /// intermediate CPU copies.
+    public func renderTile(
+        assetId: String,
+        pageIndex: Int,
+        tileRectInPage: CGRect,
+        pageSize: CGSize,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        into destination: UnsafeMutableRawPointer,
+        bytesPerRow: Int
+    ) -> Bool {
+        guard pixelWidth > 0,
+              pixelHeight > 0,
+              bytesPerRow >= pixelWidth * 4,
+              tileRectInPage.minX.isFinite,
+              tileRectInPage.minY.isFinite,
+              tileRectInPage.width.isFinite,
+              tileRectInPage.height.isFinite,
+              tileRectInPage.width > 0,
+              tileRectInPage.height > 0,
+              pageSize.width.isFinite,
+              pageSize.height.isFinite,
+              pageSize.width > 0,
+              pageSize.height > 0,
+              let page = pdfPage(assetId: assetId, pageIndex: pageIndex) else {
+            return false
+        }
+
+        let bitmapInfo =
+            CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let cg = CGContext(
+            data: destination,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return false
+        }
+
+        cg.interpolationQuality = .high
+        cg.setShouldAntialias(true)
+        cg.setShouldSmoothFonts(true)
+
+        cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        cg.fill(CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
+
+        // CGBitmapContext row 0 (Metal UV v = 0, top of tile) corresponds to cg y = pixelHeight.
+        // Map upright Y-up page coordinates [0, pageSize] so tileRectInPage.minY lands at
+        // y = pixelHeight and tileRectInPage.maxY lands at y = 0.
+        let scaleX = CGFloat(pixelWidth) / tileRectInPage.width
+        let scaleY = CGFloat(pixelHeight) / tileRectInPage.height
+
+        cg.saveGState()
+        cg.scaleBy(x: scaleX, y: scaleY)
+        cg.translateBy(x: -tileRectInPage.minX, y: tileRectInPage.maxY - pageSize.height)
+        Self.drawPDFPageYUp(page, in: cg, targetYUpRect: CGRect(origin: .zero, size: pageSize))
+        cg.restoreGState()
+
+        tileRasterizationCount += 1
+        return true
     }
 
     /// Draws the PDF page right-side-up inside `targetRect` in a UIKit Y-down `CGContext`
@@ -308,13 +390,7 @@ public final class PDFDocumentStore {
         pixelWidth: Int,
         pixelHeight: Int
     ) -> Bool {
-        guard pixelWidth > 0,
-              pixelHeight > 0,
-              tileRectInPage.width > 0,
-              tileRectInPage.height > 0,
-              pageSize.width > 0,
-              pageSize.height > 0,
-              let page = pdfPage(assetId: assetId, pageIndex: pageIndex) else {
+        guard pixelWidth > 0, pixelHeight > 0 else {
             return false
         }
 
@@ -324,44 +400,34 @@ public final class PDFDocumentStore {
         }
 
         let bytesPerRow = pixelWidth * 4
-        let bitmapInfo =
-            CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        let colorSpace = self.colorSpace
-
         return scratchBuffer.withUnsafeMutableBytes { raw in
-            guard let baseAddress = raw.baseAddress,
-                  let cg = CGContext(
-                      data: baseAddress,
-                      width: pixelWidth,
-                      height: pixelHeight,
-                      bitsPerComponent: 8,
-                      bytesPerRow: bytesPerRow,
-                      space: colorSpace,
-                      bitmapInfo: bitmapInfo
-                  ) else {
-                return false
-            }
-
-            cg.interpolationQuality = .high
-            cg.setShouldAntialias(true)
-            cg.setShouldSmoothFonts(true)
-
-            cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-            cg.fill(CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
-
-            // CGBitmapContext row 0 (Metal UV v = 0, top of tile) corresponds to cg y = pixelHeight.
-            // Map upright Y-up page coordinates [0, pageSize] so tileRectInPage.minY lands at
-            // y = pixelHeight and tileRectInPage.maxY lands at y = 0.
-            let scaleX = CGFloat(pixelWidth) / tileRectInPage.width
-            let scaleY = CGFloat(pixelHeight) / tileRectInPage.height
-
-            cg.saveGState()
-            cg.scaleBy(x: scaleX, y: scaleY)
-            cg.translateBy(x: -tileRectInPage.minX, y: tileRectInPage.maxY - pageSize.height)
-            Self.drawPDFPageYUp(page, in: cg, targetYUpRect: CGRect(origin: .zero, size: pageSize))
-            cg.restoreGState()
-            return true
+            guard let baseAddress = raw.baseAddress else { return false }
+            return renderTile(
+                assetId: assetId,
+                pageIndex: pageIndex,
+                tileRectInPage: tileRectInPage,
+                pageSize: pageSize,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                into: baseAddress,
+                bytesPerRow: bytesPerRow
+            )
         }
+    }
+
+    /// Returns the effective visible PDF box (cropBox intersected with mediaBox when both are valid).
+    nonisolated private static func effectiveBox(for page: CGPDFPage) -> CGRect {
+        let mediaBox = page.getBoxRect(.mediaBox)
+        var box = page.getBoxRect(.cropBox)
+        if box.isNull || box.isEmpty {
+            box = mediaBox
+        } else if !mediaBox.isNull && !mediaBox.isEmpty {
+            let clipped = box.intersection(mediaBox)
+            if !clipped.isNull && !clipped.isEmpty {
+                box = clipped
+            }
+        }
+        return box
     }
 
     /// Draws `page` upright into `targetYUpRect` within a standard CoreGraphics Y-up context.
@@ -372,10 +438,7 @@ public final class PDFDocumentStore {
         in cg: CGContext,
         targetYUpRect: CGRect
     ) {
-        var box = page.getBoxRect(.cropBox)
-        if box.isNull || box.isEmpty {
-            box = page.getBoxRect(.mediaBox)
-        }
+        let box = effectiveBox(for: page)
         guard !box.isNull,
               box.width > 0,
               box.height > 0,
@@ -420,10 +483,7 @@ public final class PDFDocumentStore {
     }
 
     private static func effectivePageSize(for page: CGPDFPage) -> CGSize {
-        var box = page.getBoxRect(.cropBox)
-        if box.isNull || box.isEmpty {
-            box = page.getBoxRect(.mediaBox)
-        }
+        let box = effectiveBox(for: page)
         let rot = ((page.rotationAngle % 360) + 360) % 360
         let rawW = (rot == 90 || rot == 270) ? box.height : box.width
         let rawH = (rot == 90 || rot == 270) ? box.width : box.height

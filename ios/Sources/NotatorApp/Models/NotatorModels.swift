@@ -61,6 +61,12 @@ public enum PreferredFitMode: String, CaseIterable, Codable, Sendable {
     case fitWidth
 }
 
+struct NotebookPosition: Codable {
+    let pageID: String
+    let pageCenter: CGPoint
+    let relativeZoom: CGFloat
+}
+
 public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public var name: String
@@ -69,6 +75,8 @@ public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
     public var inkSwatchIndex: Int
     public var smoothing: Float
     public var pressureSensitivity: Float
+    public var customInkRGBA8: UInt32?
+    public var cleanInk: Bool?
 
     public init(
         id: String,
@@ -432,10 +440,11 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         penTip = preset.penTip
         smoothing = min(max(preset.smoothing, 0.0), 1.0)
         pressureDynamics = min(max(preset.pressureSensitivity, 0.0), 1.0)
+        cleanInk = preset.cleanInk ?? true
 
         let clampedSwatch = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
         penInkSwatchIndex = clampedSwatch
-        penCustomInkRGBA8 = nil
+        penCustomInkRGBA8 = preset.customInkRGBA8
         if let matchingColorSlot = quickInkIndices.firstIndex(of: clampedSwatch) {
             penQuickColorSlot = matchingColorSlot
         }
@@ -473,6 +482,8 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         penPresets[index].inkSwatchIndex = penInkSwatchIndex
         penPresets[index].smoothing = smoothing
         penPresets[index].pressureSensitivity = pressureDynamics
+        penPresets[index].customInkRGBA8 = penCustomInkRGBA8
+        penPresets[index].cleanInk = cleanInk
         activePenPresetIndex = index
     }
 

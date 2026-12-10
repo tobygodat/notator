@@ -118,6 +118,7 @@ final class InkShaderLibrary {
     let highlighterMultiplyPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
+    let opaqueTileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
     let pdfHighlighterBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
@@ -131,14 +132,14 @@ final class InkShaderLibrary {
         self.device = device
 
         let options = MTLCompileOptions()
-        if #available(iOS 18.0, *) {
+        if #available(iOS 18.0, macOS 15.0, *) {
             options.mathMode = .fast
         } else {
             options.fastMathEnabled = true
         }
         let library = try device.makeLibrary(source: Self.mslSource, options: options)
 
-        #if !targetEnvironment(simulator)
+        #if os(iOS) && !targetEnvironment(simulator)
         let archiveURL = Self.binaryArchiveCacheURL()
         let archive = Self.openOrCreateBinaryArchive(device: device, url: archiveURL)
         let archives: [MTLBinaryArchive] = archive.map { [$0] } ?? []
@@ -257,6 +258,16 @@ final class InkShaderLibrary {
         blitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         blitDesc.binaryArchives = archives
         self.tileBlitPipeline = try device.makeRenderPipelineState(descriptor: blitDesc)
+
+        // 4a-opaque. Opaque Tile Blit pipeline (non-blending copy for Layer 1 & PDF background underlay with .dontCare)
+        let opaqueBlitDesc = MTLRenderPipelineDescriptor()
+        opaqueBlitDesc.label = "Notator.OpaqueTileBlit"
+        opaqueBlitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        opaqueBlitDesc.fragmentFunction = library.makeFunction(name: "opaque_tile_blit_frag")
+        opaqueBlitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        opaqueBlitDesc.colorAttachments[0].isBlendingEnabled = false
+        opaqueBlitDesc.binaryArchives = archives
+        self.opaqueTileBlitPipeline = try device.makeRenderPipelineState(descriptor: opaqueBlitDesc)
 
         // 4b. Premultiplied Blit pipeline (composites accumulated highlighter texture once onto paper)
         let premulBlitDesc = MTLRenderPipelineDescriptor()
@@ -412,7 +423,7 @@ final class InkShaderLibrary {
         return vd
     }
 
-    #if !targetEnvironment(simulator)
+    #if os(iOS) && !targetEnvironment(simulator)
     private static func binaryArchiveCacheURL() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
@@ -880,6 +891,13 @@ final class InkShaderLibrary {
         float4 c = tex.sample(samp, in.uv);
         c.a *= u.alpha;
         return c;
+    }
+
+    fragment float4 opaque_tile_blit_frag(QuadOut in [[stage_in]],
+                                          texture2d<float> tex [[texture(0)]],
+                                          sampler samp [[sampler(0)]]) {
+        float4 c = tex.sample(samp, in.uv);
+        return float4(c.rgb, 1.0);
     }
 
     // Optical multiply factor for premultiplied accumulated highlighters over white PDF pages:

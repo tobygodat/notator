@@ -11,10 +11,63 @@ pub const DEFAULT_PAGE_HEIGHT_PT: f32 = 792.0;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn now_unix_sec() -> i64 {
+pub(crate) fn now_unix_sec() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+pub(crate) fn is_in_memory_db_path(db_path: &str) -> bool {
+    let trimmed = db_path.trim();
+    trimmed.is_empty()
+        || trimmed == ":memory:"
+        || (trimmed.starts_with("file:") && trimmed.contains("mode=memory"))
+}
+
+/// Atomically persists a page's stroke blob and updates both `pages.updated_at`
+/// and its parent `notebooks.updated_at` within a single `BEGIN IMMEDIATE` transaction.
+pub(crate) fn save_page_blob_on_db(
+    db: &SqliteDb,
+    page_id: &str,
+    blob: &[u8],
+    now: i64,
+) -> Result<bool, String> {
+    db.exec("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<bool, String> {
+        let mut stmt = db.prepare(
+            "UPDATE pages SET strokes_blob = ?1, updated_at = ?2 WHERE id = ?3",
+        )?;
+        stmt.bind_blob(1, blob)?;
+        stmt.bind_i64(2, now)?;
+        stmt.bind_text(3, page_id)?;
+        stmt.execute()?;
+        let changed = db.changes() > 0;
+        if changed {
+            let mut nb_stmt = db.prepare(
+                "UPDATE notebooks
+                 SET updated_at = MAX(updated_at, ?1)
+                 WHERE id = (SELECT notebook_id FROM pages WHERE id = ?2)",
+            )?;
+            nb_stmt.bind_i64(1, now)?;
+            nb_stmt.bind_text(2, page_id)?;
+            nb_stmt.execute()?;
+        }
+        Ok(changed)
+    })();
+
+    match res {
+        Ok(changed) => {
+            if let Err(e) = db.exec("COMMIT") {
+                let _ = db.exec("ROLLBACK");
+                return Err(e);
+            }
+            Ok(changed)
+        }
+        Err(e) => {
+            let _ = db.exec("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 fn generate_id(prefix: &str) -> String {
@@ -967,19 +1020,7 @@ impl Storage {
     }
 
     pub fn save_page_blob(&self, page_id: &str, blob: &[u8]) -> Result<bool, String> {
-        let now = now_unix_sec();
-        let mut stmt = self
-            .db
-            .prepare("UPDATE pages SET strokes_blob = ?1, updated_at = ?2 WHERE id = ?3")?;
-        stmt.bind_blob(1, blob)?;
-        stmt.bind_i64(2, now)?;
-        stmt.bind_text(3, page_id)?;
-        stmt.execute()?;
-        let changed = self.db.changes() > 0;
-        if changed && let Some(info) = self.get_page_info(page_id)? {
-            self.touch_notebook(&info.notebook_id, now)?;
-        }
-        Ok(changed)
+        save_page_blob_on_db(&self.db, page_id, blob, now_unix_sec())
     }
 
     fn touch_notebook(&self, notebook_id: &str, now: i64) -> Result<(), String> {
@@ -1129,6 +1170,64 @@ mod tests {
         assert_eq!(p2.pdf_page_index, Some(3));
         drop(store2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_page_blob_updates_page_and_notebook_timestamps_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "notator_atomic_ts_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("atomic.sqlite");
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_str().unwrap();
+
+        let store = Storage::open(db_str).unwrap();
+        let nb = store
+            .create_notebook(
+                "Atomic",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Dotted5mm,
+            )
+            .unwrap();
+        let page_id = nb.first_page_id.clone();
+
+        // Backdate both rows so the atomic save visibly advances them together.
+        store
+            .db
+            .exec("UPDATE pages SET updated_at = 1000; UPDATE notebooks SET updated_at = 1000;")
+            .unwrap();
+
+        assert!(store.save_page_blob(&page_id, b"v1_payload").unwrap());
+        let page_after = store.get_page_info(&page_id).unwrap().unwrap();
+        let nb_after = store.get_notebook(&nb.id).unwrap().unwrap();
+        assert!(page_after.updated_at > 1000);
+        assert_eq!(page_after.updated_at, nb_after.updated_at);
+        assert_eq!(store.load_page_blob(&page_id).unwrap(), b"v1_payload");
+
+        // Force the notebook timestamp update to fail and verify the entire transaction rolls back.
+        store
+            .db
+            .exec(
+                "CREATE TRIGGER fail_nb_ts BEFORE UPDATE ON notebooks
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated notebook timestamp failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = store.save_page_blob(&page_id, b"v2_must_rollback").unwrap_err();
+        assert!(err.contains("simulated notebook timestamp failure"));
+        assert_eq!(store.load_page_blob(&page_id).unwrap(), b"v1_payload");
+        assert_eq!(
+            store.get_page_info(&page_id).unwrap().unwrap().updated_at,
+            page_after.updated_at
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -34,7 +34,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 - `ios/Sources/NotatorApp/Models/NotatorModels.swift`: Domain models (`FolderItem`, `TagItem`, `NotebookItem`, `NotebookDetail`, `PageSummary`, `ToolSettings`) matching the `notator_core.h` JSON and POD schemas.
 - `ios/Sources/NotatorApp/Theme/NotatorTokens.swift`: Color tokens, paper finishes, adaptive ink swatches, typography styles, and Fluid spring constants.
 - `ios/Sources/NotatorApp/Metal/InkShaders.swift`: Runtime-compiled MSL shaders (SDF anti-aliased ink, pencil paper grain, behind-ink highlighter, procedural paper templates, tile blit, scribble wash, hover cursor) persisted in `Library/Caches/notator_shaders.metallib` via `MTLBinaryArchive`.
-- `ios/Sources/NotatorApp/Metal/TileCache.swift`: `512x512` `bgra8Unorm` LRU Metal texture cache capped at 64 MB with memory-warning eviction.
+- `ios/Sources/NotatorApp/Metal/TileCache.swift`: `512x512` LRU Metal tile cache for procedural paper and committed ink. `PDFTextureCache.swift` loads PDF backgrounds on a worker and keeps a base page texture available during zoom.
 - `ios/Sources/NotatorApp/Metal/MetalInkRenderer.swift`: 3-layer Metal render encoder and dirty-rect tile rasterizer.
 - `ios/Sources/NotatorApp/Metal/InkCanvasView.swift`: `CAMetalLayer`-backed `UIView`, demand-driven 120Hz `CADisplayLink`, 240Hz `UITouch` capture, palm rejection, `UIPencilInteraction`, `UIHoverGestureRecognizer`, and touch gestures.
 - `ios/Sources/NotatorApp/Views/`: `RootWorkspaceView.swift`, `LibrarySidebarView.swift`, `LibraryGridView.swift`, `EditorCanvasScreen.swift`, `FloatingTopBar.swift`, `FloatingPenDock.swift`, popovers (`ToolSettingsPopover`, `ColorPalettePopover`, `PageSettingsPopover`), and the Pencil Pro squeeze mini-palette.
@@ -53,8 +53,8 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 1. **Input capture (240Hz)**: `InkCanvasView` filters `.pencil` touches for drawing (or finger touches when Draw with Finger is enabled) and routes finger touches to pan, zoom, and tap undo/redo. On every `touchesBegan` and `touchesMoved`, it drains `event.coalescedTouches(for:)` (recording `x`, `y`, `timestamp`, `force`, `altitudeAngle`, `azimuthUnitVector`, `rollAngle`, and `estimationUpdateIndex`) into binary `NotatorInputSample` structs.
 2. **Late estimation patch**: When Bluetooth force or tilt packets arrive 1 to 2 frames late via `touchesEstimatedPropertiesUpdated(_:)`, `NotatorBridge` passes the updated values by `estimation_id` to Rust. `filter.rs` patches the stored point in place, re-tessellates only the affected segment window, and returns a tight `NotatorRect` dirty region.
 3. **Ephemeral prediction**: `event.predictedTouches(for:)` are tessellated into a separate ephemeral buffer in Rust and discarded every frame before the next real sample arrives.
-4. **3-layer Metal compositing (120Hz ProMotion)**: `CAMetalLayer` runs with `presentsWithTransaction = false`, `maximumDrawableCount = 2`, and `framebufferOnly = true`. `CADisplayLink` requests `80` to `120 Hz` (preferred `120 Hz`) only while drawing, scrolling, or animating, and pauses (`isPaused = true`) immediately on idle for 0% GPU usage.
-   - **Layer 1 (Committed Tile Cache)**: Paper template plus `512x512` `bgra8Unorm` tiles cached in an LRU cap of 64 MB. Only tiles intersecting a stroke's dirty rect or a zoom LOD change above 1.5x re-rasterize from Rust vector geometry.
+4. **3-layer Metal compositing (120Hz ProMotion)**: `CAMetalLayer` runs with `presentsWithTransaction = false`, `framebufferOnly = true`, and two drawables in the default display loop. The optional iPadOS 18+ `UIUpdateLink` mode uses three drawables so it can prefetch while a frame awaits presentation. `CADisplayLink` requests `80` to `120 Hz` (preferred `120 Hz`) only while drawing, scrolling, or animating, and pauses (`isPaused = true`) immediately on idle for 0% GPU usage.
+   - **Layer 1 (Committed Tile Cache)**: Procedural paper and ink use `512x512` tiles. PDF backgrounds use a cached page texture, with extra detail requested once the camera settles. Ink edits invalidate only the affected ink and highlighter tiles.
    - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. Highlighters render in a dedicated behind-ink pass with max-alpha or multiply blending so overlapping strokes do not darken.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
 
@@ -62,7 +62,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 
 - **Database**: Local SQLite in WAL mode stored at `Application Support/Notator/notator.sqlite`. Tables hold `notebooks`, `folders`, `tags`, `notebook_tags`, `pages`, and `page_strokes_blob`.
 - **Stroke encoding**: Positions quantize to `i16` fixed-point deltas (`0.05 pt` precision) with `u8` dynamics and compact lossless compression, averaging `5` to `15 KB` per dense handwritten page.
-- **Memory budget**: Only the active page and its immediate neighbors (`±1` page) remain decoded in RAM (under `2 MB`). Combined with the `64 MB` Metal tile cache cap (evicted on `UIApplication.didReceiveMemoryWarningNotification`), total memory stays under `80 MB` even in 200-page notebooks.
+- **Memory budget**: Decoded strokes are cached around the active page. The Metal tile cache has a 48 MiB cap, reduced to 24 MiB when PDF textures are in use. PDF base and detail textures have separate 36 MiB and 12 MiB caps. Both caches evict textures on memory warnings.
 
 ## External services
 

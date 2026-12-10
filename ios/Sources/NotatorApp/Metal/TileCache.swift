@@ -6,6 +6,7 @@ import UIKit
 /// Coordinate key for a committed 512x512 page tile at a quantized zoom LOD bucket.
 /// `pass == 0`: full paper+ink tile (procedural pages) or transparent premultiplied ink tile (PDF pages).
 /// `pass == 1`: transparent premultiplied max-blended highlighter tile (PDF pages).
+/// `pass == 2`: procedural fallback for an unavailable PDF asset.
 struct TileKey: Hashable, Sendable {
     let pageId: String
     let tileX: Int
@@ -27,7 +28,12 @@ final class CachedTile {
     let key: TileKey
     let texture: MTLTexture
     var pageRect: CGRect
-    var isDirty: Bool = true
+    var isDirty: Bool = true {
+        didSet {
+            if !isDirty { requiresImmediateRefresh = false }
+        }
+    }
+    var requiresImmediateRefresh = false
     var hasRenderedContent: Bool = false
     var lastUsedFrame: UInt64 = 0
     let byteCost: Int
@@ -68,13 +74,16 @@ final class TileCache {
     private var tiles: [TileKey: CachedTile] = [:]
     private var activeLodByPage: [String: Int] = [:]
     private var totalBytes: Int = 0
-    private var memoryBudgetBytes: Int = maxMemoryBytes
+    let capacityBytes: Int
+    private var memoryBudgetBytes: Int
     private var frameCounter: UInt64 = 0
     private var memoryWarningToken: NotificationToken?
     var onMemoryWarning: (() -> Void)?
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, maxMemoryBytes: Int = TileCache.maxMemoryBytes) {
         self.device = device
+        self.capacityBytes = max(0, maxMemoryBytes)
+        self.memoryBudgetBytes = capacityBytes
         let observer = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -104,7 +113,7 @@ final class TileCache {
     }
 
     func setMemoryBudget(_ bytes: Int) {
-        let clamped = max(bytes, Self.bytesPerTile * 8)
+        let clamped = min(bytes, capacityBytes)
         guard memoryBudgetBytes != clamped else { return }
         memoryBudgetBytes = clamped
         evictIfNeeded(incomingBytes: 0)
@@ -138,6 +147,7 @@ final class TileCache {
         }
 
         evictIfNeeded(incomingBytes: Self.bytesPerTile)
+        guard totalBytes + Self.bytesPerTile <= memoryBudgetBytes else { return nil }
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
@@ -165,12 +175,15 @@ final class TileCache {
         return entry
     }
 
-    /// Marks tiles in OTHER LOD buckets intersecting `dirtyPageRect` dirty while leaving clean
-    /// tiles in `activeLodBucket` intact so a single new opaque ink stroke can be stamped directly.
-    func invalidateOtherLods(pageId: String, dirtyPageRect: CGRect, keepingLodBucket activeLodBucket: Int) {
-        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket != activeLodBucket {
-            if tile.pageRect.intersects(dirtyPageRect) {
+    /// Clean tiles at the current LOD can take a stamp. Affected dirty tiles must include the stroke
+    /// on the first frame after lift, when the active-ink overlay is gone.
+    func prepareForStrokeStamp(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) {
+        for tile in tiles.values where tile.key.pageId == pageId && tile.pageRect.intersects(dirtyPageRect) {
+            if tile.key.lodBucket != lodBucket {
                 tile.isDirty = true
+            }
+            if tile.isDirty {
+                tile.requiresImmediateRefresh = true
             }
         }
     }
@@ -188,10 +201,13 @@ final class TileCache {
     }
 
     /// Marks only tiles intersecting `dirtyPageRect` as needing re-rasterization.
-    func invalidate(pageId: String, dirtyPageRect: CGRect) {
+    func invalidate(pageId: String, dirtyPageRect: CGRect, requiresImmediateRefresh: Bool = false) {
         for (_, tile) in tiles where tile.key.pageId == pageId {
             if tile.pageRect.intersects(dirtyPageRect) {
                 tile.isDirty = true
+                if requiresImmediateRefresh {
+                    tile.requiresImmediateRefresh = true
+                }
             }
         }
     }
@@ -237,6 +253,7 @@ final class TileCache {
 
     var currentMemoryBytes: Int { totalBytes }
     var tileCount: Int { tiles.count }
+    var tileBudget: Int { memoryBudgetBytes / Self.bytesPerTile }
 
     private func evictIfNeeded(incomingBytes: Int) {
         guard totalBytes + incomingBytes > memoryBudgetBytes else { return }

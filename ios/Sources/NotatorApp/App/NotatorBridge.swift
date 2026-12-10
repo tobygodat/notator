@@ -23,7 +23,7 @@ private final class EngineHandle {
 public final class NotatorBridge {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "NotatorBridge")
 
-    private let handle: EngineHandle?
+    private var handle: EngineHandle?
     private var engine: OpaquePointer? { handle?.raw }
     private let decoder = JSONDecoder()
 
@@ -48,6 +48,11 @@ public final class NotatorBridge {
     }
 
     public var isReady: Bool { engine != nil }
+
+    /// Releases the underlying Rust engine and flushes/closes SQLite connections deterministically.
+    public func close() {
+        handle = nil
+    }
 
     public func lastError() -> String? {
         guard let engine else { return "Engine not initialized" }
@@ -330,6 +335,28 @@ public final class NotatorBridge {
     public func saveActivePage() -> Bool {
         guard let engine else { return false }
         return notator_page_save(engine)
+    }
+
+    @discardableResult
+    public func enqueueActivePageSave() -> Bool {
+        guard let engine else { return false }
+        return notator_page_save_async(engine)
+    }
+
+    @discardableResult
+    public func flushSaves() -> Bool {
+        guard let engine else { return false }
+        return notator_saves_flush(engine)
+    }
+
+    public func hasPendingSaves() -> Bool {
+        guard let engine else { return false }
+        return notator_saves_has_pending(engine)
+    }
+
+    public func lastSaveError() -> String? {
+        guard let engine else { return "Engine not initialized" }
+        return takeString(notator_saves_last_error(engine))
     }
 
     public func pageInfo(id: String) -> PageSummary? {
