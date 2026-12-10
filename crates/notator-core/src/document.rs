@@ -352,6 +352,26 @@ impl NotatorEngine {
             .create_notebook(title, folder_id, surface, template)
     }
 
+    pub fn create_notebook_with_size(
+        &mut self,
+        title: &str,
+        folder_id: Option<&str>,
+        surface: NotatorPaperSurface,
+        template: NotatorPaperTemplate,
+        width_pt: f32,
+        height_pt: f32,
+    ) -> Result<NotebookSummary, String> {
+        self.clear_error();
+        self.storage.create_notebook_with_size(
+            title,
+            folder_id,
+            surface,
+            template,
+            width_pt,
+            height_pt,
+        )
+    }
+
     pub fn list_notebooks(
         &mut self,
         folder_id: Option<&str>,

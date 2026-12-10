@@ -343,6 +343,36 @@ pub unsafe extern "C" fn notator_notebook_create(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_create_with_size(
+    engine: *mut NotatorEngine,
+    title: *const c_char,
+    folder_id_nullable: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+    width_pt: f32,
+    height_pt: f32,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let title = unsafe { cstr_to_str(title) }.unwrap_or("Untitled Note");
+        let folder_id = unsafe { cstr_to_str(folder_id_nullable) };
+        let res = engine.create_notebook_with_size(
+            title,
+            folder_id,
+            surface,
+            template_kind,
+            width_pt,
+            height_pt,
+        );
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_notebook_list_json(
     engine: *mut NotatorEngine,
     folder_id_nullable: *const c_char,
@@ -1304,6 +1334,63 @@ mod tests {
             let exp_str = CStr::from_ptr(exp_ptr).to_str().unwrap();
             assert!(exp_str.contains("\"strokes\":[{"));
             notator_string_free(exp_ptr);
+
+            notator_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn c_ffi_notebook_create_with_size_preserves_dimensions() {
+        unsafe {
+            let mem = CString::new(":memory:").unwrap();
+            let engine = notator_engine_new(mem.as_ptr());
+            assert!(!engine.is_null());
+
+            let title = CString::new("A4 Landscape").unwrap();
+            let nb_ptr = notator_notebook_create_with_size(
+                engine,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::Sepia,
+                NotatorPaperTemplate::Grid5mm,
+                841.89,
+                595.28,
+            );
+            assert!(!nb_ptr.is_null());
+            let nb_json = CStr::from_ptr(nb_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_ptr);
+
+            let parsed: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            assert!((parsed["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((parsed["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
+
+            // Verify list_notebooks returns matching first_page_width_pt / first_page_height_pt
+            let list_ptr = notator_notebook_list_json(
+                engine,
+                ptr::null(),
+                ptr::null(),
+                false,
+                ptr::null(),
+            );
+            assert!(!list_ptr.is_null());
+            let list_json = CStr::from_ptr(list_ptr).to_str().unwrap().to_string();
+            notator_string_free(list_ptr);
+
+            let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert!((listed[0]["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((listed[0]["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
+
+            // Verify duplicate preserves landscape dimensions too
+            let nb_id = CString::new(parsed["id"].as_str().unwrap()).unwrap();
+            let dup_ptr = notator_notebook_duplicate(engine, nb_id.as_ptr());
+            assert!(!dup_ptr.is_null());
+            let dup_json = CStr::from_ptr(dup_ptr).to_str().unwrap().to_string();
+            notator_string_free(dup_ptr);
+
+            let dup: serde_json::Value = serde_json::from_str(&dup_json).unwrap();
+            assert!((dup["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((dup["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
 
             notator_engine_free(engine);
         }

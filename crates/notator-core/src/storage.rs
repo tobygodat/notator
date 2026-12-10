@@ -76,6 +76,8 @@ pub struct NotebookSummary {
     pub first_page_id: String,
     pub first_page_surface: u32,
     pub first_page_template: u32,
+    pub first_page_width_pt: f32,
+    pub first_page_height_pt: f32,
     pub tags: Vec<TagRef>,
 }
 
@@ -91,6 +93,8 @@ pub struct NotebookDetail {
     pub first_page_id: String,
     pub first_page_surface: u32,
     pub first_page_template: u32,
+    pub first_page_width_pt: f32,
+    pub first_page_height_pt: f32,
     pub tags: Vec<TagRef>,
     pub pages: Vec<PageInfo>,
 }
@@ -354,9 +358,38 @@ impl Storage {
         surface: NotatorPaperSurface,
         template: NotatorPaperTemplate,
     ) -> Result<NotebookSummary, String> {
+        self.create_notebook_with_size(
+            title,
+            folder_id,
+            surface,
+            template,
+            DEFAULT_PAGE_WIDTH_PT,
+            DEFAULT_PAGE_HEIGHT_PT,
+        )
+    }
+
+    pub fn create_notebook_with_size(
+        &self,
+        title: &str,
+        folder_id: Option<&str>,
+        surface: NotatorPaperSurface,
+        template: NotatorPaperTemplate,
+        width_pt: f32,
+        height_pt: f32,
+    ) -> Result<NotebookSummary, String> {
         let nb_id = generate_id("nb");
         let page_id = generate_id("pg");
         let now = now_unix_sec();
+        let w = if width_pt > 32.0 {
+            width_pt
+        } else {
+            DEFAULT_PAGE_WIDTH_PT
+        };
+        let h = if height_pt > 32.0 {
+            height_pt
+        } else {
+            DEFAULT_PAGE_HEIGHT_PT
+        };
         let clean_title = title.trim();
         let final_title = if clean_title.is_empty() {
             "Untitled Note"
@@ -385,8 +418,8 @@ impl Storage {
             pg_stmt.bind_text(2, &nb_id)?;
             pg_stmt.bind_i64(3, surface as i64)?;
             pg_stmt.bind_i64(4, template as i64)?;
-            pg_stmt.bind_f64(5, DEFAULT_PAGE_WIDTH_PT as f64)?;
-            pg_stmt.bind_f64(6, DEFAULT_PAGE_HEIGHT_PT as f64)?;
+            pg_stmt.bind_f64(5, w as f64)?;
+            pg_stmt.bind_f64(6, h as f64)?;
             pg_stmt.bind_i64(7, now)?;
             pg_stmt.bind_blob(8, &[])?;
             pg_stmt.execute()?;
@@ -412,6 +445,8 @@ impl Storage {
             first_page_id: page_id,
             first_page_surface: surface as u32,
             first_page_template: template as u32,
+            first_page_width_pt: w,
+            first_page_height_pt: h,
             tags: Vec::new(),
         })
     }
@@ -490,6 +525,8 @@ impl Storage {
                 first_page_id: first.map_or_else(String::new, |p| p.id.clone()),
                 first_page_surface: first.map_or(0, |p| p.surface),
                 first_page_template: first.map_or(0, |p| p.template),
+                first_page_width_pt: first.map_or(DEFAULT_PAGE_WIDTH_PT, |p| p.width_pt),
+                first_page_height_pt: first.map_or(DEFAULT_PAGE_HEIGHT_PT, |p| p.height_pt),
                 tags,
             });
         }
@@ -527,6 +564,8 @@ impl Storage {
             first_page_id: first.map_or_else(String::new, |p| p.id.clone()),
             first_page_surface: first.map_or(0, |p| p.surface),
             first_page_template: first.map_or(0, |p| p.template),
+            first_page_width_pt: first.map_or(DEFAULT_PAGE_WIDTH_PT, |p| p.width_pt),
+            first_page_height_pt: first.map_or(DEFAULT_PAGE_HEIGHT_PT, |p| p.height_pt),
             tags,
             pages,
         }))
@@ -651,6 +690,8 @@ impl Storage {
             first_page_id,
             first_page_surface: orig.first_page_surface,
             first_page_template: orig.first_page_template,
+            first_page_width_pt: orig.first_page_width_pt,
+            first_page_height_pt: orig.first_page_height_pt,
             tags: orig.tags,
         })
     }

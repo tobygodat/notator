@@ -130,14 +130,44 @@ public final class NotatorBridge {
         title: String,
         folderId: String?,
         surface: NotatorTokens.PaperSurface,
-        template: NotatorTokens.PaperTemplate
+        template: NotatorTokens.PaperTemplate,
+        widthPt: Float = 612,
+        heightPt: Float = 792
+    ) -> String? {
+        createNotebookWithSize(
+            title: title,
+            folderId: folderId,
+            surface: surface,
+            template: template,
+            widthPt: widthPt,
+            heightPt: heightPt
+        )
+    }
+
+    public func createNotebookWithSize(
+        title: String,
+        folderId: String?,
+        surface: NotatorTokens.PaperSurface,
+        template: NotatorTokens.PaperTemplate,
+        widthPt: Float,
+        heightPt: Float
     ) -> String? {
         guard let engine else { return nil }
         let cSurface = NotatorPaperSurface(rawValue: UInt32(surface.rawValue))
         let cTemplate = NotatorPaperTemplate(rawValue: UInt32(template.rawValue))
         guard let json = title.withCString({ cTitle in
             withOptionalCString(folderId) { cFolder in
-                takeString(notator_notebook_create(engine, cTitle, cFolder, cSurface, cTemplate))
+                takeString(
+                    notator_notebook_create_with_size(
+                        engine,
+                        cTitle,
+                        cFolder,
+                        cSurface,
+                        cTemplate,
+                        widthPt,
+                        heightPt
+                    )
+                )
             }
         }) else { return nil }
         return decode(NotebookItem.self, from: json)?.id

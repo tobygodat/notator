@@ -184,7 +184,8 @@ struct LibraryGridView: View {
     }
 
     private func notebookGridCard(_ notebook: NotebookItem) -> some View {
-        Button {
+        let aspect = CGFloat(notebook.firstPageWidthPt / max(notebook.firstPageHeightPt, 1))
+        return Button {
             onOpenNotebook(notebook.id)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
@@ -194,11 +195,11 @@ struct LibraryGridView: View {
                         pageId: notebook.firstPageId,
                         surface: notebook.coverSurface,
                         template: notebook.coverTemplate,
-                        widthPt: 612,
-                        heightPt: 792,
+                        widthPt: notebook.firstPageWidthPt,
+                        heightPt: notebook.firstPageHeightPt,
                         revision: store.thumbnailRevision
                     )
-                    .aspectRatio(612.0 / 792.0, contentMode: .fit)
+                    .aspectRatio(aspect, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous)
@@ -247,21 +248,24 @@ struct LibraryGridView: View {
                         onOpenNotebook(notebook.id)
                     } label: {
                         HStack(spacing: 12) {
+                            let thumbW: CGFloat = notebook.isFirstPageLandscape ? 46 : 36
+                            let thumbH: CGFloat = notebook.isFirstPageLandscape ? 34 : 46
                             PageVectorThumbnailView(
                                 bridge: store.bridge,
                                 pageId: notebook.firstPageId,
                                 surface: notebook.coverSurface,
                                 template: notebook.coverTemplate,
-                                widthPt: 612,
-                                heightPt: 792,
+                                widthPt: notebook.firstPageWidthPt,
+                                heightPt: notebook.firstPageHeightPt,
                                 revision: store.thumbnailRevision
                             )
-                            .frame(width: 36, height: 46)
+                            .frame(width: thumbW, height: thumbH)
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
                             )
+                            .frame(width: 46, height: 46)
 
                             Text(notebook.title)
                                 .font(NotatorTokens.Typography.cardTitle)
@@ -305,7 +309,7 @@ struct LibraryGridView: View {
         VStack(spacing: 14) {
             Spacer()
             Button {
-                if let id = store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted) {
+                if let id = store.createNotebook(preset: store.defaultNewNotePreset) {
                     onOpenNotebook(id)
                 }
             } label: {

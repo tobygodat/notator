@@ -1,7 +1,8 @@
 import SwiftUI
+import UIKit
 
 /// Claude-inspired calm collapsible sidebar (300pt ideal width / interactive overlay drawer in portrait).
-/// Header row: Serif `Notator` wordmark + instant terracotta `+` button with `.contextMenu` presets.
+/// Header row: Serif `Notator` wordmark + snappy terracotta `+` button (0ms tap quick-create, 190ms hold setup popover).
 /// 42pt search pill, core views with `@Namespace` sliding selection pill, folders with 44x44pt `+`, and `#tag` pills.
 struct LibrarySidebarView: View {
     @Bindable var store: NotatorStore
@@ -16,7 +17,7 @@ struct LibrarySidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header Row: Serif wordmark + instant 0ms tap `+` CTA (long-press contextMenu for presets)
+            // Header Row: Serif wordmark + instant 0ms tap / 190ms hold `+` CTA
             HStack(spacing: 12) {
                 Text("Notator")
                     .font(NotatorTokens.Typography.wordmark)
@@ -25,55 +26,23 @@ struct LibrarySidebarView: View {
 
                 Spacer()
 
-                Button {
-                    store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
-                    onNoteCreated()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(NotatorTokens.accentPrimary)
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                    }
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(NotatorPressButtonStyle())
-                .contextMenu {
-                    Button {
-                        store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
+                QuickHoldNewNoteButton(
+                    isSetupPresented: store.isNewNoteSetupPresented,
+                    onQuickTap: {
+                        store.isNewNoteSetupPresented = false
+                        store.createNotebook(preset: store.defaultNewNotePreset)
                         onNoteCreated()
-                    } label: {
-                        Label("Dotted · Alabaster", systemImage: "circle.grid.3x3")
+                    },
+                    onHoldTriggered: {
+                        withAnimation(
+                            reduceMotion
+                                ? .easeOut(duration: 0.14)
+                                : .spring(duration: 0.18, bounce: 0.08)
+                        ) {
+                            store.isNewNoteSetupPresented = true
+                        }
                     }
-                    Button {
-                        store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .ruledStandard)
-                        onNoteCreated()
-                    } label: {
-                        Label("Ruled · Alabaster", systemImage: "text.justify.left")
-                    }
-                    Button {
-                        store.createNotebook(title: "Untitled Note", surface: .purePaper, template: .blank)
-                        onNoteCreated()
-                    } label: {
-                        Label("Blank · Pure Paper", systemImage: "doc")
-                    }
-                    Button {
-                        store.createNotebook(title: "Untitled Note", surface: .sepia, template: .cornell)
-                        onNoteCreated()
-                    } label: {
-                        Label("Cornell · Sepia", systemImage: "rectangle.split.2x1")
-                    }
-                    Button {
-                        store.createNotebook(title: "Untitled Note", surface: .warmCharcoalDark, template: .grid)
-                        onNoteCreated()
-                    } label: {
-                        Label("Grid · Dark Paper", systemImage: "grid")
-                    }
-                }
-                .accessibilityLabel("New Note")
+                )
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -300,6 +269,139 @@ struct LibrarySidebarView: View {
         isCreatingFolder = false
         folderFieldFocused = false
         newFolderName = ""
+    }
+}
+
+// MARK: - Snappy 190ms Hold `+` New Note Button (0ms Tap Latency, Zero Native Context-Menu Lag)
+
+private struct QuickHoldNewNoteButton: View {
+    let isSetupPresented: Bool
+    var onQuickTap: () -> Void
+    var onHoldTriggered: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPressed: Bool = false
+    @State private var holdProgress: CGFloat = 0
+    @State private var isRebounding: Bool = false
+    @State private var didTriggerHold: Bool = false
+    @State private var pressActive: Bool = false
+    @State private var holdTask: Task<Void, Never>? = nil
+    @State private var reboundTask: Task<Void, Never>? = nil
+
+    private var buttonScale: CGFloat {
+        if reduceMotion { return 1.0 }
+        if isRebounding { return 1.06 }
+        if isPressed { return 0.90 }
+        return 1.0
+    }
+
+    var body: some View {
+        ZStack {
+            // Subtle terracotta radial progress halo filling over 190ms hold
+            Circle()
+                .trim(from: 0, to: holdProgress)
+                .stroke(
+                    NotatorTokens.accentPrimary.opacity(0.65),
+                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                )
+                .rotationEffect(.degrees(-90))
+                .frame(width: 44, height: 44)
+                .opacity(holdProgress > 0.01 ? 1.0 : 0.0)
+
+            Circle()
+                .fill(isSetupPresented ? NotatorTokens.accentPressed : NotatorTokens.accentPrimary)
+                .frame(width: 38, height: 38)
+
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .rotationEffect(.degrees(isSetupPresented && !reduceMotion ? 45 : 0))
+        }
+        .scaleEffect(buttonScale)
+        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+        .contentShape(Rectangle())
+        .popoverAnchor(.newNoteButton)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let drift = hypot(value.translation.width, value.translation.height)
+                    if !pressActive {
+                        pressActive = true
+                        didTriggerHold = false
+                        let medium = UIImpactFeedbackGenerator(style: .medium)
+                        medium.prepare()
+
+                        withAnimation(.easeOut(duration: 0.08)) {
+                            isPressed = true
+                        }
+                        if !reduceMotion {
+                            withAnimation(.linear(duration: 0.19)) {
+                                holdProgress = 1.0
+                            }
+                        }
+
+                        holdTask?.cancel()
+                        holdTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(190))
+                            guard !Task.isCancelled, pressActive else { return }
+                            didTriggerHold = true
+                            medium.impactOccurred(intensity: 0.85)
+                            withAnimation(.easeOut(duration: 0.08)) {
+                                holdProgress = 0
+                                isPressed = false
+                                isRebounding = true
+                            }
+                            reboundTask?.cancel()
+                            reboundTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(90))
+                                guard !Task.isCancelled else { return }
+                                withAnimation(.spring(duration: 0.18, bounce: 0.08)) {
+                                    isRebounding = false
+                                }
+                            }
+                            onHoldTriggered()
+                        }
+                    } else if !didTriggerHold && drift >= 28 {
+                        // Finger drifted away before 190ms -> cancel hold cleanly
+                        cancelHoldState()
+                    }
+                }
+                .onEnded { value in
+                    let drift = hypot(value.translation.width, value.translation.height)
+                    let wasHold = didTriggerHold
+                    let wasActive = pressActive
+                    cancelHoldState()
+                    if wasActive && !wasHold && drift < 36 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                        onQuickTap()
+                    }
+                }
+        )
+        .onDisappear {
+            holdTask?.cancel()
+            reboundTask?.cancel()
+        }
+        .accessibilityElement()
+        .accessibilityLabel("New Note")
+        .accessibilityHint("Tap to create a note immediately, or press and hold for paper and template options")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            onQuickTap()
+        }
+        .accessibilityAction(named: "New Note Options") {
+            onHoldTriggered()
+        }
+    }
+
+    private func cancelHoldState() {
+        holdTask?.cancel()
+        holdTask = nil
+        pressActive = false
+        didTriggerHold = false
+        withAnimation(.easeOut(duration: 0.12)) {
+            isPressed = false
+            holdProgress = 0
+        }
     }
 }
 

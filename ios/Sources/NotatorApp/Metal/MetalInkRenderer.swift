@@ -190,6 +190,7 @@ final class MetalInkRenderer {
         var hoverState: PencilHoverState
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
+        var lockedTileZoom: CGFloat? = nil
         var benchmarkFrameId: Int = -1
     }
 
@@ -229,7 +230,7 @@ final class MetalInkRenderer {
         let visibleClipped = visiblePage.intersection(pageBounds)
 
         let (lodBucket, tileWorldPts) = TileCache.lodBucket(
-            for: state.camera.zoom,
+            for: state.lockedTileZoom ?? state.camera.zoom,
             screenScale: state.contentScale
         )
         tileCache.pruneOtherLodBuckets(for: state.page.id, keeping: lodBucket)

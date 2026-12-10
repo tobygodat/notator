@@ -58,8 +58,13 @@ public final class NotatorStore {
     public var canUndo: Bool = false
     public var canRedo: Bool = false
     public var currentRelativeZoom: CGFloat = 1.0
+    public var isZoomInteracting: Bool = false
     public var canvasRevision: Int = 0
     public var thumbnailRevision: Int = 0
+
+    // Default quick-create preset + root-anchored New Note setup popover state
+    public var defaultNewNotePreset: NewNotePreset = NewNotePreset()
+    public var isNewNoteSetupPresented: Bool = false
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
@@ -154,7 +159,9 @@ public final class NotatorStore {
         title: String = "Untitled Note",
         folderId: String? = nil,
         surface: NotatorTokens.PaperSurface = .warmAlabaster,
-        template: NotatorTokens.PaperTemplate = .dotted
+        template: NotatorTokens.PaperTemplate = .dotted,
+        widthPt: Float = 612,
+        heightPt: Float = 792
     ) -> String? {
         let targetFolder: String? = if let folderId {
             folderId
@@ -164,16 +171,34 @@ public final class NotatorStore {
             nil
         }
 
-        guard let newId = bridge.createNotebook(
+        guard let newId = bridge.createNotebookWithSize(
             title: title,
             folderId: targetFolder,
             surface: surface,
-            template: template
+            template: template,
+            widthPt: widthPt,
+            heightPt: heightPt
         ) else { return nil }
 
         reloadLibrary()
         openNotebook(id: newId)
         return newId
+    }
+
+    @discardableResult
+    public func createNotebook(
+        preset: NewNotePreset,
+        title: String = "Untitled Note",
+        folderId: String? = nil
+    ) -> String? {
+        createNotebook(
+            title: title,
+            folderId: folderId,
+            surface: preset.surface,
+            template: preset.template,
+            widthPt: preset.widthPoints,
+            heightPt: preset.heightPoints
+        )
     }
 
     public func openNotebook(id: String) {
@@ -305,11 +330,24 @@ public final class NotatorStore {
         canvasRevision &+= 1
     }
 
-    public func addPageToActiveNotebook() {
+    public func addPageToActiveNotebook(
+        surface: NotatorTokens.PaperSurface? = nil,
+        template: NotatorTokens.PaperTemplate? = nil,
+        widthPt: Float? = nil,
+        heightPt: Float? = nil
+    ) {
         guard let nb = activeNotebook else { return }
-        let surface = activePage?.paperSurface ?? .warmAlabaster
-        let template = activePage?.template ?? .dotted
-        guard bridge.addPage(notebookId: nb.id, surface: surface, template: template) != nil else { return }
+        let resolvedSurface = surface ?? activePage?.paperSurface ?? .warmAlabaster
+        let resolvedTemplate = template ?? activePage?.template ?? .dotted
+        let resolvedWidth = widthPt ?? activePage?.widthPoints ?? 612
+        let resolvedHeight = heightPt ?? activePage?.heightPoints ?? 792
+        guard bridge.addPage(
+            notebookId: nb.id,
+            surface: resolvedSurface,
+            template: resolvedTemplate,
+            widthPt: resolvedWidth,
+            heightPt: resolvedHeight
+        ) != nil else { return }
         flushPendingPageSave(force: true)
         if let refreshed = bridge.getNotebookDetail(id: nb.id) {
             activeNotebook = refreshed
@@ -568,8 +606,12 @@ public final class NotatorStore {
         }
     }
 
-    public func resetZoom() {
-        canvasView?.resetZoomToFitWidth()
+    public func resetZoom(animated: Bool = true) {
+        canvasView?.resetZoomToFit(animated: animated)
+    }
+
+    public func fitPageWidth(animated: Bool = true) {
+        canvasView?.fitToWidth(animated: animated)
     }
 
     // MARK: - 120Hz On-Device Ink Benchmark Harness

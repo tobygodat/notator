@@ -12,6 +12,7 @@ private struct IsolatedInkCanvasHost: View {
                 store: store,
                 page: page,
                 toolSettings: store.toolSettings,
+                dockEdge: store.dockEdge,
                 canvasRevision: store.canvasRevision
             )
             .ignoresSafeArea()
@@ -35,6 +36,8 @@ struct EditorCanvasScreen: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shareSheetURL: IdentifiableURL? = nil
+    @State private var isZoomPillVisible: Bool = false
+    @State private var zoomPillFadeTask: Task<Void, Never>? = nil
 
     private var chromeOpacity: Double {
         if store.focusMode { return 0.0 }
@@ -175,8 +178,48 @@ struct EditorCanvasScreen: View {
                     .allowsHitTesting(false)
                     .animation(.easeOut(duration: 0.15), value: store.whisperToastText)
                 }
+
+                // 9. Quiet Floating Zoom Pill (shows when off 100% Fit Page, auto-fades after 2.2s)
+                if isZoomPillVisible && !store.focusMode && abs(store.currentRelativeZoom - 1.0) > 0.03 {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                store.resetZoom(animated: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(NotatorTokens.accentPrimary)
+                                    Text("\(Int(round(store.currentRelativeZoom * 100)))%")
+                                        .font(NotatorTokens.Typography.numericReadout)
+                                        .foregroundStyle(NotatorTokens.inkPrimary)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .floatingPillSurface(cornerRadius: 18)
+                            }
+                            .buttonStyle(NotatorPressButtonStyle())
+                            .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
+                            .padding(.trailing, NotatorTokens.Layout.chromeInset)
+                            .accessibilityLabel("Zoom \(Int(round(store.currentRelativeZoom * 100))) percent, tap to fit page")
+                        }
+                        Spacer()
+                    }
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: isZoomPillVisible)
+                }
             }
             .coordinateSpace(name: "NotatorChrome")
+            .onChange(of: store.currentRelativeZoom) { _, newZoom in
+                updateZoomPillVisibility(relativeZoom: newZoom, interacting: store.isZoomInteracting)
+            }
+            .onChange(of: store.isZoomInteracting) { _, interacting in
+                updateZoomPillVisibility(relativeZoom: store.currentRelativeZoom, interacting: interacting)
+            }
+            .onDisappear {
+                zoomPillFadeTask?.cancel()
+            }
             .overlayPreferenceValue(PopoverAnchorPreferenceKey.self) { anchors in
                 AnchoredPopoverOverlay(
                     store: store,
@@ -265,6 +308,33 @@ struct EditorCanvasScreen: View {
         .padding(.horizontal, 6)
         .frame(height: 46)
         .solidPopoverSurface(cornerRadius: 23)
+    }
+
+    private func updateZoomPillVisibility(relativeZoom: CGFloat, interacting: Bool) {
+        zoomPillFadeTask?.cancel()
+        zoomPillFadeTask = nil
+        guard abs(relativeZoom - 1.0) > 0.03 else {
+            if isZoomPillVisible {
+                withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
+                    isZoomPillVisible = false
+                }
+            }
+            return
+        }
+        if !isZoomPillVisible {
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                isZoomPillVisible = true
+            }
+        }
+        if !interacting {
+            zoomPillFadeTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(2200))
+                guard !Task.isCancelled else { return }
+                withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
+                    isZoomPillVisible = false
+                }
+            }
+        }
     }
 
     private func triggerPDFExport() {
