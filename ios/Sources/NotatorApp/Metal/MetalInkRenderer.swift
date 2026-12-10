@@ -638,8 +638,8 @@ final class MetalInkRenderer {
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_HIGHLIGHTER
                                 ) { hlBuf in
-                                    guard hlBuf.count >= 3,
-                                          let tile = tileCache.tile(for: hlKey, pageRect: tileRect)
+                                    guard let crop = annotationPixelBounds(hlBuf, in: tileRect),
+                                          let tile = tileCache.tile(for: hlKey, pageRect: tileRect, pixelCrop: crop)
                                     else { return }
                                     rasterizePDFHighlighterTile(
                                         tile,
@@ -683,8 +683,8 @@ final class MetalInkRenderer {
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_INK
                                 ) { inkBuf in
-                                    guard inkBuf.count >= 3,
-                                          let tile = tileCache.tile(for: inkKey, pageRect: tileRect)
+                                    guard let crop = annotationPixelBounds(inkBuf, in: tileRect),
+                                          let tile = tileCache.tile(for: inkKey, pageRect: tileRect, pixelCrop: crop)
                                     else { return }
                                     rasterizePDFInkTile(
                                         tile,
@@ -1009,10 +1009,10 @@ final class MetalInkRenderer {
                     for i in entry.hlTileStart..<hlEnd {
                         let tile = visiblePDFHighlightTilesScratch[i]
                         let tileDocRect = CGRect(
-                            x: docFrame.minX + tile.pageRect.minX,
-                            y: docFrame.minY + tile.pageRect.minY,
-                            width: tile.pageRect.width,
-                            height: tile.pageRect.height
+                            x: docFrame.minX + tile.textureRect.minX,
+                            y: docFrame.minY + tile.textureRect.minY,
+                            width: tile.textureRect.width,
+                            height: tile.textureRect.height
                         )
                         blitQuad(texture: tile.texture, docRect: tileDocRect)
                     }
@@ -1034,10 +1034,10 @@ final class MetalInkRenderer {
                     for i in entry.tileStart..<tileEnd {
                         let tile = visibleTilesScratch[i]
                         let tileDocRect = CGRect(
-                            x: docFrame.minX + tile.pageRect.minX,
-                            y: docFrame.minY + tile.pageRect.minY,
-                            width: tile.pageRect.width,
-                            height: tile.pageRect.height
+                            x: docFrame.minX + tile.textureRect.minX,
+                            y: docFrame.minY + tile.textureRect.minY,
+                            width: tile.textureRect.width,
+                            height: tile.textureRect.height
                         )
                         blitQuad(texture: tile.texture, docRect: tileDocRect)
                     }
@@ -1268,8 +1268,8 @@ final class MetalInkRenderer {
         page: PageSummary,
         arena: inout FrameVertexArena
     ) {
-        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let pixelsPerPoint = Float(tile.texture.width) / Float(tile.textureRect.width)
+        let tileProj = Self.makeTileProjection(tileRect: tile.textureRect)
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
@@ -1295,6 +1295,27 @@ final class MetalInkRenderer {
 
     // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
 
+    /// Bound the annotation geometry conservatively on the original tile's texel grid.
+    private func annotationPixelBounds(_ vertices: UnsafeBufferPointer<NotatorInkVertex>, in cell: CGRect) -> CGRect? {
+        guard vertices.count >= 3 else { return nil }
+        var lo = SIMD2<Float>(repeating: .infinity)
+        var hi = SIMD2<Float>(repeating: -.infinity)
+        for vertex in vertices {
+            let point = SIMD2(vertex.x, vertex.y)
+            lo = simd_min(lo, point)
+            hi = simd_max(hi, point)
+        }
+        let covered = CGRect(x: CGFloat(lo.x), y: CGFloat(lo.y),
+                             width: CGFloat(hi.x - lo.x), height: CGFloat(hi.y - lo.y)).intersection(cell)
+        guard !covered.isNull else { return nil }
+        let density = CGFloat(TileCache.tilePixelSize) / cell.width
+        let local = covered.offsetBy(dx: -cell.minX, dy: -cell.minY)
+        // Preserve the original sample grid and a transparent texel for bilinear filtering.
+        let pixels = local.applying(CGAffineTransform(scaleX: density, y: density))
+            .insetBy(dx: -1, dy: -1).integral
+        return pixels.intersection(CGRect(x: 0, y: 0, width: TileCache.tilePixelSize, height: TileCache.tilePixelSize))
+    }
+
     /// Rasterizes transparent premultiplied max-blended highlighters for an annotated PDF tile.
     private func rasterizePDFHighlighterTile(
         _ tile: CachedTile,
@@ -1303,8 +1324,8 @@ final class MetalInkRenderer {
         page: PageSummary,
         arena: inout FrameVertexArena
     ) {
-        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let pixelsPerPoint = Float(tile.texture.width) / Float(tile.textureRect.width)
+        let tileProj = Self.makeTileProjection(tileRect: tile.textureRect)
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
@@ -1337,8 +1358,8 @@ final class MetalInkRenderer {
         page: PageSummary,
         arena: inout FrameVertexArena
     ) {
-        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let pixelsPerPoint = Float(tile.texture.width) / Float(tile.textureRect.width)
+        let tileProj = Self.makeTileProjection(tileRect: tile.textureRect)
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
@@ -1824,8 +1845,8 @@ final class MetalInkRenderer {
     }
 
     private static func makeTileProjection(tileRect: CGRect) -> simd_float4x4 {
-        let w = Float(max(tileRect.width, 1))
-        let h = Float(max(tileRect.height, 1))
+        let w = Float(tileRect.width)
+        let h = Float(tileRect.height)
         let ox = Float(tileRect.minX)
         let oy = Float(tileRect.minY)
 
