@@ -39,30 +39,17 @@ final class MetalInkCanvasUIView: UIView {
     private let renderer: MetalInkRenderer?
     private weak var store: NotatorStore?
 
-    var currentPage: PageSummary {
-        didSet {
-            if oldValue.id != currentPage.id {
-                stopCameraPhysics()
-                lockedTileZoom = nil
-                hasInitializedCamera = false
-                isStrokeActive = false
-                pendingCommittedDirtyRect = nil
-                if bounds.width > 10 && bounds.height > 10 {
-                    fitPageToViewport(animated: false)
-                    hasInitializedCamera = true
-                    recordViewportGeometry()
-                }
-                renderer?.tileCache.prunePages(keeping: [currentPage.id])
-                requestRedraw()
-            } else if oldValue.paperSurface != currentPage.paperSurface ||
-                oldValue.template != currentPage.template
-            {
-                pendingCommittedDirtyRect = nil
-                renderer?.tileCache.invalidatePage(currentPage.id)
-                requestRedraw()
-            }
-        }
-    }
+    private static let pageGap: CGFloat = 24.0
+    private static let pullToAddThreshold: CGFloat = 78.0
+
+    private(set) var pages: [PageSummary]
+    private(set) var pageLayouts: [PageLayoutFrame] = []
+    private(set) var docSize: CGSize = CGSize(width: 612, height: 792)
+    private var activePageIndexInStack: Int = 0
+    private var currentNotebookId: String = ""
+    private var programmaticScrollTargetPage: Int? = nil
+
+    var currentPage: PageSummary
 
     var dockEdge: DockEdge = .bottom {
         didSet {
@@ -76,6 +63,9 @@ final class MetalInkCanvasUIView: UIView {
         didSet {
             if oldValue != toolSettings {
                 panGesture?.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
+                if oldValue.isRulerVisible != toolSettings.isRulerVisible {
+                    updateRulerVisibility(toolSettings.isRulerVisible)
+                }
                 syncBrushToCore()
                 if hoverState.isVisible {
                     requestRedraw()
@@ -165,7 +155,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private var isUserInteracting: Bool {
-        activeStylusTouch != nil || isPanning || isPinching || isCameraPhysicsActive
+        activeStylusTouch != nil || !rulerTouches.isEmpty || isPanning || isPinching || isCameraPhysicsActive
     }
 
     // Optional live benchmark hooks (nil during normal writing)
@@ -199,12 +189,28 @@ final class MetalInkCanvasUIView: UIView {
     private var wasOutsideDetentBand: Bool = true
     private var lastSyncedZoomPercent: Int = 100
 
-    // Active touch / stylus state
+    // Pull-to-Add Page at bottom state
+    private var wasPullToAddArmed: Bool = false
+
+    // Active touch / stylus / lasso transform state
+    private enum LassoDragMode: Equatable {
+        case none
+        case translate
+        case scaleCorner(cornerIndex: Int) // 0=TL, 1=TR, 2=BR, 3=BL
+        case rotate
+    }
+
     private var activeStylusTouch: UITouch?
     private var isStrokeActive: Bool = false
     private var pendingCommittedDirtyRect: CGRect?
-    private var isDraggingLassoSelection: Bool = false
-    private var lastLassoPagePoint: CGPoint = .zero
+    private var lassoDragMode: LassoDragMode = .none
+    private var lassoStartBounds: CGRect = .null
+    private var lassoPivotPage: CGPoint = .zero
+    private var lassoStartTouchPage: CGPoint = .zero
+    private var lassoStartVectorLen: CGFloat = 1.0
+    private var lassoStartAngle: CGFloat = 0.0
+    private var lassoLastDetentIndex: Int? = nil
+    private var lassoWasAtUnityScale: Bool = true
     private var activeStrokeStartTime: CFTimeInterval = 0
     private var lastStylusPagePoint: CGPoint = .zero
     private var lastStylusMoveTime: CFTimeInterval = 0
@@ -215,6 +221,16 @@ final class MetalInkCanvasUIView: UIView {
     private var predictedScratch: [NotatorInputSample] = []
     private var estimatedScratch: [NotatorInputSample] = []
     private var lastReportedAutoFade: Bool = false
+
+    // 120Hz Translucent Straightedge / Ruler state
+    private var straightedge = StraightedgeState()
+    private var hasPositionedRulerOnce: Bool = false
+    private var activeRulerSnapEdge: RulerSnapEdge = .none
+    private var rulerTouches: [UITouch] = []
+    private var rulerDragStartCenter: CGPoint = .zero
+    private var rulerDragStartAngle: CGFloat = 0
+    private var rulerTouchStartCentroid: CGPoint = .zero
+    private var rulerTouchStartAngle: CGFloat = 0
 
     // Dissolve animations (140ms ease-out after Scribble-to-Erase lift)
     private var dissolvingGroups: [DissolvingVertices] = []
@@ -243,7 +259,10 @@ final class MetalInkCanvasUIView: UIView {
         self.bridge = store.bridge
         self.renderer = store.renderer
         self.store = store
+        let initialPages = store.activeNotebook?.pages ?? [page]
+        self.pages = initialPages.isEmpty ? [page] : initialPages
         self.currentPage = page
+        self.currentNotebookId = page.notebookId
         self.dockEdge = store.dockEdge
         self.lastDockEdge = store.dockEdge
         self.toolSettings = store.toolSettings
@@ -257,6 +276,11 @@ final class MetalInkCanvasUIView: UIView {
         estimatedScratch.reserveCapacity(32)
         scribbleSnapshotVertices.reserveCapacity(512)
         panVelocitySamples.reserveCapacity(16)
+        rulerTouches.reserveCapacity(2)
+
+        rebuildPageLayouts()
+        syncActivePageIndexFromCurrentPage()
+        straightedge.isVisible = store.toolSettings.isRulerVisible
 
         configureMetalLayer()
         configureGestures()
@@ -327,7 +351,221 @@ final class MetalInkCanvasUIView: UIView {
         handleViewportGeometryChangedIfNeeded()
     }
 
-    // MARK: - Demand-Driven Rendering
+    // MARK: - Multi-Page Document Stack Layout & Coordinate Mapping
+
+    func updateDocument(pages incomingPages: [PageSummary], activePage: PageSummary) {
+        let resolvedPages = incomingPages.isEmpty ? [activePage] : incomingPages
+        let isNotebookSwitch = (activePage.notebookId != currentNotebookId) ||
+            (!currentNotebookId.isEmpty && !pages.contains(where: { $0.id == activePage.id }) &&
+             activePage.notebookId != pages.first?.notebookId)
+
+        if isNotebookSwitch {
+            stopCameraPhysics()
+            lockedTileZoom = nil
+            hasInitializedCamera = false
+            isStrokeActive = false
+            pendingCommittedDirtyRect = nil
+            lassoDragMode = .none
+            activeRulerSnapEdge = .none
+            resetPullToAddIndicator()
+
+            currentNotebookId = activePage.notebookId
+            pages = resolvedPages
+            currentPage = activePage
+            rebuildPageLayouts()
+            syncActivePageIndexFromCurrentPage()
+            syncBrushToCore()
+
+            if bounds.width > 10 && bounds.height > 10 {
+                applyPreferredFitMode(animated: false)
+                hasInitializedCamera = true
+                recordViewportGeometry()
+            }
+            renderer?.tileCache.prunePages(keeping: [activePage.id])
+            requestRedraw()
+            return
+        }
+
+        // Same notebook: invalidate any page whose appearance or PDF background changed
+        let prevPageById = Dictionary(uniqueKeysWithValues: pages.map { ($0.id, $0) })
+        let prevActivePage = currentPage
+        var needsVisualRefresh = (resolvedPages.count != pages.count)
+
+        for p in resolvedPages {
+            if let old = prevPageById[p.id] {
+                if old.paperSurface != p.paperSurface ||
+                    old.template != p.template ||
+                    old.pdfAssetId != p.pdfAssetId ||
+                    old.pdfPageIndex != p.pdfPageIndex ||
+                    old.widthPoints != p.widthPoints ||
+                    old.heightPoints != p.heightPoints
+                {
+                    if p.id == activePage.id {
+                        pendingCommittedDirtyRect = nil
+                    }
+                    renderer?.tileCache.invalidatePage(p.id)
+                    needsVisualRefresh = true
+                }
+            } else {
+                needsVisualRefresh = true
+            }
+        }
+
+        let layoutsChanged = resolvedPages != pages
+        pages = resolvedPages
+        currentPage = activePage
+        if layoutsChanged {
+            rebuildPageLayouts()
+        }
+        syncActivePageIndexFromCurrentPage()
+
+        if bounds.width > 10 && bounds.height > 10 {
+            let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
+            fitPageZoom = metrics.fitPage
+            fitWidthZoom = metrics.fitWidth
+        }
+
+        if prevActivePage.paperSurface != activePage.paperSurface ||
+            prevActivePage.hasPDFBackground != activePage.hasPDFBackground
+        {
+            syncBrushToCore()
+        }
+
+        if needsVisualRefresh || layoutsChanged {
+            requestRedraw()
+        }
+    }
+
+    private func rebuildPageLayouts() {
+        let list = pages.isEmpty ? [currentPage] : pages
+        let maxW = list.reduce(CGFloat(100)) { max($0, CGFloat($1.widthPoints)) }
+        var layouts: [PageLayoutFrame] = []
+        layouts.reserveCapacity(list.count)
+        var cursorY: CGFloat = 0
+        for (idx, p) in list.enumerated() {
+            let w = CGFloat(max(p.widthPoints, 100))
+            let h = CGFloat(max(p.heightPoints, 100))
+            let x = (maxW - w) * 0.5
+            layouts.append(
+                PageLayoutFrame(
+                    page: p,
+                    docFrame: CGRect(x: x, y: cursorY, width: w, height: h),
+                    index: idx
+                )
+            )
+            cursorY += h
+            if idx + 1 < list.count {
+                cursorY += Self.pageGap
+            }
+        }
+        pageLayouts = layouts
+        docSize = CGSize(width: maxW, height: max(cursorY, 100))
+    }
+
+    private func syncActivePageIndexFromCurrentPage() {
+        if let idx = pageLayouts.firstIndex(where: { $0.page.id == currentPage.id }) {
+            activePageIndexInStack = idx
+        } else {
+            activePageIndexInStack = min(max(activePageIndexInStack, 0), max(pageLayouts.count - 1, 0))
+        }
+    }
+
+    private var activePageLayout: PageLayoutFrame {
+        if pageLayouts.indices.contains(activePageIndexInStack),
+           pageLayouts[activePageIndexInStack].page.id == currentPage.id
+        {
+            return pageLayouts[activePageIndexInStack]
+        }
+        if let found = pageLayouts.first(where: { $0.page.id == currentPage.id }) {
+            return found
+        }
+        if let first = pageLayouts.first {
+            return first
+        }
+        return PageLayoutFrame(
+            page: currentPage,
+            docFrame: CGRect(
+                x: 0,
+                y: 0,
+                width: CGFloat(max(currentPage.widthPoints, 100)),
+                height: CGFloat(max(currentPage.heightPoints, 100))
+            ),
+            index: 0
+        )
+    }
+
+    @inline(__always)
+    private func screenToActivePage(_ viewPt: CGPoint) -> CGPoint {
+        let docPt = camera.screenToPage(viewPt)
+        let origin = activePageLayout.docFrame.origin
+        return CGPoint(x: docPt.x - origin.x, y: docPt.y - origin.y)
+    }
+
+    @inline(__always)
+    private func activePageToScreen(_ pagePt: CGPoint) -> CGPoint {
+        let origin = activePageLayout.docFrame.origin
+        return camera.pageToScreen(CGPoint(x: pagePt.x + origin.x, y: pagePt.y + origin.y))
+    }
+
+    private func hitTestPageLayout(forDocPoint docPt: CGPoint) -> PageLayoutFrame? {
+        guard !pageLayouts.isEmpty else { return nil }
+        for layout in pageLayouts {
+            if layout.docFrame.contains(docPt) {
+                return layout
+            }
+        }
+        // Nearest page by clamped Euclidean distance when touching in the gap or margin
+        var best = pageLayouts[0]
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for layout in pageLayouts {
+            let f = layout.docFrame
+            let cx = min(max(docPt.x, f.minX), f.maxX)
+            let cy = min(max(docPt.y, f.minY), f.maxY)
+            let dx = docPt.x - cx
+            let dy = docPt.y - cy
+            let dSq = dx * dx + dy * dy
+            if dSq < bestDistSq {
+                bestDistSq = dSq
+                best = layout
+            }
+        }
+        return best
+    }
+
+    private func syncActivePageForViewportCenter() {
+        guard activeStylusTouch == nil, !isStrokeActive, lassoDragMode == .none, programmaticScrollTargetPage == nil else {
+            return
+        }
+        guard pageLayouts.count > 1, bounds.height > 10 else { return }
+
+        let centerDocY = camera.screenToPage(CGPoint(x: bounds.midX, y: bounds.midY)).y
+        var targetIndex = activePageIndexInStack
+        var bestDist = CGFloat.greatestFiniteMagnitude
+
+        for layout in pageLayouts {
+            let f = layout.docFrame
+            if centerDocY >= f.minY && centerDocY <= f.maxY {
+                targetIndex = layout.index
+                bestDist = 0
+                break
+            }
+            let dist = centerDocY < f.minY ? (f.minY - centerDocY) : (centerDocY - f.maxY)
+            if dist < bestDist {
+                bestDist = dist
+                targetIndex = layout.index
+            }
+        }
+
+        guard targetIndex != activePageIndexInStack, pageLayouts.indices.contains(targetIndex) else { return }
+        activePageIndexInStack = targetIndex
+        currentPage = pageLayouts[targetIndex].page
+        let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
+        fitPageZoom = metrics.fitPage
+        fitWidthZoom = metrics.fitWidth
+        store?.syncActivePageFromScroll(index: targetIndex)
+    }
+
+    // MARK: - Demand-Driven Rendering & Public Store Contract
 
     func setBenchmarkActive(_ active: Bool) {
         isBenchmarkActive = active
@@ -343,10 +581,11 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
-    func invalidateDirtyRect(_ rect: NotatorRect) {
+    func invalidateDirtyRect(_ rect: NotatorRect, pageId: String? = nil) {
+        let targetPageId = pageId ?? currentPage.id
         if !rect.isEmpty {
             renderer?.tileCache.invalidate(
-                pageId: currentPage.id,
+                pageId: targetPageId,
                 dirtyPageRect: rect.cgRect.insetBy(dx: -8, dy: -8)
             )
         }
@@ -393,39 +632,144 @@ final class MetalInkCanvasUIView: UIView {
         requestRedraw()
     }
 
-    func invalidateAllTiles() {
-        pendingCommittedDirtyRect = nil
-        renderer?.tileCache.invalidatePage(currentPage.id)
+    func invalidateAllTiles(pageId: String? = nil) {
+        if let pageId {
+            if pageId == currentPage.id {
+                pendingCommittedDirtyRect = nil
+            }
+            renderer?.tileCache.invalidatePage(pageId)
+        } else {
+            pendingCommittedDirtyRect = nil
+            if pageLayouts.isEmpty {
+                renderer?.tileCache.invalidatePage(currentPage.id)
+            } else {
+                for layout in pageLayouts {
+                    renderer?.tileCache.invalidatePage(layout.page.id)
+                }
+            }
+        }
+        requestRedraw()
+    }
+
+    func scrollToPage(at index: Int, animated: Bool = true) {
+        if let storePages = store?.activeNotebook?.pages, !storePages.isEmpty, storePages != pages {
+            pages = storePages
+            rebuildPageLayouts()
+        }
+        guard pageLayouts.indices.contains(index) else { return }
+        let layout = pageLayouts[index]
+        currentPage = layout.page
+        activePageIndexInStack = index
+
+        guard bounds.width > 10, bounds.height > 10 else {
+            requestRedraw()
+            return
+        }
+
+        let usable = usableViewportRect()
+        let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
+        fitPageZoom = metrics.fitPage
+        fitWidthZoom = metrics.fitWidth
+
+        let targetZoom = min(max(camera.zoom, minAllowedZoom), maxAllowedZoom)
+        let scaledH = layout.docFrame.height * targetZoom
+        let targetTopY = scaledH <= usable.height
+            ? usable.minY + (usable.height - scaledH) * 0.5
+            : usable.minY
+        let raw = CGPoint(
+            x: camera.offset.x,
+            y: targetTopY - layout.docFrame.minY * targetZoom
+        )
+        let targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
+        programmaticScrollTargetPage = animated ? index : nil
+        animateOrApplyCamera(targetZoom: targetZoom, targetOffset: targetOffset, animated: animated)
+        if !isCameraPhysicsActive {
+            programmaticScrollTargetPage = nil
+        }
+    }
+
+    func viewportCenterInActivePage() -> CGPoint {
+        let usable = usableViewportRect()
+        let localPt = screenToActivePage(CGPoint(x: usable.midX, y: usable.midY))
+        let maxW = max(CGFloat(currentPage.widthPoints) - 16, 16)
+        let maxH = max(CGFloat(currentPage.heightPoints) - 16, 16)
+        return CGPoint(
+            x: min(max(localPt.x, 16), maxW),
+            y: min(max(localPt.y, 16), maxH)
+        )
+    }
+
+    func updateRulerVisibility(_ visible: Bool) {
+        let wasVisible = straightedge.isVisible
+        straightedge.isVisible = visible
+        if visible && (!hasPositionedRulerOnce || straightedge.center == .zero) && bounds.width > 10 && bounds.height > 10 {
+            let usable = usableViewportRect()
+            straightedge.center = CGPoint(x: usable.midX, y: usable.midY)
+            straightedge.length = min(max(bounds.width * 0.72, 420), 820)
+            straightedge.angle = 0
+            straightedge.isSnappedToDetent = true
+            hasPositionedRulerOnce = true
+        }
+        if !visible {
+            activeRulerSnapEdge = .none
+            rulerTouches.removeAll(keepingCapacity: true)
+        }
+        if wasVisible != visible || visible {
+            requestRedraw()
+        }
+    }
+
+    func refreshLassoBoundsOverlay() {
+        notifyLassoBounds()
         requestRedraw()
     }
 
     func resetZoomToFit(animated: Bool = true) {
-        fitPageToViewport(animated: animated)
+        fitPageToViewport(animated: animated, persistPreference: true)
     }
 
     func fitToWidth(animated: Bool = true, focusViewPoint: CGPoint? = nil) {
+        fitToWidth(animated: animated, focusViewPoint: focusViewPoint, persistPreference: true)
+    }
+
+    private func applyPreferredFitMode(animated: Bool) {
+        if store?.preferredFitMode == .fitWidth {
+            fitToWidth(animated: animated, focusViewPoint: nil, persistPreference: false)
+        } else {
+            fitPageToViewport(animated: animated, persistPreference: false)
+        }
+    }
+
+    private func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
+        if persistPreference {
+            store?.setPreferredFitMode(.fitWidth)
+        }
         guard bounds.width > 10, bounds.height > 10 else { return }
         let usable = usableViewportRect()
         let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
         fitPageZoom = metrics.fitPage
         fitWidthZoom = metrics.fitWidth
 
+        let layout = activePageLayout
         let targetZoom = min(max(fitWidthZoom, minAllowedZoom), maxAllowedZoom)
-        let scaledW = CGFloat(currentPage.widthPoints) * targetZoom
-        let scaledH = CGFloat(currentPage.heightPoints) * targetZoom
-        let flushX = (bounds.width - scaledW) * 0.5
+        let scaledW = layout.docFrame.width * targetZoom
+        let scaledH = layout.docFrame.height * targetZoom
+        let flushX = (bounds.width - scaledW) * 0.5 - layout.docFrame.minX * targetZoom
         let targetOffset: CGPoint
         if let focus = focusViewPoint {
-            let pagePt = camera.screenToPage(focus)
+            let docPt = camera.screenToPage(focus)
             let raw = CGPoint(
                 x: flushX,
-                y: focus.y - pagePt.y * targetZoom
+                y: focus.y - docPt.y * targetZoom
             )
             targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
         } else {
+            let pageTopY = scaledH <= usable.height
+                ? usable.minY + (usable.height - scaledH) * 0.5
+                : usable.minY
             let raw = CGPoint(
                 x: flushX,
-                y: scaledH <= usable.height ? usable.minY + (usable.height - scaledH) * 0.5 : usable.minY
+                y: pageTopY - layout.docFrame.minY * targetZoom
             )
             targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
         }
@@ -489,15 +833,20 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func centeredOffset(for zoom: CGFloat, in usable: CGRect) -> CGPoint {
-        let scaledW = CGFloat(currentPage.widthPoints) * zoom
-        let scaledH = CGFloat(currentPage.heightPoints) * zoom
-        return CGPoint(
-            x: usable.minX + (usable.width - scaledW) * 0.5,
-            y: usable.minY + (usable.height - scaledH) * 0.5
+        let layout = activePageLayout
+        let scaledW = layout.docFrame.width * zoom
+        let scaledH = layout.docFrame.height * zoom
+        let raw = CGPoint(
+            x: usable.minX + (usable.width - scaledW) * 0.5 - layout.docFrame.minX * zoom,
+            y: usable.minY + (usable.height - scaledH) * 0.5 - layout.docFrame.minY * zoom
         )
+        return clampedOffsetRange(for: zoom).clamp(raw)
     }
 
-    private func fitPageToViewport(animated: Bool = false) {
+    private func fitPageToViewport(animated: Bool = false, persistPreference: Bool = false) {
+        if persistPreference {
+            store?.setPreferredFitMode(.fitPage)
+        }
         guard bounds.width > 10, bounds.height > 10 else { return }
         let usable = usableViewportRect()
         let metrics = computeFitMetrics(for: usable, viewportWidth: bounds.width)
@@ -567,9 +916,12 @@ final class MetalInkCanvasUIView: UIView {
         guard bounds.width > 10, bounds.height > 10 else { return }
 
         if !hasInitializedCamera {
-            fitPageToViewport(animated: false)
+            applyPreferredFitMode(animated: false)
             hasInitializedCamera = true
             recordViewportGeometry()
+            if straightedge.isVisible && !hasPositionedRulerOnce {
+                updateRulerVisibility(true)
+            }
             store?.triggerLaunchBenchmarkIfRequested()
             return
         }
@@ -606,24 +958,29 @@ final class MetalInkCanvasUIView: UIView {
             camera.offset = centeredOffset(for: fitPageZoom, in: newUsable)
         } else if wasAtFitWidth {
             let oldCenter = CGPoint(x: oldUsable.midX, y: oldUsable.midY)
-            let centerPage = camera.screenToPage(oldCenter)
+            let centerDoc = camera.screenToPage(oldCenter)
+            let layout = activePageLayout
             camera.zoom = min(max(fitWidthZoom, minAllowedZoom), maxAllowedZoom)
-            let scaledW = CGFloat(currentPage.widthPoints) * camera.zoom
+            let scaledW = layout.docFrame.width * camera.zoom
             let anchored = CGPoint(
-                x: (bounds.width - scaledW) * 0.5,
-                y: newUsable.midY - centerPage.y * camera.zoom
+                x: (bounds.width - scaledW) * 0.5 - layout.docFrame.minX * camera.zoom,
+                y: newUsable.midY - centerDoc.y * camera.zoom
             )
             camera.offset = clampedOffsetRange(for: camera.zoom).clamp(anchored)
         } else {
             let oldCenter = CGPoint(x: oldUsable.midX, y: oldUsable.midY)
-            let centerPage = camera.screenToPage(oldCenter)
+            let centerDoc = camera.screenToPage(oldCenter)
             camera.zoom = min(max(camera.zoom, minAllowedZoom), maxAllowedZoom)
             let newCenter = CGPoint(x: newUsable.midX, y: newUsable.midY)
             let anchored = CGPoint(
-                x: newCenter.x - centerPage.x * camera.zoom,
-                y: newCenter.y - centerPage.y * camera.zoom
+                x: newCenter.x - centerDoc.x * camera.zoom,
+                y: newCenter.y - centerDoc.y * camera.zoom
             )
             camera.offset = clampedOffsetRange(for: camera.zoom).clamp(anchored)
+        }
+
+        if straightedge.isVisible {
+            straightedge.center = clampRulerCenter(straightedge.center)
         }
 
         rawPinchZoom = camera.zoom
@@ -636,6 +993,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func stopCameraPhysics() {
+        programmaticScrollTargetPage = nil
         guard isCameraPhysicsActive else { return }
         xMotion = .idle
         yMotion = .idle
@@ -651,6 +1009,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func finishCameraSettle() {
+        programmaticScrollTargetPage = nil
         let hadLockedZoom = lockedTileZoom != nil
         lockedTileZoom = nil
         store?.isZoomInteracting = false
@@ -678,8 +1037,8 @@ final class MetalInkCanvasUIView: UIView {
     private func clampedOffsetRange(for zoom: CGFloat) -> OffsetBounds {
         let u = usableViewportRect()
         let vw = max(bounds.width, 1)
-        let scaledW = CGFloat(currentPage.widthPoints) * zoom
-        let scaledH = CGFloat(currentPage.heightPoints) * zoom
+        let scaledW = docSize.width * zoom
+        let scaledH = docSize.height * zoom
 
         let minX: CGFloat
         let maxX: CGFloat
@@ -697,6 +1056,11 @@ final class MetalInkCanvasUIView: UIView {
             maxX = 0
         }
 
+        let firstPageH = (pageLayouts.first?.docFrame.height ?? CGFloat(currentPage.heightPoints)) * zoom
+        let lastPageH = (pageLayouts.last?.docFrame.height ?? CGFloat(currentPage.heightPoints)) * zoom
+        let topPad = max(0, (u.height - firstPageH) * 0.5)
+        let bottomPad = max(0, (u.height - lastPageH) * 0.5)
+
         let minY: CGFloat
         let maxY: CGFloat
         if scaledH <= u.height {
@@ -704,8 +1068,8 @@ final class MetalInkCanvasUIView: UIView {
             minY = cy
             maxY = cy
         } else {
-            minY = u.maxY - scaledH
-            maxY = u.minY
+            maxY = u.minY + topPad
+            minY = u.maxY - bottomPad - scaledH
         }
 
         return OffsetBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
@@ -892,6 +1256,8 @@ final class MetalInkCanvasUIView: UIView {
             dt: dt
         )
 
+        syncActivePageForViewportCenter()
+
         if !isCameraPhysicsActive {
             finishCameraSettle()
         }
@@ -944,6 +1310,8 @@ final class MetalInkCanvasUIView: UIView {
 
         let state = MetalInkRenderer.FrameState(
             page: currentPage,
+            pageLayouts: pageLayouts,
+            activePageIndex: activePageIndexInStack,
             camera: camera,
             viewSize: bounds.size,
             contentScale: metalLayer.contentsScale,
@@ -951,6 +1319,8 @@ final class MetalInkCanvasUIView: UIView {
             bridge: bridge,
             dissolvingVertices: dissolvingGroups,
             hoverState: hoverState,
+            straightedge: straightedge,
+            isDarkAppearance: isDark,
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
@@ -964,7 +1334,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func syncBrushToCore() {
-        bridge.setBrush(toolSettings.toCBrushConfig(for: currentPage.paperSurface))
+        let effectiveSurface: NotatorTokens.PaperSurface = currentPage.hasPDFBackground
+            ? .purePaper
+            : currentPage.paperSurface
+        bridge.setBrush(toolSettings.toCBrushConfig(for: effectiveSurface))
     }
 
     // MARK: - Gesture Recognizers (Palm Rejection, Pan, Pinch Zoom, 2/3-Finger Undo/Redo, 120Hz Hover)
@@ -1124,12 +1497,51 @@ final class MetalInkCanvasUIView: UIView {
         )
     }
 
+    private func resetPullToAddIndicator() {
+        wasPullToAddArmed = false
+        if let store {
+            if store.pullToAddProgress != 0 {
+                store.pullToAddProgress = 0
+            }
+            if store.isPullToAddArmed {
+                store.isPullToAddArmed = false
+            }
+        }
+    }
+
+    private func updatePullToAddProgress(rawOffsetY: CGFloat, minY: CGFloat) {
+        if rawOffsetY < minY && !isPinching {
+            let pullDist = minY - rawOffsetY
+            let progress = min(max(pullDist / Self.pullToAddThreshold, 0), 1)
+            let armed = pullDist >= Self.pullToAddThreshold
+            if let store {
+                if abs(store.pullToAddProgress - progress) > 0.005 ||
+                    (progress == 0 && store.pullToAddProgress != 0) ||
+                    (progress >= 1 && store.pullToAddProgress < 1)
+                {
+                    store.pullToAddProgress = progress
+                }
+                if store.isPullToAddArmed != armed {
+                    store.isPullToAddArmed = armed
+                }
+            }
+            if armed && !wasPullToAddArmed {
+                wasPullToAddArmed = true
+                softImpact.impactOccurred(intensity: 0.65)
+            } else if !armed && wasPullToAddArmed {
+                wasPullToAddArmed = false
+            }
+        } else if wasPullToAddArmed || (store?.pullToAddProgress ?? 0) > 0 {
+            resetPullToAddIndicator()
+        }
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         // When finger drawing is toggled ON, require 2 fingers for panning so 1 finger can draw
         if toolSettings.drawWithFinger && recognizer.numberOfTouches < 2 && recognizer.state == .began {
             return
         }
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
 
         switch recognizer.state {
         case .began:
@@ -1143,6 +1555,8 @@ final class MetalInkCanvasUIView: UIView {
             panEffectiveAccum = .zero
             panVelocitySamples.removeAll(keepingCapacity: true)
             panVelocitySamples.append(PanPositionSample(timestamp: CACurrentMediaTime(), position: .zero))
+            resetPullToAddIndicator()
+            softImpact.prepare()
             if !isPinching {
                 stopCameraPhysics()
                 rawCameraOffset = camera.offset
@@ -1155,6 +1569,7 @@ final class MetalInkCanvasUIView: UIView {
                 // Unified 2-finger pinch owns centroid translation while pinching
                 recognizer.setTranslation(.zero, in: self)
                 lastPanTouchCount = recognizer.numberOfTouches
+                resetPullToAddIndicator()
                 return
             }
 
@@ -1222,6 +1637,8 @@ final class MetalInkCanvasUIView: UIView {
             rawCameraOffset.x += effectiveDelta.x
             rawCameraOffset.y += effectiveDelta.y
             camera.offset = rubberBandOffset(rawCameraOffset, in: range)
+            updatePullToAddProgress(rawOffsetY: rawCameraOffset.y, minY: range.minY)
+            syncActivePageForViewportCenter()
             if bridge.lassoSelectedCount() > 0 {
                 notifyLassoBounds()
             }
@@ -1230,6 +1647,18 @@ final class MetalInkCanvasUIView: UIView {
         case .ended, .cancelled, .failed:
             isPanning = false
             lastPanTouchCount = 0
+            let triggerPullToAdd = (recognizer.state == .ended) && wasPullToAddArmed && !isPinching
+            resetPullToAddIndicator()
+
+            if triggerPullToAdd {
+                panAxisLock = .undecided
+                panAccumDelta = .zero
+                panPerpAccum = 0
+                panVelocitySamples.removeAll(keepingCapacity: true)
+                store?.addPageFromPullGesture()
+                return
+            }
+
             if !isPinching {
                 let now = CACurrentMediaTime()
                 let vel = estimatePanReleaseVelocity(now: now, fallback: recognizer.velocity(in: self))
@@ -1254,6 +1683,7 @@ final class MetalInkCanvasUIView: UIView {
                     requestRedraw()
                 } else {
                     rawCameraOffset = camera.offset
+                    syncActivePageForViewportCenter()
                     requestRedraw()
                 }
             } else {
@@ -1270,7 +1700,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
 
         switch recognizer.state {
         case .began:
@@ -1356,6 +1786,7 @@ final class MetalInkCanvasUIView: UIView {
             camera.offset = rubberBandOffset(rawCameraOffset, in: range)
 
             syncZoomToStore(quantizedOnly: true)
+            syncActivePageForViewportCenter()
             if bridge.lassoSelectedCount() > 0 {
                 notifyLassoBounds()
             }
@@ -1432,7 +1863,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handleSingleFingerDoubleTap(_ recognizer: UITapGestureRecognizer) {
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         let rel = camera.zoom / max(fitPageZoom, 0.01)
         if abs(rel - 1.0) > 0.04 {
             resetZoomToFit(animated: true)
@@ -1440,32 +1871,31 @@ final class MetalInkCanvasUIView: UIView {
             fitToWidth(animated: true, focusViewPoint: recognizer.location(in: self))
         } else {
             let focus = recognizer.location(in: self)
-            let pagePt = camera.screenToPage(focus)
+            let docPt = camera.screenToPage(focus)
             let targetZoom = min(fitPageZoom * 1.8, maxAllowedZoom)
-            let raw = CGPoint(x: focus.x - pagePt.x * targetZoom, y: focus.y - pagePt.y * targetZoom)
+            let raw = CGPoint(x: focus.x - docPt.x * targetZoom, y: focus.y - docPt.y * targetZoom)
             let targetOffset = clampedOffsetRange(for: targetZoom).clamp(raw)
             animateOrApplyCamera(targetZoom: targetZoom, targetOffset: targetOffset, animated: true)
         }
     }
 
     @objc private func handleTwoFingerTap() {
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         selectionFeedback.selectionChanged()
         store?.performUndo(showWhisperIfHidden: true)
     }
 
     @objc private func handleThreeFingerTap() {
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         selectionFeedback.selectionChanged()
         store?.performRedo(showWhisperIfHidden: true)
     }
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
-        guard activeStylusTouch == nil else { return }
+        guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
         if bridge.lassoSelectedCount() > 0 {
-            let pagePt = camera.screenToPage(recognizer.location(in: self))
-            let bounds = bridge.lassoSelectedBounds().cgRect
-            if !bounds.insetBy(dx: -12, dy: -12).contains(pagePt) {
+            let tapPt = recognizer.location(in: self)
+            if hitTestLassoHandle(viewPoint: tapPt) == .none {
                 bridge.lassoClear()
                 store?.lassoSelectedCount = 0
                 store?.lassoSelectionScreenRect = nil
@@ -1479,7 +1909,7 @@ final class MetalInkCanvasUIView: UIView {
         switch recognizer.state {
         case .began, .changed:
             let viewPt = recognizer.location(in: self)
-            let pagePt = camera.screenToPage(viewPt)
+            let pagePt = screenToActivePage(viewPt)
             hoverState.isVisible = true
             hoverState.viewPosition = viewPt
             hoverState.pagePosition = pagePt
@@ -1514,6 +1944,221 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    // MARK: - Straightedge / Ruler Direct Touch Helpers
+
+    private func clampRulerCenter(_ center: CGPoint) -> CGPoint {
+        let margin: CGFloat = 36
+        let minX = margin
+        let maxX = max(bounds.width - margin, margin)
+        let minY = margin
+        let maxY = max(bounds.height - margin, margin)
+        return CGPoint(
+            x: min(max(center.x, minX), maxX),
+            y: min(max(center.y, minY), maxY)
+        )
+    }
+
+    private func rebaseRulerTouchBaseline() {
+        rulerDragStartCenter = straightedge.center
+        rulerDragStartAngle = straightedge.angle
+        if rulerTouches.count == 1 {
+            rulerTouchStartCentroid = rulerTouches[0].location(in: self)
+        } else if rulerTouches.count >= 2 {
+            let p0 = rulerTouches[0].location(in: self)
+            let p1 = rulerTouches[1].location(in: self)
+            rulerTouchStartCentroid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            rulerTouchStartAngle = atan2(p1.y - p0.y, p1.x - p0.x)
+        }
+    }
+
+    private func handleRulerTouchesMoved() {
+        guard straightedge.isVisible, !rulerTouches.isEmpty else { return }
+        if rulerTouches.count == 1 {
+            let p0 = rulerTouches[0].location(in: self)
+            straightedge.center = clampRulerCenter(
+                CGPoint(
+                    x: rulerDragStartCenter.x + (p0.x - rulerTouchStartCentroid.x),
+                    y: rulerDragStartCenter.y + (p0.y - rulerTouchStartCentroid.y)
+                )
+            )
+        } else if rulerTouches.count >= 2 {
+            let p0 = rulerTouches[0].location(in: self)
+            let p1 = rulerTouches[1].location(in: self)
+            let centroid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            let currAngle = atan2(p1.y - p0.y, p1.x - p0.x)
+            straightedge.center = clampRulerCenter(
+                CGPoint(
+                    x: rulerDragStartCenter.x + (centroid.x - rulerTouchStartCentroid.x),
+                    y: rulerDragStartCenter.y + (centroid.y - rulerTouchStartCentroid.y)
+                )
+            )
+            let rawAngle = rulerDragStartAngle + (currAngle - rulerTouchStartAngle)
+            if straightedge.applyMagneticAngleSnap(rawAngle: rawAngle) {
+                softImpact.impactOccurred(intensity: 0.6)
+            }
+        }
+        requestRedraw()
+    }
+
+    // MARK: - Lasso Transform Handle Hit-Testing & Math
+
+    private func hitTestLassoHandle(viewPoint: CGPoint) -> LassoDragMode {
+        guard bridge.lassoSelectedCount() > 0 else { return .none }
+        let rawBounds = bridge.lassoSelectedBounds().cgRect
+        guard !rawBounds.isNull, !rawBounds.isEmpty else { return .none }
+
+        let boxPage = rawBounds.insetBy(dx: -8, dy: -8)
+        let tl = activePageToScreen(CGPoint(x: boxPage.minX, y: boxPage.minY))
+        let tr = activePageToScreen(CGPoint(x: boxPage.maxX, y: boxPage.minY))
+        let br = activePageToScreen(CGPoint(x: boxPage.maxX, y: boxPage.maxY))
+        let bl = activePageToScreen(CGPoint(x: boxPage.minX, y: boxPage.maxY))
+        let rotKnob = CGPoint(x: (tl.x + tr.x) * 0.5, y: tl.y - 22.0)
+
+        let hitRadius: CGFloat = 22.0
+        if hypot(viewPoint.x - rotKnob.x, viewPoint.y - rotKnob.y) <= hitRadius {
+            return .rotate
+        }
+
+        var bestCorner: Int? = nil
+        var bestDist = hitRadius
+        let d0 = hypot(viewPoint.x - tl.x, viewPoint.y - tl.y)
+        if d0 <= bestDist { bestDist = d0; bestCorner = 0 }
+        let d1 = hypot(viewPoint.x - tr.x, viewPoint.y - tr.y)
+        if d1 <= bestDist { bestDist = d1; bestCorner = 1 }
+        let d2 = hypot(viewPoint.x - br.x, viewPoint.y - br.y)
+        if d2 <= bestDist { bestDist = d2; bestCorner = 2 }
+        let d3 = hypot(viewPoint.x - bl.x, viewPoint.y - bl.y)
+        if d3 <= bestDist { bestCorner = 3 }
+
+        if let cornerIdx = bestCorner {
+            return .scaleCorner(cornerIndex: cornerIdx)
+        }
+
+        let screenBox = CGRect(
+            x: min(tl.x, br.x),
+            y: min(tl.y, br.y),
+            width: abs(br.x - tl.x),
+            height: abs(br.y - tl.y)
+        ).insetBy(dx: -10, dy: -10)
+        if screenBox.contains(viewPoint) {
+            return .translate
+        }
+        return .none
+    }
+
+    private func beginLassoDrag(mode: LassoDragMode, touch: UITouch, pagePt: CGPoint) {
+        let bounds = bridge.lassoSelectedBounds().cgRect
+        guard !bounds.isNull, !bounds.isEmpty else { return }
+
+        activeStylusTouch = touch
+        lassoDragMode = mode
+        lassoStartBounds = bounds
+        lassoStartTouchPage = pagePt
+        lassoLastDetentIndex = 0
+        lassoWasAtUnityScale = true
+        hoverState.isVisible = false
+        softImpact.prepare()
+        store?.cancelPendingPageSave()
+        store?.dismissPopoverIfNeeded()
+
+        switch mode {
+        case .translate:
+            lassoPivotPage = CGPoint(x: bounds.midX, y: bounds.midY)
+        case .rotate:
+            lassoPivotPage = CGPoint(x: bounds.midX, y: bounds.midY)
+            lassoStartAngle = atan2(pagePt.y - lassoPivotPage.y, pagePt.x - lassoPivotPage.x)
+        case .scaleCorner(let cornerIndex):
+            if bounds.width < 4 || bounds.height < 4 {
+                lassoPivotPage = CGPoint(x: bounds.midX, y: bounds.midY)
+            } else {
+                switch cornerIndex {
+                case 0: lassoPivotPage = CGPoint(x: bounds.maxX, y: bounds.maxY) // TL -> anchor BR
+                case 1: lassoPivotPage = CGPoint(x: bounds.minX, y: bounds.maxY) // TR -> anchor BL
+                case 2: lassoPivotPage = CGPoint(x: bounds.minX, y: bounds.minY) // BR -> anchor TL
+                default: lassoPivotPage = CGPoint(x: bounds.maxX, y: bounds.minY) // BL -> anchor TR
+                }
+            }
+            lassoStartVectorLen = max(hypot(pagePt.x - lassoPivotPage.x, pagePt.y - lassoPivotPage.y), 8.0)
+        case .none:
+            break
+        }
+
+        requestRedraw()
+    }
+
+    private func updateLassoDrag(pagePt: CGPoint) {
+        let dirty: NotatorRect
+        switch lassoDragMode {
+        case .translate:
+            let dx = Float(pagePt.x - lassoStartTouchPage.x)
+            let dy = Float(pagePt.y - lassoStartTouchPage.y)
+            dirty = bridge.lassoTransform(
+                pivotX: Float(lassoPivotPage.x),
+                pivotY: Float(lassoPivotPage.y),
+                scaleX: 1.0,
+                scaleY: 1.0,
+                rotationRad: 0.0,
+                dx: dx,
+                dy: dy
+            )
+
+        case .scaleCorner:
+            let currLen = max(hypot(pagePt.x - lassoPivotPage.x, pagePt.y - lassoPivotPage.y), 2.0)
+            var scale = min(max(currLen / max(lassoStartVectorLen, 1.0), 0.15), 8.0)
+            if abs(scale - 1.0) <= 0.03 {
+                scale = 1.0
+                if !lassoWasAtUnityScale {
+                    lassoWasAtUnityScale = true
+                    softImpact.impactOccurred(intensity: 0.45)
+                }
+            } else if abs(scale - 1.0) > 0.06 {
+                lassoWasAtUnityScale = false
+            }
+            dirty = bridge.lassoTransform(
+                pivotX: Float(lassoPivotPage.x),
+                pivotY: Float(lassoPivotPage.y),
+                scaleX: Float(scale),
+                scaleY: Float(scale),
+                rotationRad: 0.0,
+                dx: 0.0,
+                dy: 0.0
+            )
+
+        case .rotate:
+            let currAngle = atan2(pagePt.y - lassoPivotPage.y, pagePt.x - lassoPivotPage.x)
+            var deltaAngle = (currAngle - lassoStartAngle).remainder(dividingBy: 2.0 * .pi)
+            let detentStep = CGFloat.pi / 12.0 // 15° steps; every 3rd step is a 45° cardinal detent
+            let nearestIdx = Int((deltaAngle / detentStep).rounded())
+            let nearestAngle = CGFloat(nearestIdx) * detentStep
+            let isMajorDetent = (nearestIdx % 3 == 0)
+            let threshold: CGFloat = (isMajorDetent ? 4.5 : 2.2) * .pi / 180.0
+            if abs(deltaAngle - nearestAngle) <= threshold {
+                deltaAngle = nearestAngle
+                if lassoLastDetentIndex != nearestIdx {
+                    lassoLastDetentIndex = nearestIdx
+                    softImpact.impactOccurred(intensity: isMajorDetent ? 0.65 : 0.40)
+                }
+            } else {
+                lassoLastDetentIndex = nil
+            }
+            dirty = bridge.lassoTransform(
+                pivotX: Float(lassoPivotPage.x),
+                pivotY: Float(lassoPivotPage.y),
+                scaleX: 1.0,
+                scaleY: 1.0,
+                rotationRad: Float(deltaAngle),
+                dx: 0.0,
+                dy: 0.0
+            )
+
+        case .none:
+            return
+        }
+
+        invalidateDirtyRect(dirty, pageId: currentPage.id)
+        notifyLassoBounds()
+    }
+
     // MARK: - Direct 240Hz Apple Pencil Touch Pipeline
 
     private func acceptsDrawingTouch(_ touch: UITouch) -> Bool {
@@ -1527,10 +2172,54 @@ final class MetalInkCanvasUIView: UIView {
             stopCameraPhysics()
         }
 
-        // Strict palm rejection: ignore direct palm touches when Pencil is active or finger drawing is off
-        guard activeStylusTouch == nil,
-              let touch = touches.first(where: { acceptsDrawingTouch($0) })
-        else { return }
+        // 1. Direct finger touches on the visible straightedge take priority for ruler drag/rotate
+        //    (independently of Apple Pencil so left hand can position ruler while Pencil draws along it).
+        if straightedge.isVisible {
+            var addedRulerTouch = false
+            for touch in touches where touch.type == .direct && touch !== activeStylusTouch {
+                if rulerTouches.count >= 2 || rulerTouches.contains(touch) { continue }
+                let pt = touch.location(in: self)
+                let pad: CGFloat = rulerTouches.isEmpty ? 14.0 : 160.0
+                if straightedge.contains(viewPoint: pt, padding: pad) {
+                    rulerTouches.append(touch)
+                    addedRulerTouch = true
+                }
+            }
+            if addedRulerTouch {
+                rebaseRulerTouchBaseline()
+                softImpact.prepare()
+                store?.dismissPopoverIfNeeded()
+                requestRedraw()
+            }
+        }
+
+        guard activeStylusTouch == nil else { return }
+
+        // 2. Lasso transform handles / selection drag (accepts Pencil OR direct finger tapping selection/handles)
+        if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {
+            if let lassoTouch = touches.first(where: {
+                ($0.type == .pencil || $0.type == .direct) && !rulerTouches.contains($0)
+            }) {
+                let viewPt = lassoTouch.location(in: self)
+                let hitMode = hitTestLassoHandle(viewPoint: viewPt)
+                if hitMode != .none {
+                    if lassoTouch.type == .pencil {
+                        panGesture.isEnabled = false
+                        panGesture.isEnabled = true
+                        pinchGesture.isEnabled = false
+                        pinchGesture.isEnabled = true
+                    }
+                    let pagePt = screenToActivePage(viewPt)
+                    beginLassoDrag(mode: hitMode, touch: lassoTouch, pagePt: pagePt)
+                    return
+                }
+            }
+        }
+
+        // 3. Strict palm rejection: ignore direct palm touches when Pencil is active or finger drawing is off
+        guard let touch = touches.first(where: { acceptsDrawingTouch($0) && !rulerTouches.contains($0) }) else {
+            return
+        }
 
         // If a Pencil stroke begins, ensure finger pan/pinch gestures don't interfere
         if touch.type == .pencil {
@@ -1540,7 +2229,40 @@ final class MetalInkCanvasUIView: UIView {
             pinchGesture.isEnabled = true
         }
 
+        let viewPt = touch.location(in: self)
+
+        // Seamless multi-page writing: hit-test touched page and switch active page BEFORE strokeBegin!
+        let docPt = camera.screenToPage(viewPt)
+        if let hitLayout = hitTestPageLayout(forDocPoint: docPt),
+           hitLayout.index != activePageIndexInStack || hitLayout.page.id != currentPage.id
+        {
+            activePageIndexInStack = hitLayout.index
+            currentPage = hitLayout.page
+            let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
+            fitPageZoom = metrics.fitPage
+            fitWidthZoom = metrics.fitWidth
+            store?.syncActivePageFromScroll(index: hitLayout.index)
+        }
+
+        // Clear any lingering lasso selection if starting a new lasso loop outside the selection
+        if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {
+            bridge.lassoClear()
+            store?.lassoSelectedCount = 0
+            store?.lassoSelectionScreenRect = nil
+        }
+
+        // Detect straightedge snap edge on stroke start (240Hz zero-alloc edge lock for drawing tools)
+        let canSnapToRuler = toolSettings.activeTool == .pen ||
+            toolSettings.activeTool == .pencil ||
+            toolSettings.activeTool == .highlighter
+        if straightedge.isVisible && canSnapToRuler {
+            activeRulerSnapEdge = straightedge.detectSnapEdge(viewPoint: viewPt, threshold: 20)
+        } else {
+            activeRulerSnapEdge = .none
+        }
+
         activeStylusTouch = touch
+        lassoDragMode = .none
         hoverState.isVisible = false
         activeStrokeStartTime = CACurrentMediaTime()
         didSnapCurrentStroke = false
@@ -1551,27 +2273,13 @@ final class MetalInkCanvasUIView: UIView {
         store?.cancelPendingPageSave()
         store?.dismissPopoverIfNeeded()
 
-        let viewPt = touch.location(in: self)
-        let pagePt = camera.screenToPage(viewPt)
+        let effectiveViewPt = activeRulerSnapEdge != .none
+            ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
+            : viewPt
+        let pagePt = screenToActivePage(effectiveViewPt)
         lastStylusPagePoint = pagePt
         lastStylusMoveTime = activeStrokeStartTime
 
-        // Check if dragging an existing Lasso selection
-        if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {
-            let bounds = bridge.lassoSelectedBounds().cgRect.insetBy(dx: -14, dy: -14)
-            if bounds.contains(pagePt) {
-                isDraggingLassoSelection = true
-                lastLassoPagePoint = pagePt
-                requestRedraw()
-                return
-            } else {
-                bridge.lassoClear()
-                store?.lassoSelectedCount = 0
-                store?.lassoSelectionScreenRect = nil
-            }
-        }
-
-        isDraggingLassoSelection = false
         setStrokeActive(true)
         syncBrushToCore()
 
@@ -1592,18 +2300,23 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if !rulerTouches.isEmpty {
+            for rTouch in rulerTouches where touches.contains(rTouch) {
+                handleRulerTouchesMoved()
+                break
+            }
+        }
+
         guard let touch = activeStylusTouch, touches.contains(touch) else { return }
 
         let viewPt = touch.location(in: self)
-        let pagePt = camera.screenToPage(viewPt)
+        let effectiveViewPt = activeRulerSnapEdge != .none
+            ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
+            : viewPt
+        let pagePt = screenToActivePage(effectiveViewPt)
 
-        if isDraggingLassoSelection {
-            let dx = Float(pagePt.x - lastLassoPagePoint.x)
-            let dy = Float(pagePt.y - lastLassoPagePoint.y)
-            lastLassoPagePoint = pagePt
-            let dirty = bridge.lassoTranslate(dx: dx, dy: dy)
-            invalidateDirtyRect(dirty)
-            notifyLassoBounds()
+        if lassoDragMode != .none {
+            updateLassoDrag(pagePt: pagePt)
             return
         }
 
@@ -1672,23 +2385,53 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var removedRuler = false
+        if !rulerTouches.isEmpty {
+            let before = rulerTouches.count
+            rulerTouches.removeAll { touches.contains($0) }
+            if rulerTouches.count != before {
+                removedRuler = true
+                if !rulerTouches.isEmpty {
+                    rebaseRulerTouchBaseline()
+                }
+                requestRedraw()
+            }
+        }
         if let touch = activeStylusTouch, touches.contains(touch) {
             finishActiveStroke(cancelled: false, touch: touch, event: event)
             return
         }
-        recoverOutOfBoundsIfIdle()
+        if !removedRuler {
+            recoverOutOfBoundsIfIdle()
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var removedRuler = false
+        if !rulerTouches.isEmpty {
+            let before = rulerTouches.count
+            rulerTouches.removeAll { touches.contains($0) }
+            if rulerTouches.count != before {
+                removedRuler = true
+                if !rulerTouches.isEmpty {
+                    rebaseRulerTouchBaseline()
+                }
+                requestRedraw()
+            }
+        }
         if let touch = activeStylusTouch, touches.contains(touch) {
             finishActiveStroke(cancelled: true, touch: touch, event: event)
             return
         }
-        recoverOutOfBoundsIfIdle()
+        if !removedRuler {
+            recoverOutOfBoundsIfIdle()
+        }
     }
 
     private func recoverOutOfBoundsIfIdle() {
-        guard !isPanning, !isPinching, activeStylusTouch == nil, !isCameraPhysicsActive else { return }
+        guard !isPanning, !isPinching, activeStylusTouch == nil, rulerTouches.isEmpty, !isCameraPhysicsActive else {
+            return
+        }
         let range = clampedOffsetRange(for: camera.zoom)
         if range.isOutOfBounds(camera.offset) {
             animateOrApplyCamera(
@@ -1704,25 +2447,27 @@ final class MetalInkCanvasUIView: UIView {
         activeStylusTouch = nil
         lastReportedAutoFade = false
 
-        if isDraggingLassoSelection {
-            isDraggingLassoSelection = false
+        if lassoDragMode != .none {
+            lassoDragMode = .none
+            activeRulerSnapEdge = .none
             _ = bridge.lassoCommitTransform()
             store?.scheduleDebouncedPageSave()
-            invalidateAllTiles()
+            invalidateAllTiles(pageId: currentPage.id)
             store?.refreshUndoRedoState()
             notifyLassoBounds()
             return
         }
 
         if cancelled {
+            activeRulerSnapEdge = .none
             let dirty = bridge.strokeCancel()
             setStrokeActive(false)
-            invalidateDirtyRect(dirty)
+            invalidateDirtyRect(dirty, pageId: currentPage.id)
             scribbleSnapshotVertices.removeAll(keepingCapacity: true)
             return
         }
 
-        // Flush final coalesced tail sample before committing
+        // Flush final coalesced tail sample before committing (while ruler snap lock is still active)
         if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
             coalescedScratch.removeAll(keepingCapacity: true)
             for cTouch in coalesced {
@@ -1730,6 +2475,7 @@ final class MetalInkCanvasUIView: UIView {
             }
             _ = bridge.strokeAppend(coalescedScratch)
         }
+        activeRulerSnapEdge = .none
 
         let res = bridge.strokeEnd()
         setStrokeActive(false)
@@ -1749,7 +2495,7 @@ final class MetalInkCanvasUIView: UIView {
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         if res.committed_changed != 0 {
-            invalidateDirtyRect(res.dirty_rect)
+            invalidateDirtyRect(res.dirty_rect, pageId: currentPage.id)
             store?.scheduleDebouncedPageSave()
         } else {
             requestRedraw()
@@ -1766,7 +2512,7 @@ final class MetalInkCanvasUIView: UIView {
 
     private func handleStrokeUpdate(_ res: NotatorStrokeUpdateResult, viewPoint: CGPoint) {
         if res.committed_changed != 0 {
-            invalidateDirtyRect(res.dirty_rect)
+            invalidateDirtyRect(res.dirty_rect, pageId: currentPage.id)
         } else {
             requestRedraw()
         }
@@ -1783,11 +2529,12 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
-    // MARK: - 350ms Hold-to-Snap Shape Timer
+    // MARK: - 350ms Hold-to-Snap Shape Timer (Angles + Grid Snapping)
 
     private func scheduleHoldToSnapCheck() {
         cancelHoldToSnapTimer()
-        guard toolSettings.holdToSnapEnabled,
+        guard activeRulerSnapEdge == .none,
+              toolSettings.holdToSnapEnabled,
               toolSettings.activeTool == .pen ||
               toolSettings.activeTool == .pencil ||
               (toolSettings.activeTool == .highlighter && toolSettings.highlighterStraightLineSnap)
@@ -1798,7 +2545,13 @@ final class MetalInkCanvasUIView: UIView {
                 guard let self, self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
                 let idleDuration = CACurrentMediaTime() - self.lastStylusMoveTime
                 guard idleDuration >= 0.34 else { return }
-                let res = self.bridge.strokeHoldSnap()
+                let spacingPt = self.currentPage.template.spacingPoints
+                let snapToGrid = self.toolSettings.snapShapesToGrid && spacingPt > 1
+                let res = self.bridge.strokeHoldSnapEx(
+                    snapAngles: true,
+                    snapToGrid: snapToGrid,
+                    gridSpacingPt: spacingPt
+                )
                 if res.snapped_shape != NOTATOR_SHAPE_NONE {
                     self.didSnapCurrentStroke = true
                     self.lightImpact.impactOccurred(intensity: 0.7)
@@ -1828,18 +2581,27 @@ final class MetalInkCanvasUIView: UIView {
             store?.lassoSelectionScreenRect = nil
             return
         }
-        let tl = camera.pageToScreen(pageRect.origin)
-        let br = camera.pageToScreen(CGPoint(x: pageRect.maxX, y: pageRect.maxY))
-        let screenRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+        let tl = activePageToScreen(pageRect.origin)
+        let br = activePageToScreen(CGPoint(x: pageRect.maxX, y: pageRect.maxY))
+        // Offset top edge above the 22pt rotation handle stem so the SwiftUI Lasso action pill clears the knob cleanly.
+        let screenRect = CGRect(
+            x: tl.x,
+            y: tl.y - 26.0,
+            width: br.x - tl.x,
+            height: (br.y - tl.y) + 26.0
+        )
         store?.lassoSelectedCount = count
         store?.lassoSelectionScreenRect = screenRect
     }
 
-    // MARK: - UITouch -> NotatorInputSample
+    // MARK: - UITouch -> NotatorInputSample (240Hz Zero-Alloc)
 
     private func makeInputSample(from touch: UITouch, isPredicted: Bool) -> NotatorInputSample {
-        let viewPt = touch.preciseLocation(in: self)
-        let pagePt = camera.screenToPage(viewPt)
+        var viewPt = touch.preciseLocation(in: self)
+        if activeRulerSnapEdge != .none {
+            viewPt = straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
+        }
+        let pagePt = screenToActivePage(viewPt)
 
         let normalizedForce: Float
         if touch.maximumPossibleForce > 0.001 {
@@ -1891,6 +2653,31 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
         if touch.type == .pencil {
             return gestureRecognizer is UIHoverGestureRecognizer
         }
+
+        if touch.type == .direct {
+            let pt = touch.location(in: self)
+
+            // Let direct touch pipeline own fingers on/around the visible straightedge ruler
+            if straightedge.isVisible {
+                let pad: CGFloat = rulerTouches.isEmpty ? 14.0 : 160.0
+                if straightedge.contains(viewPoint: pt, padding: pad) {
+                    return false
+                }
+            }
+
+            // Let direct touch pipeline own Lasso handle/bounds drags immediately with zero gesture delay
+            if toolSettings.activeTool == .lasso &&
+                bridge.lassoSelectedCount() > 0 &&
+                (gestureRecognizer === panGesture ||
+                 gestureRecognizer === pinchGesture ||
+                 gestureRecognizer === singleFingerDoubleTap ||
+                 gestureRecognizer === singleFingerWakeTap) &&
+                hitTestLassoHandle(viewPoint: pt) != .none
+            {
+                return false
+            }
+        }
+
         return true
     }
 }
@@ -1944,9 +2731,8 @@ struct InkCanvasRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MetalInkCanvasUIView, context: Context) {
-        if uiView.currentPage != page {
-            uiView.currentPage = page
-        }
+        let incomingPages = store.activeNotebook?.pages ?? [page]
+        uiView.updateDocument(pages: incomingPages, activePage: page)
         if uiView.toolSettings != toolSettings {
             uiView.toolSettings = toolSettings
         }

@@ -185,6 +185,10 @@ struct LibraryGridView: View {
 
     private func notebookGridCard(_ notebook: NotebookItem) -> some View {
         let aspect = CGFloat(notebook.firstPageWidthPt / max(notebook.firstPageHeightPt, 1))
+        let pdfBg = PageThumbnailCache.shared.pdfBackground(
+            bridge: store.bridge,
+            pageId: notebook.firstPageId
+        )
         return Button {
             onOpenNotebook(notebook.id)
         } label: {
@@ -197,6 +201,8 @@ struct LibraryGridView: View {
                         template: notebook.coverTemplate,
                         widthPt: notebook.firstPageWidthPt,
                         heightPt: notebook.firstPageHeightPt,
+                        pdfAssetId: pdfBg?.assetId,
+                        pdfPageIndex: pdfBg?.pageIndex,
                         revision: store.thumbnailRevision
                     )
                     .aspectRatio(aspect, contentMode: .fit)
@@ -250,6 +256,10 @@ struct LibraryGridView: View {
                         HStack(spacing: 12) {
                             let thumbW: CGFloat = notebook.isFirstPageLandscape ? 46 : 36
                             let thumbH: CGFloat = notebook.isFirstPageLandscape ? 34 : 46
+                            let pdfBg = PageThumbnailCache.shared.pdfBackground(
+                                bridge: store.bridge,
+                                pageId: notebook.firstPageId
+                            )
                             PageVectorThumbnailView(
                                 bridge: store.bridge,
                                 pageId: notebook.firstPageId,
@@ -257,6 +267,8 @@ struct LibraryGridView: View {
                                 template: notebook.coverTemplate,
                                 widthPt: notebook.firstPageWidthPt,
                                 heightPt: notebook.firstPageHeightPt,
+                                pdfAssetId: pdfBg?.assetId,
+                                pdfPageIndex: pdfBg?.pageIndex,
                                 revision: store.thumbnailRevision
                             )
                             .frame(width: thumbW, height: thumbH)

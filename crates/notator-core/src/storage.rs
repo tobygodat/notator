@@ -62,6 +62,10 @@ pub struct PageInfo {
     pub width_pt: f32,
     pub height_pt: f32,
     pub updated_at: i64,
+    #[serde(default)]
+    pub pdf_asset_id: Option<String>,
+    #[serde(default)]
+    pub pdf_page_index: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,13 +150,35 @@ impl Storage {
                 width_pt REAL NOT NULL DEFAULT 612.0,
                 height_pt REAL NOT NULL DEFAULT 792.0,
                 updated_at INTEGER NOT NULL,
-                strokes_blob BLOB NOT NULL DEFAULT X''
+                strokes_blob BLOB NOT NULL DEFAULT X'',
+                pdf_asset_id TEXT NULL,
+                pdf_page_index INTEGER NULL
             );
             CREATE INDEX IF NOT EXISTS idx_pages_notebook ON pages(notebook_id, page_index);
             CREATE INDEX IF NOT EXISTS idx_notebooks_folder ON notebooks(folder_id);
             CREATE INDEX IF NOT EXISTS idx_notebooks_updated ON notebooks(is_pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_notebook_tags_tag_id ON notebook_tags(tag_id);",
         )?;
+
+        // Idempotent migration for pre-existing databases lacking PDF background columns.
+        let mut has_pdf_asset_id = false;
+        let mut has_pdf_page_index = false;
+        {
+            let mut pragma = db.prepare("PRAGMA table_info(pages);")?;
+            while pragma.step()? {
+                match pragma.col_text(1).as_str() {
+                    "pdf_asset_id" => has_pdf_asset_id = true,
+                    "pdf_page_index" => has_pdf_page_index = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_pdf_asset_id {
+            db.exec("ALTER TABLE pages ADD COLUMN pdf_asset_id TEXT NULL;")?;
+        }
+        if !has_pdf_page_index {
+            db.exec("ALTER TABLE pages ADD COLUMN pdf_page_index INTEGER NULL;")?;
+        }
 
         Ok(Self { db })
     }
@@ -654,8 +680,8 @@ impl Storage {
                     first_page_id = new_pg_id.clone();
                 }
                 let mut p_stmt = self.db.prepare(
-                    "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob, pdf_asset_id, pdf_page_index)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?;
                 p_stmt.bind_text(1, &new_pg_id)?;
                 p_stmt.bind_text(2, &new_nb_id)?;
@@ -666,6 +692,11 @@ impl Storage {
                 p_stmt.bind_f64(7, p.height_pt as f64)?;
                 p_stmt.bind_i64(8, now)?;
                 p_stmt.bind_blob(9, blob)?;
+                p_stmt.bind_opt_text(10, p.pdf_asset_id.as_deref())?;
+                match p.pdf_page_index {
+                    Some(pi) => p_stmt.bind_i64(11, i64::from(pi))?,
+                    None => p_stmt.bind_null(11)?,
+                }
                 p_stmt.execute()?;
             }
             Ok(())
@@ -707,12 +738,17 @@ impl Storage {
 
     pub fn list_pages(&self, notebook_id: &str) -> Result<Vec<PageInfo>, String> {
         let mut stmt = self.db.prepare(
-            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at
+            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index
              FROM pages WHERE notebook_id = ?1 ORDER BY page_index ASC",
         )?;
         stmt.bind_text(1, notebook_id)?;
         let mut out = Vec::new();
         while stmt.step()? {
+            let pdf_page_index = if stmt.col_is_null(9) {
+                None
+            } else {
+                Some(stmt.col_i64(9) as i32)
+            };
             out.push(PageInfo {
                 id: stmt.col_text(0),
                 notebook_id: stmt.col_text(1),
@@ -722,6 +758,8 @@ impl Storage {
                 width_pt: stmt.col_f64(5) as f32,
                 height_pt: stmt.col_f64(6) as f32,
                 updated_at: stmt.col_i64(7),
+                pdf_asset_id: stmt.col_opt_text(8),
+                pdf_page_index,
             });
         }
         Ok(out)
@@ -729,13 +767,18 @@ impl Storage {
 
     pub fn get_page_info(&self, page_id: &str) -> Result<Option<PageInfo>, String> {
         let mut stmt = self.db.prepare(
-            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at
+            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index
              FROM pages WHERE id = ?1",
         )?;
         stmt.bind_text(1, page_id)?;
         if !stmt.step()? {
             return Ok(None);
         }
+        let pdf_page_index = if stmt.col_is_null(9) {
+            None
+        } else {
+            Some(stmt.col_i64(9) as i32)
+        };
         Ok(Some(PageInfo {
             id: stmt.col_text(0),
             notebook_id: stmt.col_text(1),
@@ -745,7 +788,19 @@ impl Storage {
             width_pt: stmt.col_f64(5) as f32,
             height_pt: stmt.col_f64(6) as f32,
             updated_at: stmt.col_i64(7),
+            pdf_asset_id: stmt.col_opt_text(8),
+            pdf_page_index,
         }))
+    }
+
+    fn normalize_pdf_background(
+        pdf_asset_id: Option<&str>,
+        pdf_page_index: Option<i32>,
+    ) -> (Option<String>, Option<i32>) {
+        match (pdf_asset_id.filter(|s| !s.is_empty()), pdf_page_index) {
+            (Some(id), Some(idx)) if idx >= 0 => (Some(id.to_string()), Some(idx)),
+            _ => (None, None),
+        }
     }
 
     pub fn add_page(
@@ -755,6 +810,20 @@ impl Storage {
         template: NotatorPaperTemplate,
         width_pt: f32,
         height_pt: f32,
+    ) -> Result<PageInfo, String> {
+        self.add_page_with_pdf(notebook_id, surface, template, width_pt, height_pt, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_page_with_pdf(
+        &self,
+        notebook_id: &str,
+        surface: NotatorPaperSurface,
+        template: NotatorPaperTemplate,
+        width_pt: f32,
+        height_pt: f32,
+        pdf_asset_id: Option<&str>,
+        pdf_page_index: Option<i32>,
     ) -> Result<PageInfo, String> {
         let now = now_unix_sec();
         let w = if width_pt > 32.0 {
@@ -767,6 +836,7 @@ impl Storage {
         } else {
             DEFAULT_PAGE_HEIGHT_PT
         };
+        let (norm_asset, norm_idx) = Self::normalize_pdf_background(pdf_asset_id, pdf_page_index);
         let next_idx = {
             let mut stmt = self
                 .db
@@ -781,8 +851,8 @@ impl Storage {
 
         let id = generate_id("pg");
         let mut stmt = self.db.prepare(
-            "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob, pdf_asset_id, pdf_page_index)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         stmt.bind_text(1, &id)?;
         stmt.bind_text(2, notebook_id)?;
@@ -793,6 +863,11 @@ impl Storage {
         stmt.bind_f64(7, h as f64)?;
         stmt.bind_i64(8, now)?;
         stmt.bind_blob(9, &[])?;
+        stmt.bind_opt_text(10, norm_asset.as_deref())?;
+        match norm_idx {
+            Some(pi) => stmt.bind_i64(11, i64::from(pi))?,
+            None => stmt.bind_null(11)?,
+        }
         stmt.execute()?;
 
         self.touch_notebook(notebook_id, now)?;
@@ -806,7 +881,35 @@ impl Storage {
             width_pt: w,
             height_pt: h,
             updated_at: now,
+            pdf_asset_id: norm_asset,
+            pdf_page_index: norm_idx,
         })
+    }
+
+    pub fn set_page_pdf_background(
+        &self,
+        page_id: &str,
+        pdf_asset_id: Option<&str>,
+        pdf_page_index: Option<i32>,
+    ) -> Result<bool, String> {
+        let (norm_asset, norm_idx) = Self::normalize_pdf_background(pdf_asset_id, pdf_page_index);
+        let now = now_unix_sec();
+        let mut stmt = self.db.prepare(
+            "UPDATE pages SET pdf_asset_id = ?1, pdf_page_index = ?2, updated_at = ?3 WHERE id = ?4",
+        )?;
+        stmt.bind_opt_text(1, norm_asset.as_deref())?;
+        match norm_idx {
+            Some(pi) => stmt.bind_i64(2, i64::from(pi))?,
+            None => stmt.bind_null(2)?,
+        }
+        stmt.bind_i64(3, now)?;
+        stmt.bind_text(4, page_id)?;
+        stmt.execute()?;
+        let changed = self.db.changes() > 0;
+        if changed && let Some(info) = self.get_page_info(page_id)? {
+            self.touch_notebook(&info.notebook_id, now)?;
+        }
+        Ok(changed)
     }
 
     pub fn delete_page(&self, page_id: &str) -> Result<bool, String> {
@@ -943,6 +1046,88 @@ mod tests {
             let blob = store.load_page_blob(&page_id).unwrap();
             assert_eq!(blob, b"NTR1dummy");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_background_migration_and_metadata_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("notator_pdf_mig_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("legacy.sqlite");
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_str().unwrap();
+
+        // 1. Seed a legacy schema without pdf_asset_id / pdf_page_index columns.
+        {
+            let raw = SqliteDb::open(db_str).unwrap();
+            raw.exec(
+                "CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+                 CREATE TABLE notebooks (id TEXT PRIMARY KEY, title TEXT NOT NULL, folder_id TEXT NULL, is_pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE notebook_tags (notebook_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (notebook_id, tag_id));
+                 CREATE TABLE pages (id TEXT PRIMARY KEY, notebook_id TEXT NOT NULL, page_index INTEGER NOT NULL, surface INTEGER NOT NULL DEFAULT 0, template INTEGER NOT NULL DEFAULT 1, width_pt REAL NOT NULL DEFAULT 612.0, height_pt REAL NOT NULL DEFAULT 792.0, updated_at INTEGER NOT NULL, strokes_blob BLOB NOT NULL DEFAULT X'');
+                 INSERT INTO notebooks VALUES ('nb_old', 'Legacy', NULL, 0, 1, 1);
+                 INSERT INTO pages VALUES ('pg_old', 'nb_old', 0, 0, 1, 612.0, 792.0, 1, X'');",
+            )
+            .unwrap();
+        }
+
+        // 2. Opening with Storage::open migrates idempotently and preserves legacy rows.
+        let store = Storage::open(db_str).expect("migrate legacy db");
+        let old_info = store.get_page_info("pg_old").unwrap().unwrap();
+        assert_eq!(old_info.pdf_asset_id, None);
+        assert_eq!(old_info.pdf_page_index, None);
+
+        // 3. Add a PDF-backed page & mutate background metadata.
+        let pdf_pg = store
+            .add_page_with_pdf(
+                "nb_old",
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+                595.0,
+                842.0,
+                Some("asset_abc"),
+                Some(3),
+            )
+            .unwrap();
+        assert_eq!(pdf_pg.pdf_asset_id.as_deref(), Some("asset_abc"));
+        assert_eq!(pdf_pg.pdf_page_index, Some(3));
+
+        assert!(
+            store
+                .set_page_pdf_background("pg_old", Some("asset_xyz"), Some(0))
+                .unwrap()
+        );
+        let detail = store.get_notebook("nb_old").unwrap().unwrap();
+        assert_eq!(detail.pages.len(), 2);
+        assert_eq!(detail.pages[0].pdf_asset_id.as_deref(), Some("asset_xyz"));
+        assert_eq!(detail.pages[0].pdf_page_index, Some(0));
+        assert_eq!(detail.pages[1].pdf_asset_id.as_deref(), Some("asset_abc"));
+        assert_eq!(detail.pages[1].pdf_page_index, Some(3));
+
+        // 4. Duplicate notebook preserves PDF metadata on all pages.
+        let dup = store.duplicate_notebook("nb_old").unwrap();
+        let dup_detail = store.get_notebook(&dup.id).unwrap().unwrap();
+        assert_eq!(dup_detail.pages.len(), 2);
+        assert_eq!(dup_detail.pages[0].pdf_asset_id.as_deref(), Some("asset_xyz"));
+        assert_eq!(dup_detail.pages[0].pdf_page_index, Some(0));
+        assert_eq!(dup_detail.pages[1].pdf_asset_id.as_deref(), Some("asset_abc"));
+        assert_eq!(dup_detail.pages[1].pdf_page_index, Some(3));
+
+        // 5. Clearing PDF background sets both fields to None.
+        assert!(store.set_page_pdf_background("pg_old", None, Some(-1)).unwrap());
+        let cleared = store.get_page_info("pg_old").unwrap().unwrap();
+        assert_eq!(cleared.pdf_asset_id, None);
+        assert_eq!(cleared.pdf_page_index, None);
+
+        drop(store);
+        // 6. Second open is a clean idempotent no-op.
+        let store2 = Storage::open(db_str).expect("reopen migrated db");
+        let p2 = store2.get_page_info(&pdf_pg.id).unwrap().unwrap();
+        assert_eq!(p2.pdf_asset_id.as_deref(), Some("asset_abc"));
+        assert_eq!(p2.pdf_page_index, Some(3));
+        drop(store2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

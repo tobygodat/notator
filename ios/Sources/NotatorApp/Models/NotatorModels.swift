@@ -52,6 +52,71 @@ public enum PenTip: UInt8, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+public typealias PenTipStyle = PenTip
+
+public enum PreferredFitMode: String, CaseIterable, Codable, Sendable {
+    case fitPage
+    case fitWidth
+}
+
+public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public var name: String
+    public var penTip: PenTipStyle
+    public var widthMm: Float
+    public var inkSwatchIndex: Int
+    public var smoothing: Float
+    public var pressureSensitivity: Float
+
+    public init(
+        id: String,
+        name: String,
+        penTip: PenTipStyle,
+        widthMm: Float,
+        inkSwatchIndex: Int,
+        smoothing: Float,
+        pressureSensitivity: Float
+    ) {
+        self.id = id
+        self.name = name
+        self.penTip = penTip
+        self.widthMm = widthMm
+        self.inkSwatchIndex = inkSwatchIndex
+        self.smoothing = smoothing
+        self.pressureSensitivity = pressureSensitivity
+    }
+
+    public static let defaults: [PenQuickPreset] = [
+        PenQuickPreset(
+            id: "fine",
+            name: "Fine",
+            penTip: .ballpoint,
+            widthMm: 0.4,
+            inkSwatchIndex: 0,
+            smoothing: 0.20,
+            pressureSensitivity: 0.60
+        ),
+        PenQuickPreset(
+            id: "daily",
+            name: "Daily",
+            penTip: .ballpoint,
+            widthMm: 0.8,
+            inkSwatchIndex: 0,
+            smoothing: 0.20,
+            pressureSensitivity: 0.72
+        ),
+        PenQuickPreset(
+            id: "fountain",
+            name: "Fountain",
+            penTip: .fountain,
+            widthMm: 1.0,
+            inkSwatchIndex: 1,
+            smoothing: 0.25,
+            pressureSensitivity: 0.85
+        ),
+    ]
+}
+
 public enum EraserMode: UInt8, CaseIterable, Identifiable, Codable, Sendable {
     case stroke = 0
     case precision = 1
@@ -196,40 +261,215 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     public var eraserAutoDeselect: Bool = false
     public var eraserHighlighterOnly: Bool = false
 
-    // Gesture toggles
+    // Gesture & geometry toggles
     public var scribbleToEraseEnabled: Bool = true
     public var holdToSnapEnabled: Bool = true
+    public var snapShapesToGrid: Bool = true
+    public var isRulerVisible: Bool = false
     public var drawWithFinger: Bool = false
 
-    // Quick color & size slots on the floating pen dock
+    // Pen quick presets
+    public var penPresets: [PenQuickPreset] = PenQuickPreset.defaults
+    public var activePenPresetIndex: Int? = 1
+
+    // Quick color slots on the floating pen dock (remembered independently per tool)
     public var quickInkIndices: [Int] = [0, 1, 2]
-    public var selectedQuickColorSlot: Int = 0
-    public var selectedInkSwatchIndex: Int = 0
-    public var customInkRGBA8: UInt32? = nil
+    public var penQuickColorSlot: Int = 0
+    public var pencilQuickColorSlot: Int = 0
+    public var penInkSwatchIndex: Int = 0
+    public var pencilInkSwatchIndex: Int = 0
+    public var penCustomInkRGBA8: UInt32? = nil
+    public var pencilCustomInkRGBA8: UInt32? = nil
 
     public var selectedHighlighterIndex: Int = 0
 
-    /// Stroke sizes in mm (0.2 ... 6.0); 1 mm ≈ 2.83465 pt on paper.
-    public var quickSizePresetsMM: [Float] = [0.4, 0.8, 1.5]
-    public var selectedQuickSizeSlot: Int = 1
+    /// Per-tool stroke sizes in mm; 1 mm ≈ 2.83465 pt on paper.
+    public var penSizePresetsMm: [Float] = [0.4, 0.8, 1.5]
+    public var pencilSizePresetsMm: [Float] = [0.6, 1.2, 2.2]
+    public var highlighterSizePresetsMm: [Float] = [2.8, 4.5, 7.0]
+    public var eraserSizePresetsMm: [Float] = [2.0, 4.5, 9.0]
+
+    /// Per-tool remembered quick size slot (`0...2`).
+    public var penQuickSizeSlot: Int = 1
+    public var pencilQuickSizeSlot: Int = 1
+    public var highlighterQuickSizeSlot: Int = 1
+    public var eraserQuickSizeSlot: Int = 1
 
     public init() {}
 
+    /// Active tool's remembered quick color slot.
+    public var selectedQuickColorSlot: Int {
+        get {
+            switch activeTool {
+            case .pencil: pencilQuickColorSlot
+            case .highlighter: selectedHighlighterIndex
+            case .pen, .eraser, .lasso: penQuickColorSlot
+            }
+        }
+        set {
+            switch activeTool {
+            case .pencil: pencilQuickColorSlot = newValue
+            case .highlighter: selectedHighlighterIndex = min(max(newValue, 0), NotatorTokens.highlighterSwatches.count - 1)
+            case .pen, .eraser, .lasso: penQuickColorSlot = newValue
+            }
+        }
+    }
+
+    /// Active tool's remembered ink swatch index.
+    public var selectedInkSwatchIndex: Int {
+        get {
+            switch activeTool {
+            case .pencil: pencilInkSwatchIndex
+            case .pen, .highlighter, .eraser, .lasso: penInkSwatchIndex
+            }
+        }
+        set {
+            switch activeTool {
+            case .pencil: pencilInkSwatchIndex = newValue
+            case .pen, .highlighter, .eraser, .lasso: penInkSwatchIndex = newValue
+            }
+        }
+    }
+
+    /// Active tool's optional custom ink color override.
+    public var customInkRGBA8: UInt32? {
+        get {
+            switch activeTool {
+            case .pencil: pencilCustomInkRGBA8
+            case .highlighter: nil
+            case .pen, .eraser, .lasso: penCustomInkRGBA8
+            }
+        }
+        set {
+            switch activeTool {
+            case .pencil: pencilCustomInkRGBA8 = newValue
+            case .highlighter: break
+            case .pen, .eraser, .lasso: penCustomInkRGBA8 = newValue
+            }
+        }
+    }
+
+    /// Active tool's quick size presets in millimeters.
+    public var quickSizePresetsMM: [Float] {
+        get {
+            switch activeTool {
+            case .pen, .lasso: penSizePresetsMm
+            case .pencil: pencilSizePresetsMm
+            case .highlighter: highlighterSizePresetsMm
+            case .eraser: eraserSizePresetsMm
+            }
+        }
+        set {
+            switch activeTool {
+            case .pen, .lasso: penSizePresetsMm = newValue
+            case .pencil: pencilSizePresetsMm = newValue
+            case .highlighter: highlighterSizePresetsMm = newValue
+            case .eraser: eraserSizePresetsMm = newValue
+            }
+        }
+    }
+
+    /// Active tool's selected quick size slot (`0...2`).
+    public var selectedQuickSizeSlot: Int {
+        get {
+            switch activeTool {
+            case .pen, .lasso: penQuickSizeSlot
+            case .pencil: pencilQuickSizeSlot
+            case .highlighter: highlighterQuickSizeSlot
+            case .eraser: eraserQuickSizeSlot
+            }
+        }
+        set {
+            let clamped = min(max(newValue, 0), 2)
+            switch activeTool {
+            case .pen, .lasso: penQuickSizeSlot = clamped
+            case .pencil: pencilQuickSizeSlot = clamped
+            case .highlighter: highlighterQuickSizeSlot = clamped
+            case .eraser: eraserQuickSizeSlot = clamped
+            }
+        }
+    }
+
+    public var activeStrokeWidthRangeMM: ClosedRange<Float> {
+        switch activeTool {
+        case .pen, .pencil, .lasso: 0.2...6.0
+        case .highlighter: 1.0...12.0
+        case .eraser: 1.0...16.0
+        }
+    }
+
     public var activeStrokeWidthMM: Float {
-        get { quickSizePresetsMM[selectedQuickSizeSlot] }
-        set { quickSizePresetsMM[selectedQuickSizeSlot] = min(max(newValue, 0.2), 6.0) }
+        get {
+            let presets = quickSizePresetsMM
+            guard !presets.isEmpty else { return 0.8 }
+            let idx = min(max(selectedQuickSizeSlot, 0), presets.count - 1)
+            return presets[idx]
+        }
+        set {
+            let range = activeStrokeWidthRangeMM
+            let clamped = min(max(newValue, range.lowerBound), range.upperBound)
+            var presets = quickSizePresetsMM
+            guard !presets.isEmpty else { return }
+            let idx = min(max(selectedQuickSizeSlot, 0), presets.count - 1)
+            presets[idx] = clamped
+            quickSizePresetsMM = presets
+        }
     }
 
     public var activeStrokeWidthPoints: Float {
-        let base = activeStrokeWidthMM * 2.83465
-        switch activeTool {
-        case .highlighter:
-            return max(base * 4.5, 12.0)
-        case .eraser:
-            return max(base * 5.0, 14.0)
-        default:
-            return base
+        activeStrokeWidthMM * 2.83465
+    }
+
+    public mutating func applyPenPreset(at index: Int) {
+        guard penPresets.indices.contains(index) else { return }
+        let preset = penPresets[index]
+        activeTool = .pen
+        previousDrawingTool = .pen
+        penTip = preset.penTip
+        smoothing = min(max(preset.smoothing, 0.0), 1.0)
+        pressureDynamics = min(max(preset.pressureSensitivity, 0.0), 1.0)
+
+        let clampedSwatch = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
+        penInkSwatchIndex = clampedSwatch
+        penCustomInkRGBA8 = nil
+        if let matchingColorSlot = quickInkIndices.firstIndex(of: clampedSwatch) {
+            penQuickColorSlot = matchingColorSlot
         }
+
+        let clampedWidth = min(max(preset.widthMm, 0.2), 6.0)
+        if !penSizePresetsMm.isEmpty {
+            if let exactSlot = penSizePresetsMm.firstIndex(where: { abs($0 - clampedWidth) < 0.05 }) {
+                penQuickSizeSlot = exactSlot
+            } else {
+                var closestSlot = min(max(penQuickSizeSlot, 0), penSizePresetsMm.count - 1)
+                var bestDelta = Float.greatestFiniteMagnitude
+                for (slot, existing) in penSizePresetsMm.enumerated() {
+                    let delta = abs(existing - clampedWidth)
+                    if delta < bestDelta {
+                        bestDelta = delta
+                        closestSlot = slot
+                    }
+                }
+                penQuickSizeSlot = closestSlot
+                penSizePresetsMm[closestSlot] = clampedWidth
+            }
+        }
+        activePenPresetIndex = index
+    }
+
+    public mutating func saveCurrentAsPenPreset(at index: Int) {
+        guard penPresets.indices.contains(index) else { return }
+        let currentWidth: Float = if penSizePresetsMm.isEmpty {
+            0.8
+        } else {
+            penSizePresetsMm[min(max(penQuickSizeSlot, 0), penSizePresetsMm.count - 1)]
+        }
+        penPresets[index].penTip = penTip
+        penPresets[index].widthMm = currentWidth
+        penPresets[index].inkSwatchIndex = penInkSwatchIndex
+        penPresets[index].smoothing = smoothing
+        penPresets[index].pressureSensitivity = pressureDynamics
+        activePenPresetIndex = index
     }
 
     public func resolvedStrokeRGBA8(for surface: NotatorTokens.PaperSurface) -> UInt32 {
@@ -364,6 +604,8 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
     public var widthPoints: Float
     public var heightPoints: Float
     public var updatedAt: Int64
+    public var pdfAssetId: String? = nil
+    public var pdfPageIndex: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -374,6 +616,8 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         case widthPoints = "width_pt"
         case heightPoints = "height_pt"
         case updatedAt = "updated_at"
+        case pdfAssetId = "pdf_asset_id"
+        case pdfPageIndex = "pdf_page_index"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -386,6 +630,10 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         set { templateRaw = newValue.rawValue }
     }
 
+    public var hasPDFBackground: Bool {
+        pdfAssetId != nil && pdfPageIndex != nil
+    }
+
     public init(
         id: String,
         notebookId: String = "",
@@ -394,7 +642,9 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         template: NotatorTokens.PaperTemplate = .dotted,
         widthPoints: Float = 612,
         heightPoints: Float = 792,
-        updatedAt: Int64 = 0
+        updatedAt: Int64 = 0,
+        pdfAssetId: String? = nil,
+        pdfPageIndex: Int? = nil
     ) {
         self.id = id
         self.notebookId = notebookId
@@ -404,6 +654,22 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         self.widthPoints = widthPoints
         self.heightPoints = heightPoints
         self.updatedAt = updatedAt
+        self.pdfAssetId = pdfAssetId
+        self.pdfPageIndex = pdfPageIndex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.notebookId = try c.decode(String.self, forKey: .notebookId)
+        self.pageIndex = try c.decode(Int.self, forKey: .pageIndex)
+        self.surfaceRaw = try c.decode(UInt8.self, forKey: .surfaceRaw)
+        self.templateRaw = try c.decode(UInt8.self, forKey: .templateRaw)
+        self.widthPoints = try c.decode(Float.self, forKey: .widthPoints)
+        self.heightPoints = try c.decode(Float.self, forKey: .heightPoints)
+        self.updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
+        self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
+        self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
     }
 }
 
@@ -563,6 +829,8 @@ public struct ExportPageData: Codable, Sendable {
     public let surfaceRaw: UInt8
     public let templateRaw: UInt8
     public let strokes: [ExportStroke]
+    public var pdfAssetId: String? = nil
+    public var pdfPageIndex: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case pageId = "page_id"
@@ -571,6 +839,8 @@ public struct ExportPageData: Codable, Sendable {
         case surfaceRaw = "surface"
         case templateRaw = "template"
         case strokes
+        case pdfAssetId = "pdf_asset_id"
+        case pdfPageIndex = "pdf_page_index"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -579,6 +849,42 @@ public struct ExportPageData: Codable, Sendable {
 
     public var template: NotatorTokens.PaperTemplate {
         NotatorTokens.PaperTemplate(rawValue: templateRaw) ?? .dotted
+    }
+
+    public var hasPDFBackground: Bool {
+        pdfAssetId != nil && pdfPageIndex != nil
+    }
+
+    public init(
+        pageId: String,
+        widthPt: Float,
+        heightPt: Float,
+        surfaceRaw: UInt8,
+        templateRaw: UInt8,
+        strokes: [ExportStroke],
+        pdfAssetId: String? = nil,
+        pdfPageIndex: Int? = nil
+    ) {
+        self.pageId = pageId
+        self.widthPt = widthPt
+        self.heightPt = heightPt
+        self.surfaceRaw = surfaceRaw
+        self.templateRaw = templateRaw
+        self.strokes = strokes
+        self.pdfAssetId = pdfAssetId
+        self.pdfPageIndex = pdfPageIndex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pageId = try c.decode(String.self, forKey: .pageId)
+        self.widthPt = try c.decode(Float.self, forKey: .widthPt)
+        self.heightPt = try c.decode(Float.self, forKey: .heightPt)
+        self.surfaceRaw = try c.decode(UInt8.self, forKey: .surfaceRaw)
+        self.templateRaw = try c.decode(UInt8.self, forKey: .templateRaw)
+        self.strokes = try c.decode([ExportStroke].self, forKey: .strokes)
+        self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
+        self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
     }
 }
 

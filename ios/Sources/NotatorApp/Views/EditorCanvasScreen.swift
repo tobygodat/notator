@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Isolated canvas host so mid-stroke chrome opacity/popover changes never trigger
 /// `InkCanvasRepresentable.updateUIView`.
@@ -38,6 +39,20 @@ struct EditorCanvasScreen: View {
     @State private var shareSheetURL: IdentifiableURL? = nil
     @State private var isZoomPillVisible: Bool = false
     @State private var zoomPillFadeTask: Task<Void, Never>? = nil
+    @State private var isLassoRecolorExpanded: Bool = false
+    @State private var isPDFAppendImporterPresented: Bool = false
+
+    private var currentSurface: NotatorTokens.PaperSurface {
+        store.activePage?.paperSurface ?? .warmAlabaster
+    }
+
+    private var bottomFloatingPillOffset: CGFloat {
+        let inset = NotatorTokens.Layout.chromeInset
+        if store.dockEdge == .bottom {
+            return inset + NotatorTokens.Layout.penDockHeight + 12
+        }
+        return inset + 8
+    }
 
     private var chromeOpacity: Double {
         if store.focusMode { return 0.0 }
@@ -51,12 +66,18 @@ struct EditorCanvasScreen: View {
                 // 1. Edge-to-edge 120Hz Metal paper canvas (isolated from chrome state)
                 IsolatedInkCanvasHost(store: store)
 
-                // 2. Lasso Selection floating action pill (46pt height, 44x44pt buttons)
+                // 2. Lasso Selection floating action pill (46pt height, 44x44pt buttons + inline recolor strip)
                 if store.lassoSelectedCount > 0, let selRect = store.lassoSelectionScreenRect {
-                    lassoActionPill
+                    let halfW: CGFloat = isLassoRecolorExpanded
+                        ? min(192, max(geo.size.width * 0.5 - 12, 110))
+                        : min(150, max(geo.size.width * 0.5 - 12, 110))
+                    let minY: CGFloat = isLassoRecolorExpanded ? 116 : 86
+                    let maxY: CGFloat = max(minY, geo.size.height - bottomFloatingPillOffset - 40)
+                    let desiredY = selRect.minY - (isLassoRecolorExpanded ? 14 : 38)
+                    lassoActionPill(containerWidth: geo.size.width)
                         .position(
-                            x: min(max(selRect.midX, 110), max(geo.size.width - 110, 110)),
-                            y: max(selRect.minY - 38, 86)
+                            x: min(max(selRect.midX, halfW), max(geo.size.width - halfW, halfW)),
+                            y: min(max(desiredY, minY), maxY)
                         )
                         .transition(
                             reduceMotion
@@ -64,6 +85,70 @@ struct EditorCanvasScreen: View {
                                 : .scale(scale: 0.94).combined(with: .opacity)
                         )
                         .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.lassoSelectedCount)
+                        .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: isLassoRecolorExpanded)
+                }
+
+                // 2b. Quiet Floating Lasso "Paste" capsule when clipboard has strokes
+                if store.toolSettings.activeTool == .lasso,
+                   store.lassoSelectedCount == 0,
+                   store.lassoHasClipboard,
+                   store.pullToAddProgress <= 0.08 {
+                    VStack {
+                        Spacer()
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                            store.pasteLassoAtViewportCenter()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clipboard")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(NotatorTokens.accentPrimary)
+                                Text("Paste")
+                                    .font(NotatorTokens.Typography.menuRow)
+                                    .foregroundStyle(NotatorTokens.inkPrimary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minWidth: NotatorTokens.Layout.minTouchTarget, minHeight: NotatorTokens.Layout.minTouchTarget)
+                            .solidPopoverSurface(cornerRadius: 22)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(NotatorPressButtonStyle())
+                        .padding(.bottom, bottomFloatingPillOffset)
+                        .accessibilityLabel("Paste Copied Strokes")
+                    }
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
+                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.lassoHasClipboard)
+                }
+
+                // 2c. Pull-to-Add Page quiet indicator above the pen dock
+                if store.pullToAddProgress > 0.08 {
+                    let clamped = min(max((store.pullToAddProgress - 0.08) / 0.92, 0), 1)
+                    let armed = store.isPullToAddArmed
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Image(systemName: armed ? "plus.circle.fill" : "arrow.up.doc")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(armed ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                            Text(armed ? "Release to add page" : "Pull to add page")
+                                .font(NotatorTokens.Typography.menuRow)
+                                .foregroundStyle(armed ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 40)
+                        .floatingPillSurface(cornerRadius: 20)
+                        .overlay {
+                            if armed {
+                                Capsule()
+                                    .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
+                            }
+                        }
+                        .opacity(Double(min(max(clamped * 1.15, 0.15), 1.0)))
+                        .scaleEffect(reduceMotion ? 1.0 : (0.94 + 0.06 * clamped))
+                        .padding(.bottom, bottomFloatingPillOffset)
+                    }
+                    .allowsHitTesting(false)
+                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: armed)
                 }
 
                 // 3. Floating Top Pill Row (48pt)
@@ -162,6 +247,26 @@ struct EditorCanvasScreen: View {
                     .transition(.opacity)
                 }
 
+                // 7b. Non-blocking PDF Import Progress Pill
+                if store.isImportingPDF {
+                    VStack {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .tint(NotatorTokens.accentPrimary)
+                            Text("Importing PDF…")
+                                .font(NotatorTokens.Typography.menuRow)
+                                .foregroundStyle(NotatorTokens.inkPrimary)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                        .solidPopoverSurface(cornerRadius: 22)
+                        .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+
                 // 8. Whisper Toast for 2-finger Undo / 3-finger Redo when chrome is hidden
                 if let whisper = store.whisperToastText {
                     VStack {
@@ -217,6 +322,11 @@ struct EditorCanvasScreen: View {
             .onChange(of: store.isZoomInteracting) { _, interacting in
                 updateZoomPillVisibility(relativeZoom: store.currentRelativeZoom, interacting: interacting)
             }
+            .onChange(of: store.lassoSelectedCount) { _, count in
+                if count == 0 && isLassoRecolorExpanded {
+                    isLassoRecolorExpanded = false
+                }
+            }
             .onDisappear {
                 zoomPillFadeTask?.cancel()
             }
@@ -225,8 +335,33 @@ struct EditorCanvasScreen: View {
                     store: store,
                     anchors: anchors,
                     containerSize: geo.size,
-                    onExportPDF: { triggerPDFExport() }
+                    onExportPDF: { triggerPDFExport() },
+                    onImportPDFPages: { isPDFAppendImporterPresented = true }
                 )
+            }
+        }
+        .fileImporter(
+            isPresented: $isPDFAppendImporterPresented,
+            allowedContentTypes: [.pdf],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                store.appendPDFPagesToActiveNotebook(from: url)
+            }
+        }
+        .alert(
+            "PDF Import Failed",
+            isPresented: Binding(
+                get: { store.pdfImportError != nil },
+                set: { if !$0 { store.pdfImportError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                store.pdfImportError = nil
+            }
+        } message: {
+            if let error = store.pdfImportError {
+                Text(error)
             }
         }
         .sheet(item: $shareSheetURL) { item in
@@ -267,47 +402,159 @@ struct EditorCanvasScreen: View {
         }
     }
 
-    private var lassoActionPill: some View {
-        HStack(spacing: 4) {
-            Text("\(store.lassoSelectedCount) selected")
-                .font(NotatorTokens.Typography.numericReadout)
-                .foregroundStyle(NotatorTokens.inkSecondary)
-                .padding(.horizontal, 12)
-
-            Rectangle()
-                .fill(NotatorTokens.borderSubtle)
-                .frame(width: 1, height: 20)
-
-            Button(role: .destructive) {
-                store.deleteLassoSelection()
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(NotatorTokens.semanticDestructive)
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(NotatorPressButtonStyle())
-            .accessibilityLabel("Delete Selected Strokes")
-
-            Button {
-                store.bridge.lassoClear()
-                store.lassoSelectedCount = 0
-                store.lassoSelectionScreenRect = nil
-                store.canvasRevision &+= 1
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .medium))
+    private func lassoActionPill(containerWidth: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 2) {
+                Text("\(store.lassoSelectedCount)")
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 6)
+                    .accessibilityLabel("\(store.lassoSelectedCount) strokes selected")
+
+                Rectangle()
+                    .fill(NotatorTokens.borderSubtle)
+                    .frame(width: 1, height: 20)
+
+                // Recolor (toggles inline 8-swatch strip)
+                Button {
+                    withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                        isLassoRecolorExpanded.toggle()
+                    }
+                } label: {
+                    ZStack {
+                        if isLassoRecolorExpanded {
+                            Circle()
+                                .fill(NotatorTokens.accentSubtle)
+                                .frame(width: 36, height: 36)
+                        }
+                        Image(systemName: "paintpalette")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(isLassoRecolorExpanded ? NotatorTokens.accentPrimary : NotatorTokens.inkPrimary)
+                    }
                     .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel("Recolor Selected Strokes")
+                .accessibilityAddTraits(isLassoRecolorExpanded ? .isSelected : [])
+
+                // Copy
+                Button {
+                    isLassoRecolorExpanded = false
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                    store.copyLassoSelection()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(NotatorTokens.inkPrimary)
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel("Copy Selected Strokes")
+
+                // Duplicate
+                Button {
+                    isLassoRecolorExpanded = false
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                    store.duplicateLassoSelection()
+                } label: {
+                    Image(systemName: "plus.square.on.square")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(NotatorTokens.inkPrimary)
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel("Duplicate Selected Strokes")
+
+                // Delete
+                Button(role: .destructive) {
+                    isLassoRecolorExpanded = false
+                    store.deleteLassoSelection()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(NotatorTokens.semanticDestructive)
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel("Delete Selected Strokes")
+
+                // Clear
+                Button {
+                    isLassoRecolorExpanded = false
+                    store.bridge.lassoClear()
+                    store.lassoSelectedCount = 0
+                    store.lassoSelectionScreenRect = nil
+                    store.canvasRevision &+= 1
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(NotatorTokens.inkSecondary)
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel("Clear Selection")
             }
-            .buttonStyle(NotatorPressButtonStyle())
-            .accessibilityLabel("Clear Selection")
+            .padding(.horizontal, 6)
+            .frame(height: 46)
+            .solidPopoverSurface(cornerRadius: 23)
+
+            if isLassoRecolorExpanded {
+                lassoRecolorStrip(isCompact: containerWidth < 390)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .scale(scale: 0.94, anchor: .top).combined(with: .opacity)
+                    )
+            }
         }
-        .padding(.horizontal, 6)
-        .frame(height: 46)
-        .solidPopoverSurface(cornerRadius: 23)
+    }
+
+    @ViewBuilder
+    private func lassoRecolorStrip(isCompact: Bool) -> some View {
+        let swatches = Array(NotatorTokens.inkSwatches.enumerated())
+        if isCompact {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(NotatorTokens.Layout.minTouchTarget), spacing: 0), count: 4), spacing: 0) {
+                ForEach(swatches, id: \.element.id) { idx, swatch in
+                    lassoSwatchButton(swatch: swatch, index: idx)
+                }
+            }
+            .padding(6)
+            .solidPopoverSurface(cornerRadius: 20)
+        } else {
+            HStack(spacing: 0) {
+                ForEach(swatches, id: \.element.id) { idx, swatch in
+                    lassoSwatchButton(swatch: swatch, index: idx)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 46)
+            .solidPopoverSurface(cornerRadius: 23)
+        }
+    }
+
+    private func lassoSwatchButton(swatch: NotatorTokens.InkSwatch, index: Int) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+            store.recolorLassoSelection(swatchIndex: index)
+            withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
+                isLassoRecolorExpanded = false
+            }
+        } label: {
+            Circle()
+                .fill(swatch.color(for: currentSurface))
+                .frame(width: 24, height: 24)
+                .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 1))
+                .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(NotatorPressButtonStyle())
+        .accessibilityLabel("Recolor \(swatch.name)")
     }
 
     private func updateZoomPillVisibility(relativeZoom: CGFloat, interacting: Bool) {
@@ -372,6 +619,7 @@ private struct AnchoredPopoverOverlay: View {
     let anchors: [PopoverAnchorID: Anchor<CGRect>]
     let containerSize: CGSize
     var onExportPDF: () -> Void
+    var onImportPDFPages: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -418,13 +666,13 @@ private struct AnchoredPopoverOverlay: View {
 
     private var estimatedSideDockHeight: CGFloat {
         switch store.activePopover {
-        case .toolSettings(.pen): 340
+        case .toolSettings(.pen): 410
         case .toolSettings(.eraser): 240
         case .toolSettings: 210
         case .colorPalette: 260
         case .sizeSlider: 210
         case .pageSettings: 480
-        case .overflowMenu: 560
+        case .overflowMenu: 640
         case .pageInfo: 280
         case .none: 260
         }
@@ -475,14 +723,15 @@ private struct AnchoredPopoverOverlay: View {
                     .id("size-\(slot)")
                     .transition(.opacity)
             case .pageSettings:
-                PageSettingsPopover(store: store)
+                PageSettingsPopover(store: store, onImportPDFPages: onImportPDFPages)
                     .id("pageSettings")
                     .transition(.opacity)
             case .overflowMenu:
                 OverflowMenuPopover(
                     store: store,
                     isCompactWidth: isCompactWidth,
-                    onExportPDF: onExportPDF
+                    onExportPDF: onExportPDF,
+                    onImportPDFPages: onImportPDFPages
                 )
                 .id("overflowMenu")
                 .transition(.opacity)

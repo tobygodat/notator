@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Claude-inspired calm collapsible sidebar (300pt ideal width / interactive overlay drawer in portrait).
 /// Header row: Serif `Notator` wordmark + snappy terracotta `+` button (0ms tap quick-create, 190ms hold setup popover).
@@ -13,6 +14,7 @@ struct LibrarySidebarView: View {
     @Namespace private var sidebarNamespace
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
+    @State private var isPDFImporterPresented: Bool = false
     @FocusState private var folderFieldFocused: Bool
 
     var body: some View {
@@ -43,6 +45,22 @@ struct LibrarySidebarView: View {
                         }
                     }
                 )
+                .contextMenu {
+                    Button {
+                        store.isNewNoteSetupPresented = false
+                        store.createNotebook(preset: store.defaultNewNotePreset)
+                        onNoteCreated()
+                    } label: {
+                        Label("New Note", systemImage: "plus")
+                    }
+
+                    Button {
+                        store.isNewNoteSetupPresented = false
+                        isPDFImporterPresented = true
+                    } label: {
+                        Label("Import PDF…", systemImage: "doc.badge.plus")
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -213,8 +231,75 @@ struct LibrarySidebarView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 20)
             }
+
+            // Quiet footer PDF import row (keeps header sparse, 46pt touch target)
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(NotatorTokens.borderSubtle)
+                    .frame(height: 1)
+
+                Button {
+                    store.isNewNoteSetupPresented = false
+                    isPDFImporterPresented = true
+                } label: {
+                    HStack(spacing: 12) {
+                        if store.isImportingPDF {
+                            ProgressView()
+                                .tint(NotatorTokens.accentPrimary)
+                                .frame(width: 24)
+                        } else {
+                            Image(systemName: "doc.badge.plus")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(NotatorTokens.inkSecondary)
+                                .frame(width: 24)
+                        }
+
+                        Text(store.isImportingPDF ? "Importing PDF…" : "Import PDF")
+                            .font(NotatorTokens.Typography.sidebarSection)
+                            .foregroundStyle(NotatorTokens.inkPrimary)
+                            .lineLimit(1)
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 46)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
+                .disabled(store.isImportingPDF)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .accessibilityLabel("Import PDF as New Notebook")
+            }
         }
         .background(NotatorTokens.surfaceSidebar.ignoresSafeArea())
+        .fileImporter(
+            isPresented: $isPDFImporterPresented,
+            allowedContentTypes: [.pdf],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                store.importPDFAsNewNotebook(from: url)
+                if store.pdfImportError == nil {
+                    onNoteCreated()
+                }
+            }
+        }
+        .alert(
+            "PDF Import Failed",
+            isPresented: Binding(
+                get: { store.activeNotebook == nil && store.pdfImportError != nil },
+                set: { if !$0 { store.pdfImportError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                store.pdfImportError = nil
+            }
+        } message: {
+            if let error = store.pdfImportError {
+                Text(error)
+            }
+        }
     }
 
     private func sidebarRow(title: String, symbol: String, count: Int, filter: LibraryFilter) -> some View {

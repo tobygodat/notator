@@ -44,8 +44,35 @@ struct LassoUniforms {
     var viewProj: simd_float4x4
     var color: SIMD4<Float>
     var phase: Float
-    var _pad0: Float = 0
+    var dashFreq: Float = 0.9
     var _pad1: SIMD2<Float> = .zero
+}
+
+/// Uniforms for 120Hz Lasso transform corner scale & rotation handles.
+struct LassoHandleUniforms {
+    var viewportSize: SIMD2<Float>
+    var centerScreen: SIMD2<Float>
+    var radiusScreen: Float
+    var isRotationKnob: UInt32
+    var _pad: SIMD2<Float> = .zero
+    var fillColor: SIMD4<Float>
+    var ringColor: SIMD4<Float>
+}
+
+/// Uniforms for 120Hz translucent architectural straightedge / ruler overlay.
+struct RulerUniforms {
+    var viewportSize: SIMD2<Float>
+    var centerScreen: SIMD2<Float>
+    var sizeScreen: SIMD2<Float>
+    var angleRad: Float
+    var pixelsPerPoint: Float
+    var isDark: UInt32
+    var isSnapped: UInt32
+    var _pad: SIMD2<Float> = .zero
+    var fillColor: SIMD4<Float>
+    var borderColor: SIMD4<Float>
+    var tickColor: SIMD4<Float>
+    var accentColor: SIMD4<Float>
 }
 
 /// Uniforms for 120Hz Apple Pencil hover cursor / tilted nib ellipse / eraser dashed ring.
@@ -75,8 +102,11 @@ final class InkShaderLibrary {
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
+    let pdfHighlighterBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
+    let lassoHandlePipeline: MTLRenderPipelineState
     let hoverCursorPipeline: MTLRenderPipelineState
+    let rulerPipeline: MTLRenderPipelineState
     let tileSampler: MTLSamplerState
 
     init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
@@ -190,6 +220,22 @@ final class InkShaderLibrary {
         premulBlitDesc.binaryArchives = archives
         self.premulBlitPipeline = try device.makeRenderPipelineState(descriptor: premulBlitDesc)
 
+        // 4c. PDF Highlighter Multiply Blit pipeline (keeps black PDF text crisp underneath highlights)
+        let pdfHlBlitDesc = MTLRenderPipelineDescriptor()
+        pdfHlBlitDesc.label = "Notator.PDFHighlighterBlit"
+        pdfHlBlitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        pdfHlBlitDesc.fragmentFunction = library.makeFunction(name: "pdf_highlighter_blit_frag")
+        pdfHlBlitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pdfHlBlitDesc.colorAttachments[0].isBlendingEnabled = true
+        pdfHlBlitDesc.colorAttachments[0].rgbBlendOperation = .add
+        pdfHlBlitDesc.colorAttachments[0].alphaBlendOperation = .add
+        pdfHlBlitDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
+        pdfHlBlitDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
+        pdfHlBlitDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        pdfHlBlitDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        pdfHlBlitDesc.binaryArchives = archives
+        self.pdfHighlighterBlitPipeline = try device.makeRenderPipelineState(descriptor: pdfHlBlitDesc)
+
         // 5. Lasso outline / selection marquee pipeline
         let lassoDesc = MTLRenderPipelineDescriptor()
         lassoDesc.label = "Notator.LassoOutline"
@@ -203,6 +249,20 @@ final class InkShaderLibrary {
         lassoDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         lassoDesc.binaryArchives = archives
         self.lassoLinePipeline = try device.makeRenderPipelineState(descriptor: lassoDesc)
+
+        // 5b. Lasso corner scale & top rotation knob handles
+        let lassoHandleDesc = MTLRenderPipelineDescriptor()
+        lassoHandleDesc.label = "Notator.LassoHandle"
+        lassoHandleDesc.vertexFunction = library.makeFunction(name: "lasso_handle_vert")
+        lassoHandleDesc.fragmentFunction = library.makeFunction(name: "lasso_handle_frag")
+        lassoHandleDesc.colorAttachments[0].pixelFormat = pixelFormat
+        lassoHandleDesc.colorAttachments[0].isBlendingEnabled = true
+        lassoHandleDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        lassoHandleDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        lassoHandleDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        lassoHandleDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        lassoHandleDesc.binaryArchives = archives
+        self.lassoHandlePipeline = try device.makeRenderPipelineState(descriptor: lassoHandleDesc)
 
         // 6. 120Hz Hover Cursor / Tilted Nib Ellipse / Eraser Dashed Ring
         let hoverDesc = MTLRenderPipelineDescriptor()
@@ -218,10 +278,28 @@ final class InkShaderLibrary {
         hoverDesc.binaryArchives = archives
         self.hoverCursorPipeline = try device.makeRenderPipelineState(descriptor: hoverDesc)
 
+        // 7. 120Hz Translucent Architectural Straightedge / Ruler
+        let rulerDesc = MTLRenderPipelineDescriptor()
+        rulerDesc.label = "Notator.StraightedgeRuler"
+        rulerDesc.vertexFunction = library.makeFunction(name: "ruler_vert")
+        rulerDesc.fragmentFunction = library.makeFunction(name: "ruler_frag")
+        rulerDesc.colorAttachments[0].pixelFormat = pixelFormat
+        rulerDesc.colorAttachments[0].isBlendingEnabled = true
+        rulerDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        rulerDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        rulerDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        rulerDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        rulerDesc.binaryArchives = archives
+        self.rulerPipeline = try device.makeRenderPipelineState(descriptor: rulerDesc)
+
         #if !targetEnvironment(simulator)
-        // Persist pipeline binaries to Library/Caches/notator_shaders.metallib on physical devices.
+        // Persist pipeline binaries to Library/Caches/notator_shaders_v4.metallib on physical devices.
         if let archive {
-            for desc in [paperDesc, inkDesc, hlDesc, hlAccumDesc, blitDesc, premulBlitDesc, lassoDesc, hoverDesc] {
+            for desc in [
+                paperDesc, inkDesc, hlDesc, hlAccumDesc,
+                blitDesc, premulBlitDesc, pdfHlBlitDesc,
+                lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
+            ] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
             }
             if let archiveURL {
@@ -276,7 +354,7 @@ final class InkShaderLibrary {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return caches.appendingPathComponent("notator_shaders_v3.metallib")
+        return caches.appendingPathComponent("notator_shaders_v4.metallib")
     }
 
     private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
@@ -336,8 +414,33 @@ final class InkShaderLibrary {
         float4x4 viewProj;
         float4 color;
         float phase;
-        float _pad0;
+        float dashFreq;
         float2 _pad1;
+    };
+
+    struct LassoHandleUniforms {
+        float2 viewportSize;
+        float2 centerScreen;
+        float radiusScreen;
+        uint isRotationKnob;
+        float2 _pad;
+        float4 fillColor;
+        float4 ringColor;
+    };
+
+    struct RulerUniforms {
+        float2 viewportSize;
+        float2 centerScreen;
+        float2 sizeScreen;
+        float angleRad;
+        float pixelsPerPoint;
+        uint isDark;
+        uint isSnapped;
+        float2 _pad;
+        float4 fillColor;
+        float4 borderColor;
+        float4 tickColor;
+        float4 accentColor;
     };
 
     struct HoverCursorUniforms {
@@ -608,8 +711,19 @@ final class InkShaderLibrary {
         return c;
     }
 
+    // Optical multiply factor for premultiplied accumulated highlighters over white PDF pages:
+    // out = dst * (1 - a + premulRGB) preserves pure black PDF text at 100% contrast.
+    fragment float4 pdf_highlighter_blit_frag(QuadOut in [[stage_in]],
+                                              texture2d<float> tex [[texture(0)]],
+                                              sampler samp [[sampler(0)]],
+                                              constant TileBlitUniforms& u [[buffer(0)]]) {
+        float4 c = tex.sample(samp, in.uv) * u.alpha;
+        float3 tint = clamp(float3(1.0 - c.a) + c.rgb, 0.0, 1.0);
+        return float4(tint, 1.0);
+    }
+
     // -------------------------------------------------------------------------
-    // 5. Lasso Marquee Line Shader
+    // 5. Lasso Marquee Line & Transform Handle Shaders
     // -------------------------------------------------------------------------
 
     struct LassoOut {
@@ -628,11 +742,66 @@ final class InkShaderLibrary {
 
     fragment float4 lasso_line_frag(LassoOut in [[stage_in]],
                                     constant LassoUniforms& u [[buffer(1)]]) {
-        float dash = step(0.0, sin((in.indexCoord + u.phase) * 0.9));
-        if (dash < 0.5) {
-            discard_fragment();
+        if (u.dashFreq > 0.001) {
+            float dash = step(0.0, sin((in.indexCoord + u.phase) * u.dashFreq));
+            if (dash < 0.5) {
+                discard_fragment();
+            }
         }
         return u.color;
+    }
+
+    struct HandleOut {
+        float4 position [[position]];
+        float2 localScreen;
+    };
+
+    vertex HandleOut lasso_handle_vert(uint vid [[vertex_id]],
+                                       constant LassoHandleUniforms& u [[buffer(0)]]) {
+        constexpr float2 corner[4] = {
+            float2(-1.0, -1.0),
+            float2(-1.0,  1.0),
+            float2( 1.0, -1.0),
+            float2( 1.0,  1.0)
+        };
+        float extent = u.radiusScreen + 8.0;
+        float2 local = corner[vid] * extent;
+        float2 screen = u.centerScreen + local;
+        float2 ndc = float2(
+            (screen.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (screen.y / max(u.viewportSize.y, 1.0)) * 2.0
+        );
+        HandleOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.localScreen = local;
+        return out;
+    }
+
+    fragment float4 lasso_handle_frag(HandleOut in [[stage_in]],
+                                      constant LassoHandleUniforms& u [[buffer(0)]]) {
+        float dist = length(in.localScreen);
+        float r = u.radiusScreen;
+        float aa = max(fwidth(dist), 0.65);
+
+        // Soft drop shadow halo just outside handle rim
+        float shadowDist = length(in.localScreen - float2(0.0, 1.2));
+        float shadowAlpha = (1.0 - smoothstep(r - 0.5, r + 4.5, shadowDist)) * 0.22;
+
+        float outerMask = 1.0 - smoothstep(r - aa, r + aa, dist);
+        float ringThickness = 1.85;
+        float innerMask = 1.0 - smoothstep(r - ringThickness - aa, r - ringThickness + aa, dist);
+
+        float4 knob = mix(u.ringColor, u.fillColor, innerMask);
+        if (u.isRotationKnob != 0u) {
+            float dotMask = 1.0 - smoothstep(1.8 - aa, 1.8 + aa, dist);
+            knob = mix(knob, u.ringColor, dotMask);
+        }
+
+        float4 col = mix(float4(0.08, 0.07, 0.06, shadowAlpha), knob, outerMask);
+        if (col.a <= 0.005) {
+            discard_fragment();
+        }
+        return col;
     }
 
     // -------------------------------------------------------------------------
@@ -695,6 +864,123 @@ final class InkShaderLibrary {
         float4 col = mix(float4(u.fillColor.rgb, u.fillColor.a * fillMask * proximity),
                          float4(u.ringColor.rgb, u.ringColor.a * proximity),
                          ringMask);
+        if (col.a <= 0.005) {
+            discard_fragment();
+        }
+        return col;
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. 120Hz Translucent Architectural Straightedge / Ruler Shader
+    // -------------------------------------------------------------------------
+
+    struct RulerOut {
+        float4 position [[position]];
+        float2 localUV; // (u along axis, v across thickness) in screen points
+    };
+
+    vertex RulerOut ruler_vert(uint vid [[vertex_id]],
+                               constant RulerUniforms& u [[buffer(0)]]) {
+        constexpr float2 corner[4] = {
+            float2(-1.0, -1.0),
+            float2(-1.0,  1.0),
+            float2( 1.0, -1.0),
+            float2( 1.0,  1.0)
+        };
+        float2 halfSize = u.sizeScreen * 0.5 + float2(14.0, 14.0);
+        float2 local = corner[vid] * halfSize;
+        float c = cos(u.angleRad);
+        float s = sin(u.angleRad);
+        float2 rotated = float2(
+            local.x * c - local.y * s,
+            local.x * s + local.y * c
+        );
+        float2 screen = u.centerScreen + rotated;
+        float2 ndc = float2(
+            (screen.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (screen.y / max(u.viewportSize.y, 1.0)) * 2.0
+        );
+        RulerOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.localUV = local;
+        return out;
+    }
+
+    inline float sdRoundedBox(float2 p, float2 b, float r) {
+        float2 q = abs(p) - b + float2(r);
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    }
+
+    fragment float4 ruler_frag(RulerOut in [[stage_in]],
+                               constant RulerUniforms& u [[buffer(0)]]) {
+        float2 halfSize = u.sizeScreen * 0.5;
+        float cornerR = 6.0;
+        float sdf = sdRoundedBox(in.localUV, halfSize, cornerR);
+        float aa = max(0.55 / max(u.pixelsPerPoint, 1.0), 0.45);
+
+        // Soft floating elevation shadow outside the straightedge
+        if (sdf > aa) {
+            float shadowSdf = sdRoundedBox(in.localUV - float2(0.0, 2.5), halfSize, cornerR);
+            float shadowAlpha = exp(-max(shadowSdf, 0.0) * 0.28) * (u.isDark != 0u ? 0.30 : 0.11);
+            if (shadowAlpha <= 0.004) {
+                discard_fragment();
+            }
+            return float4(0.08, 0.07, 0.06, shadowAlpha);
+        }
+
+        float bodyMask = 1.0 - smoothstep(-aa, aa, sdf);
+        float4 col = u.fillColor;
+
+        // Subtle architectural vertical sheen across ruler face
+        float vNorm = clamp(in.localUV.y / max(halfSize.y, 1.0), -1.0, 1.0);
+        float sheen = (u.isDark != 0u) ? (-vNorm * 0.018) : (-vNorm * 0.014);
+        col.rgb = clamp(col.rgb + sheen, 0.0, 1.0);
+
+        // Quiet hairline centerline + center registration mark
+        float centerLine = 1.0 - smoothstep(0.35 - aa * 0.5, 0.35 + aa * 0.5, abs(in.localUV.y));
+        float withinCenterSpan = step(abs(in.localUV.x), halfSize.x - 14.0);
+        col.rgb = mix(col.rgb, u.tickColor.rgb, centerLine * withinCenterSpan * 0.16);
+
+        float centerCross = (1.0 - smoothstep(0.55 - aa * 0.5, 0.55 + aa * 0.5, abs(in.localUV.x)))
+            * (1.0 - smoothstep(5.5 - aa, 5.5 + aa, abs(in.localUV.y)));
+        col.rgb = mix(col.rgb, u.isSnapped != 0u ? u.accentColor.rgb : u.tickColor.rgb, centerCross * 0.65);
+
+        // Precision millimeter & centimeter tick marks along BOTH top and bottom edges
+        float edgeInset = halfSize.y - abs(in.localUV.y);
+        if (abs(in.localUV.x) <= halfSize.x - 10.0 && edgeInset >= 0.0 && edgeInset <= 15.0) {
+            float minorStep = 8.0; // ~2.8mm visual spacing at 1x
+            float tickIndex = round(in.localUV.x / minorStep);
+            float tickPos = tickIndex * minorStep;
+            float dx = abs(in.localUV.x - tickPos);
+
+            int idxInt = abs(int(tickIndex));
+            bool isMajor = (idxInt % 10) == 0;
+            bool isMedium = (idxInt % 5) == 0;
+
+            float tickLen = isMajor ? 12.5 : (isMedium ? 8.5 : 5.0);
+            float tickHalfW = isMajor ? 0.62 : (isMedium ? 0.50 : 0.38);
+            float tickStrength = isMajor ? 0.78 : (isMedium ? 0.56 : 0.36);
+
+            float mx = 1.0 - smoothstep(tickHalfW - aa * 0.5, tickHalfW + aa * 0.5, dx);
+            float my = 1.0 - smoothstep(tickLen - aa, tickLen + aa, edgeInset);
+            float3 tickTint = (isMajor && u.isSnapped != 0u) ? mix(u.tickColor.rgb, u.accentColor.rgb, 0.45) : u.tickColor.rgb;
+            col.rgb = mix(col.rgb, tickTint, mx * my * tickStrength);
+        }
+
+        // Crisp 1px hairline border + terracotta detent highlight along drawing edges
+        float borderWidth = 1.0;
+        float borderMask = (1.0 - smoothstep(borderWidth - aa, borderWidth + aa, abs(sdf))) * bodyMask;
+        float drawingEdgeZone = step(halfSize.y - 2.2, abs(in.localUV.y)) * step(abs(in.localUV.x), halfSize.x - cornerR);
+        float4 edgeColor = (u.isSnapped != 0u && drawingEdgeZone > 0.5) ? u.accentColor : u.borderColor;
+        col.rgb = mix(col.rgb, edgeColor.rgb, borderMask * edgeColor.a);
+
+        // Subtle terracotta inner glow strip on top & bottom edges when snapped to 0/45/90 deg detent
+        if (u.isSnapped != 0u) {
+            float snapStrip = (1.0 - smoothstep(1.2, 2.6, edgeInset)) * step(abs(in.localUV.x), halfSize.x - cornerR);
+            col.rgb = mix(col.rgb, u.accentColor.rgb, snapStrip * 0.75);
+        }
+
+        col.a *= bodyMask;
         if (col.a <= 0.005) {
             discard_fragment();
         }

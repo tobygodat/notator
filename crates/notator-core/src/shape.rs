@@ -1,10 +1,27 @@
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use crate::spatial::point_segment_dist_sq;
 use crate::types::{NotatorShapeKind, StrokePoint};
 
 /// Minimum stroke arc length required before attempting Hold-to-Snap.
 const MIN_SNAP_LENGTH_PT: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeSnapOptions {
+    pub snap_angles: bool,
+    pub snap_to_grid: bool,
+    pub grid_spacing_pt: f32,
+}
+
+impl Default for ShapeSnapOptions {
+    fn default() -> Self {
+        Self {
+            snap_angles: true,
+            snap_to_grid: false,
+            grid_spacing_pt: 0.0,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ShapeGeometry {
@@ -42,6 +59,116 @@ pub struct SnappedShape {
     pub geometry: ShapeGeometry,
     pub points: Vec<StrokePoint>,
     pub template_point: StrokePoint,
+    pub options: ShapeSnapOptions,
+    origin_geometry: ShapeGeometry,
+    origin_drag_point: (f32, f32),
+}
+
+fn snap_angle_45(angle: f32, tolerance_deg: f32) -> (f32, bool) {
+    let nearest = (angle / FRAC_PI_4).round() * FRAC_PI_4;
+    if (angle - nearest).abs() <= tolerance_deg.to_radians() {
+        (nearest, true)
+    } else {
+        (angle, false)
+    }
+}
+
+fn is_axis_aligned_angle(angle: f32) -> bool {
+    let nearest_90 = (angle / FRAC_PI_2).round() * FRAC_PI_2;
+    (angle - nearest_90).abs() < 1e-4
+}
+
+fn has_grid(opts: ShapeSnapOptions) -> bool {
+    opts.snap_to_grid && opts.grid_spacing_pt.is_finite() && opts.grid_spacing_pt > 1.0
+}
+
+fn snap_scalar_to_grid(v: f32, opts: ShapeSnapOptions) -> f32 {
+    if !has_grid(opts) {
+        return v;
+    }
+    let spacing = opts.grid_spacing_pt;
+    let nearest = (v / spacing).round() * spacing;
+    if (v - nearest).abs() <= 0.38 * spacing {
+        nearest
+    } else {
+        v
+    }
+}
+
+fn snap_point_to_grid(p: (f32, f32), opts: ShapeSnapOptions) -> (f32, f32) {
+    (
+        snap_scalar_to_grid(p.0, opts),
+        snap_scalar_to_grid(p.1, opts),
+    )
+}
+
+fn snap_radius_to_grid(r: f32, opts: ShapeSnapOptions, min_r: f32) -> f32 {
+    let clamped = r.max(min_r);
+    let snapped = snap_scalar_to_grid(clamped, opts);
+    if snapped >= min_r { snapped } else { clamped }
+}
+
+fn snap_segment_endpoint(
+    start: (f32, f32),
+    raw_end: (f32, f32),
+    opts: ShapeSnapOptions,
+) -> (f32, f32) {
+    let dx = raw_end.0 - start.0;
+    let dy = raw_end.1 - start.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        return snap_point_to_grid(raw_end, opts);
+    }
+    if opts.snap_angles {
+        let angle = dy.atan2(dx);
+        let (snapped, did_snap) = snap_angle_45(angle, 6.5);
+        if did_snap {
+            let c = snapped.cos();
+            let s = snapped.sin();
+            let mut end = (start.0 + len * c, start.1 + len * s);
+            if has_grid(opts) {
+                if s.abs() < 1e-4 {
+                    end.0 = snap_scalar_to_grid(end.0, opts);
+                    end.1 = start.1;
+                } else if c.abs() < 1e-4 {
+                    end.0 = start.0;
+                    end.1 = snap_scalar_to_grid(end.1, opts);
+                } else {
+                    let gx = snap_scalar_to_grid(end.0, opts);
+                    if (gx - start.0) * c > 1e-3 {
+                        let d_proj = (gx - start.0).abs();
+                        end = (gx, start.1 + d_proj * s.signum());
+                    }
+                }
+            }
+            return end;
+        }
+    }
+    snap_point_to_grid(raw_end, opts)
+}
+
+fn triangle_area2(c: [(f32, f32); 3]) -> f32 {
+    ((c[1].0 - c[0].0) * (c[2].1 - c[0].1) - (c[1].1 - c[0].1) * (c[2].0 - c[0].0)).abs()
+}
+
+fn build_snapped(
+    kind: NotatorShapeKind,
+    geometry: ShapeGeometry,
+    tmpl: StrokePoint,
+    opts: ShapeSnapOptions,
+    origin_drag_point: (f32, f32),
+) -> SnappedShape {
+    let points = generate_shape_points(&geometry, tmpl);
+    let origin_geometry = geometry.clone();
+    SnappedShape {
+        kind,
+        geometry,
+        points,
+        template_point: tmpl,
+        options: opts,
+        origin_geometry,
+        origin_drag_point,
+    }
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -182,8 +309,16 @@ pub fn generate_shape_points(geom: &ShapeGeometry, tmpl: StrokePoint) -> Vec<Str
 }
 
 /// Fits a crisp geometric primitive (`Line`, `Arrow`, `Circle`, `Ellipse`, `Rectangle`, `Triangle`)
-/// against raw stroke points in <0.2ms.
+/// against raw stroke points in <0.2ms using default snapping options.
 pub fn fit_shape(points: &[StrokePoint]) -> Option<SnappedShape> {
+    fit_shape_with_options(points, ShapeSnapOptions::default())
+}
+
+/// Fits a crisp geometric primitive with explicit angle-snapping and grid-snapping options.
+pub fn fit_shape_with_options(
+    points: &[StrokePoint],
+    opts: ShapeSnapOptions,
+) -> Option<SnappedShape> {
     if points.len() < 4 {
         return None;
     }
@@ -236,17 +371,10 @@ pub fn fit_shape(points: &[StrokePoint]) -> Option<SnappedShape> {
                 let dot = (s_dx * b_dx + s_dy * b_dy) / (s_d * b_d);
                 // Barb bends sharply back toward the shaft (dot < -0.35).
                 if dot < -0.35 && b_d < shaft_len * 0.45 {
-                    let geom = ShapeGeometry::Arrow {
-                        start: simp[0],
-                        end: simp[1],
-                    };
-                    let pts = generate_shape_points(&geom, tmpl);
-                    return Some(SnappedShape {
-                        kind: NotatorShapeKind::Arrow,
-                        geometry: geom,
-                        points: pts,
-                        template_point: tmpl,
-                    });
+                    let s0 = snap_point_to_grid(simp[0], opts);
+                    let s1 = snap_segment_endpoint(s0, simp[1], opts);
+                    let geom = ShapeGeometry::Arrow { start: s0, end: s1 };
+                    return Some(build_snapped(NotatorShapeKind::Arrow, geom, tmpl, opts, s1));
                 }
             }
         }
@@ -259,14 +387,10 @@ pub fn fit_shape(points: &[StrokePoint]) -> Option<SnappedShape> {
             .map(|&p| point_segment_dist_sq(p.0, p.1, start.0, start.1, end.0, end.1).sqrt())
             .fold(0.0f32, f32::max);
         if max_dev <= (end_gap * 0.08).clamp(4.0, 18.0) {
-            let geom = ShapeGeometry::Line { start, end };
-            let pts = generate_shape_points(&geom, tmpl);
-            return Some(SnappedShape {
-                kind: NotatorShapeKind::Line,
-                geometry: geom,
-                points: pts,
-                template_point: tmpl,
-            });
+            let s0 = snap_point_to_grid(start, opts);
+            let s1 = snap_segment_endpoint(s0, end, opts);
+            let geom = ShapeGeometry::Line { start: s0, end: s1 };
+            return Some(build_snapped(NotatorShapeKind::Line, geom, tmpl, opts, s1));
         }
     }
 
@@ -381,140 +505,295 @@ pub fn fit_shape(points: &[StrokePoint]) -> Option<SnappedShape> {
             .sum::<f32>()
             / n;
         if tri_err < bbox_diag * 0.075 {
-            let geom = ShapeGeometry::Triangle { corners: tri };
-            let pts = generate_shape_points(&geom, tmpl);
-            return Some(SnappedShape {
-                kind: NotatorShapeKind::Triangle,
-                geometry: geom,
-                points: pts,
-                template_point: tmpl,
-            });
+            let snapped_tri = [
+                snap_point_to_grid(tri[0], opts),
+                snap_point_to_grid(tri[1], opts),
+                snap_point_to_grid(tri[2], opts),
+            ];
+            let final_tri = if triangle_area2(snapped_tri) > 1.0 {
+                snapped_tri
+            } else {
+                tri
+            };
+            let geom = ShapeGeometry::Triangle { corners: final_tri };
+            return Some(build_snapped(
+                NotatorShapeKind::Triangle,
+                geom,
+                tmpl,
+                opts,
+                end,
+            ));
         }
     }
 
     // 4. Rectangle check (beats ellipse when 4 corners or clearly lower box residual).
     if rect_err < 0.15 && (rect_err < ellipse_err * 0.92 || corners.len() == 4) {
-        let to_world = |u: f32, v: f32| (fit_cx + u * ca - v * sa, fit_cy + u * sa + v * ca);
-        // Snap near axis-aligned rectangles cleanly to 0 deg for tidy diagrams.
-        let snapped_angle = if angle.abs() < 0.14
-            || (angle.abs() - PI * 0.5).abs() < 0.14
-            || (angle.abs() - PI).abs() < 0.14
-        {
-            0.0
+        let snapped_angle = if opts.snap_angles {
+            snap_angle_45(angle, 7.0).0
         } else {
             angle
         };
-        let corners_arr = if snapped_angle == 0.0 {
-            [
-                (min_x, min_y),
-                (max_x, min_y),
-                (max_x, max_y),
-                (min_x, max_y),
-            ]
+        let corners_arr = if opts.snap_angles && is_axis_aligned_angle(snapped_angle) {
+            let sx0 = snap_scalar_to_grid(min_x, opts);
+            let sx1 = snap_scalar_to_grid(max_x, opts);
+            let sy0 = snap_scalar_to_grid(min_y, opts);
+            let sy1 = snap_scalar_to_grid(max_y, opts);
+            let (x0, x1) = if sx1 - sx0 >= 8.0 {
+                (sx0, sx1)
+            } else {
+                (min_x, max_x)
+            };
+            let (y0, y1) = if sy1 - sy0 >= 8.0 {
+                (sy0, sy1)
+            } else {
+                (min_y, max_y)
+            };
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
         } else {
+            let ca2 = snapped_angle.cos();
+            let sa2 = snapped_angle.sin();
+            let (mut mu, mut xu) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut mv, mut xv) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &(x, y) in &xy {
+                let dx = x - cx;
+                let dy = y - cy;
+                let u = dx * ca2 + dy * sa2;
+                let v = -dx * sa2 + dy * ca2;
+                mu = mu.min(u);
+                xu = xu.max(u);
+                mv = mv.min(v);
+                xv = xv.max(v);
+            }
+            let rrx = snap_radius_to_grid(0.5 * (xu - mu), opts, 4.0);
+            let rry = snap_radius_to_grid(0.5 * (xv - mv), opts, 4.0);
+            let lcx = 0.5 * (mu + xu);
+            let lcy = 0.5 * (mv + xv);
+            let (rcx, rcy) = snap_point_to_grid(
+                (cx + lcx * ca2 - lcy * sa2, cy + lcx * sa2 + lcy * ca2),
+                opts,
+            );
+            let to_world = |u: f32, v: f32| (rcx + u * ca2 - v * sa2, rcy + u * sa2 + v * ca2);
             [
-                to_world(-rx, -ry),
-                to_world(rx, -ry),
-                to_world(rx, ry),
-                to_world(-rx, ry),
+                to_world(-rrx, -rry),
+                to_world(rrx, -rry),
+                to_world(rrx, rry),
+                to_world(-rrx, rry),
             ]
         };
         let geom = ShapeGeometry::Rectangle {
             corners: corners_arr,
         };
-        let pts = generate_shape_points(&geom, tmpl);
-        return Some(SnappedShape {
-            kind: NotatorShapeKind::Rectangle,
-            geometry: geom,
-            points: pts,
-            template_point: tmpl,
-        });
+        return Some(build_snapped(
+            NotatorShapeKind::Rectangle,
+            geom,
+            tmpl,
+            opts,
+            end,
+        ));
     }
 
     // 5. Circle vs Ellipse.
     if ellipse_err < 0.22 {
         let aspect = rx.min(ry) / rx.max(ry);
+        let (scx, scy) = snap_point_to_grid((fit_cx, fit_cy), opts);
         if aspect >= 0.80 {
-            let radius = 0.5 * (rx + ry);
+            let radius = snap_radius_to_grid(0.5 * (rx + ry), opts, 6.0);
             let geom = ShapeGeometry::Circle {
-                cx: fit_cx,
-                cy: fit_cy,
+                cx: scx,
+                cy: scy,
                 radius,
             };
-            let pts = generate_shape_points(&geom, tmpl);
-            return Some(SnappedShape {
-                kind: NotatorShapeKind::Circle,
-                geometry: geom,
-                points: pts,
-                template_point: tmpl,
-            });
+            return Some(build_snapped(
+                NotatorShapeKind::Circle,
+                geom,
+                tmpl,
+                opts,
+                end,
+            ));
         } else {
-            let geom = ShapeGeometry::Ellipse {
-                cx: fit_cx,
-                cy: fit_cy,
-                rx,
-                ry,
-                angle,
+            let final_angle = if opts.snap_angles {
+                snap_angle_45(angle, 7.0).0
+            } else {
+                angle
             };
-            let pts = generate_shape_points(&geom, tmpl);
-            return Some(SnappedShape {
-                kind: NotatorShapeKind::Ellipse,
-                geometry: geom,
-                points: pts,
-                template_point: tmpl,
-            });
+            let srx = snap_radius_to_grid(rx, opts, 4.0);
+            let sry = snap_radius_to_grid(ry, opts, 4.0);
+            let geom = ShapeGeometry::Ellipse {
+                cx: scx,
+                cy: scy,
+                rx: srx,
+                ry: sry,
+                angle: final_angle,
+            };
+            return Some(build_snapped(
+                NotatorShapeKind::Ellipse,
+                geom,
+                tmpl,
+                opts,
+                end,
+            ));
         }
     }
 
     None
 }
 
-/// Interactive post-snap drag adjustment: lets the user move the stylus after snapping
-/// to rotate/scale the snapped primitive cleanly before lifting the Pencil.
+/// Interactive post-snap drag adjustment using the shape's stored `ShapeSnapOptions`.
 pub fn adjust_snapped_shape(shape: &mut SnappedShape, drag_x: f32, drag_y: f32) {
-    match &mut shape.geometry {
-        ShapeGeometry::Line { end, .. } | ShapeGeometry::Arrow { end, .. } => {
-            *end = (drag_x, drag_y);
+    let opts = shape.options;
+    adjust_snapped_shape_with_options(shape, drag_x, drag_y, opts);
+}
+
+/// Interactive post-snap drag adjustment for all 6 shapes using explicit `ShapeSnapOptions`.
+/// Always transforms cleanly from `origin_geometry` so live 240Hz dragging has zero drift.
+pub fn adjust_snapped_shape_with_options(
+    shape: &mut SnappedShape,
+    drag_x: f32,
+    drag_y: f32,
+    opts: ShapeSnapOptions,
+) {
+    shape.options = opts;
+    match shape.origin_geometry {
+        ShapeGeometry::Line { start, .. } => {
+            let end = snap_segment_endpoint(start, (drag_x, drag_y), opts);
+            shape.geometry = ShapeGeometry::Line { start, end };
         }
-        ShapeGeometry::Circle { cx, cy, radius } => {
-            *radius = dist((*cx, *cy), (drag_x, drag_y)).max(6.0);
+        ShapeGeometry::Arrow { start, .. } => {
+            let end = snap_segment_endpoint(start, (drag_x, drag_y), opts);
+            shape.geometry = ShapeGeometry::Arrow { start, end };
+        }
+        ShapeGeometry::Circle { cx, cy, .. } => {
+            let radius = snap_radius_to_grid(dist((cx, cy), (drag_x, drag_y)), opts, 6.0);
+            shape.geometry = ShapeGeometry::Circle { cx, cy, radius };
         }
         ShapeGeometry::Ellipse {
-            cx,
-            cy,
-            rx,
-            ry,
-            angle,
+            cx, cy, rx, ry, ..
         } => {
-            let dx = drag_x - *cx;
-            let dy = drag_y - *cy;
-            let new_r = (dx * dx + dy * dy).sqrt().max(8.0);
-            let ratio = (*ry / rx.max(1.0)).clamp(0.2, 5.0);
-            *rx = new_r;
-            *ry = (new_r * ratio).max(4.0);
-            *angle = dy.atan2(dx);
+            let dx = drag_x - cx;
+            let dy = drag_y - cy;
+            let ratio = (ry / rx.max(1.0)).clamp(0.2, 5.0);
+            let new_rx = snap_radius_to_grid((dx * dx + dy * dy).sqrt(), opts, 8.0);
+            let new_ry = snap_radius_to_grid(new_rx * ratio, opts, 4.0);
+            let raw_angle = dy.atan2(dx);
+            let new_angle = if opts.snap_angles {
+                snap_angle_45(raw_angle, 7.0).0
+            } else {
+                raw_angle
+            };
+            shape.geometry = ShapeGeometry::Ellipse {
+                cx,
+                cy,
+                rx: new_rx,
+                ry: new_ry,
+                angle: new_angle,
+            };
         }
-        ShapeGeometry::Rectangle { corners } => {
-            let anchor = corners[0];
-            corners[1] = (drag_x, anchor.1);
-            corners[2] = (drag_x, drag_y);
-            corners[3] = (anchor.0, drag_y);
-        }
-        ShapeGeometry::Triangle { corners } => {
-            let cx = (corners[0].0 + corners[1].0 + corners[2].0) / 3.0;
-            let cy = (corners[0].1 + corners[1].1 + corners[2].1) / 3.0;
-            let prev_r = dist((cx, cy), corners[2]).max(6.0);
+        ShapeGeometry::Rectangle { corners: orig } => {
+            let cx = 0.25 * (orig[0].0 + orig[1].0 + orig[2].0 + orig[3].0);
+            let cy = 0.25 * (orig[0].1 + orig[1].1 + orig[2].1 + orig[3].1);
+            let ref_pt = if dist((cx, cy), shape.origin_drag_point) >= 6.0 {
+                shape.origin_drag_point
+            } else {
+                orig[2]
+            };
+            let prev_r = dist((cx, cy), ref_pt).max(6.0);
             let new_r = dist((cx, cy), (drag_x, drag_y)).max(6.0);
-            let scale = new_r / prev_r;
-            let d_angle = (drag_y - cy).atan2(drag_x - cx)
-                - (corners[2].1 - cy).atan2(corners[2].0 - cx);
-            let ca = d_angle.cos();
-            let sa = d_angle.sin();
-            for c in corners.iter_mut() {
+            let scale = (new_r / prev_r).clamp(0.15, 8.0);
+            let orig_edge_angle = (orig[1].1 - orig[0].1).atan2(orig[1].0 - orig[0].0);
+            let raw_d_angle =
+                (drag_y - cy).atan2(drag_x - cx) - (ref_pt.1 - cy).atan2(ref_pt.0 - cx);
+            let target_angle = orig_edge_angle + raw_d_angle;
+            let final_angle = if opts.snap_angles {
+                snap_angle_45(target_angle, 7.0).0
+            } else {
+                target_angle
+            };
+            let eff_d_angle = final_angle - orig_edge_angle;
+            let ca = eff_d_angle.cos();
+            let sa = eff_d_angle.sin();
+            let mut next = [(0.0, 0.0); 4];
+            for (i, c) in orig.iter().enumerate() {
                 let lx = (c.0 - cx) * scale;
                 let ly = (c.1 - cy) * scale;
-                *c = (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca);
+                next[i] = (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca);
             }
+            if has_grid(opts) {
+                if opts.snap_angles && is_axis_aligned_angle(final_angle) {
+                    let min_x = next.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+                    let max_x = next.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = next.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+                    let max_y = next.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+                    let sx0 = snap_scalar_to_grid(min_x, opts);
+                    let sx1 = snap_scalar_to_grid(max_x, opts);
+                    let sy0 = snap_scalar_to_grid(min_y, opts);
+                    let sy1 = snap_scalar_to_grid(max_y, opts);
+                    let (x0, x1) = if sx1 - sx0 >= 8.0 {
+                        (sx0, sx1)
+                    } else {
+                        (min_x, max_x)
+                    };
+                    let (y0, y1) = if sy1 - sy0 >= 8.0 {
+                        (sy0, sy1)
+                    } else {
+                        (min_y, max_y)
+                    };
+                    next = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                } else {
+                    let rx = snap_radius_to_grid(0.5 * dist(orig[0], orig[1]) * scale, opts, 4.0);
+                    let ry = snap_radius_to_grid(0.5 * dist(orig[1], orig[2]) * scale, opts, 4.0);
+                    let fa_c = final_angle.cos();
+                    let fa_s = final_angle.sin();
+                    let to_world = |u: f32, v: f32| (cx + u * fa_c - v * fa_s, cy + u * fa_s + v * fa_c);
+                    next = [
+                        to_world(-rx, -ry),
+                        to_world(rx, -ry),
+                        to_world(rx, ry),
+                        to_world(-rx, ry),
+                    ];
+                }
+            }
+            shape.geometry = ShapeGeometry::Rectangle { corners: next };
+        }
+        ShapeGeometry::Triangle { corners: orig } => {
+            let cx = (orig[0].0 + orig[1].0 + orig[2].0) / 3.0;
+            let cy = (orig[0].1 + orig[1].1 + orig[2].1) / 3.0;
+            let ref_pt = if dist((cx, cy), shape.origin_drag_point) >= 6.0 {
+                shape.origin_drag_point
+            } else {
+                orig[2]
+            };
+            let prev_r = dist((cx, cy), ref_pt).max(6.0);
+            let new_r = dist((cx, cy), (drag_x, drag_y)).max(6.0);
+            let scale = (new_r / prev_r).clamp(0.15, 8.0);
+            let orig_edge_angle = (orig[1].1 - orig[0].1).atan2(orig[1].0 - orig[0].0);
+            let raw_d_angle =
+                (drag_y - cy).atan2(drag_x - cx) - (ref_pt.1 - cy).atan2(ref_pt.0 - cx);
+            let target_angle = orig_edge_angle + raw_d_angle;
+            let final_angle = if opts.snap_angles {
+                snap_angle_45(target_angle, 7.0).0
+            } else {
+                target_angle
+            };
+            let eff_d_angle = final_angle - orig_edge_angle;
+            let ca = eff_d_angle.cos();
+            let sa = eff_d_angle.sin();
+            let mut next = [(0.0, 0.0); 3];
+            for (i, c) in orig.iter().enumerate() {
+                let lx = (c.0 - cx) * scale;
+                let ly = (c.1 - cy) * scale;
+                next[i] = (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca);
+            }
+            if has_grid(opts) {
+                let snapped = [
+                    snap_point_to_grid(next[0], opts),
+                    snap_point_to_grid(next[1], opts),
+                    snap_point_to_grid(next[2], opts),
+                ];
+                if triangle_area2(snapped) > 1.0 {
+                    next = snapped;
+                }
+            }
+            shape.geometry = ShapeGeometry::Triangle { corners: next };
         }
     }
     shape.points = generate_shape_points(&shape.geometry, shape.template_point);
@@ -619,5 +898,217 @@ mod tests {
         let last = snapped.points.last().unwrap();
         assert!((last.x - 180.0).abs() < 1e-2);
         assert!((last.y - 90.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn angle_and_grid_snapping_respect_tolerances_and_options() {
+        // Line at +4 deg snaps cleanly to 0 deg when snap_angles = true.
+        let near_horiz = interp_path(&[(22.0, 41.0), (161.0, 50.0)], 20);
+        let snapped = fit_shape_with_options(
+            &near_horiz,
+            ShapeSnapOptions {
+                snap_angles: true,
+                snap_to_grid: true,
+                grid_spacing_pt: 20.0,
+            },
+        )
+        .unwrap();
+        match snapped.geometry {
+            ShapeGeometry::Line { start, end } => {
+                assert!((start.0 - 20.0).abs() < 1e-3);
+                assert!((start.1 - 40.0).abs() < 1e-3);
+                assert!((end.0 - 160.0).abs() < 1e-3);
+                assert!((end.1 - 40.0).abs() < 1e-3);
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+
+        // Same line with snap_angles = false, snap_to_grid = false preserves slant.
+        let free = fit_shape_with_options(
+            &near_horiz,
+            ShapeSnapOptions {
+                snap_angles: false,
+                snap_to_grid: false,
+                grid_spacing_pt: 0.0,
+            },
+        )
+        .unwrap();
+        match free.geometry {
+            ShapeGeometry::Line { start, end } => {
+                assert!((end.1 - start.1 - 9.0).abs() < 1e-3);
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+
+        // Line at ~43 deg snaps cleanly to 45 deg.
+        let near_45 = interp_path(&[(20.0, 20.0), (120.0, 113.0)], 20);
+        let snapped_45 = fit_shape_with_options(
+            &near_45,
+            ShapeSnapOptions {
+                snap_angles: true,
+                snap_to_grid: false,
+                grid_spacing_pt: 0.0,
+            },
+        )
+        .unwrap();
+        match snapped_45.geometry {
+            ShapeGeometry::Line { start, end } => {
+                let dx = end.0 - start.0;
+                let dy = end.1 - start.1;
+                assert!((dx - dy).abs() < 1e-2, "expected 45 deg snap: dx={dx}, dy={dy}");
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+
+        // Ellipse rotated by 42 deg snaps principal angle to 45 deg when snap_angles = true.
+        let theta0 = 42.0_f32.to_radians();
+        let ellipse_xy: Vec<(f32, f32)> = (0..=48)
+            .map(|i| {
+                let a = (i as f32 / 48.0) * TAU;
+                let lx = 80.0 * a.cos();
+                let ly = 32.0 * a.sin();
+                (
+                    102.0 + lx * theta0.cos() - ly * theta0.sin(),
+                    101.0 + lx * theta0.sin() + ly * theta0.cos(),
+                )
+            })
+            .collect();
+        let snapped_ell = fit_shape_with_options(
+            &pts_from_xy(&ellipse_xy),
+            ShapeSnapOptions {
+                snap_angles: true,
+                snap_to_grid: true,
+                grid_spacing_pt: 20.0,
+            },
+        )
+        .unwrap();
+        match snapped_ell.geometry {
+            ShapeGeometry::Ellipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle,
+            } => {
+                assert!((cx - 100.0).abs() < 1e-3);
+                assert!((cy - 100.0).abs() < 1e-3);
+                assert!((rx - 80.0).abs() < 1e-3);
+                assert!((ry - 32.0).abs() < 1e-2); // 32 is 8pt from 40 (0.4 * 20 > 0.38 * 20) -> NOT grid-snapped!
+                assert!((angle - FRAC_PI_4).abs() < 1e-3);
+            }
+            other => panic!("expected Ellipse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_post_snap_drag_supports_all_six_shapes_with_options() {
+        let opts = ShapeSnapOptions {
+            snap_angles: true,
+            snap_to_grid: true,
+            grid_spacing_pt: 20.0,
+        };
+
+        // 1. Line drag -> snaps angle to 90 deg and endpoint to grid
+        let line = interp_path(&[(20.0, 20.0), (100.0, 20.0)], 12);
+        let mut s_line = fit_shape_with_options(&line, opts).unwrap();
+        adjust_snapped_shape(&mut s_line, 24.0, 142.0);
+        match s_line.geometry {
+            ShapeGeometry::Line { start, end } => {
+                assert!((start.0 - 20.0).abs() < 1e-3);
+                assert!((end.0 - 20.0).abs() < 1e-3);
+                assert!((end.1 - 140.0).abs() < 1e-3);
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+
+        // 2. Arrow drag -> snaps angle to 0 deg and endpoint to grid
+        let arrow = interp_path(
+            &[(20.0, 60.0), (140.0, 60.0), (120.0, 46.0), (140.0, 60.0), (120.0, 74.0)],
+            10,
+        );
+        let mut s_arrow = fit_shape_with_options(&arrow, opts).unwrap();
+        adjust_snapped_shape(&mut s_arrow, 203.0, 65.0);
+        match s_arrow.geometry {
+            ShapeGeometry::Arrow { start, end } => {
+                assert!((start.1 - 60.0).abs() < 1e-3);
+                assert!((end.0 - 200.0).abs() < 1e-3);
+                assert!((end.1 - 60.0).abs() < 1e-3);
+            }
+            other => panic!("expected Arrow, got {other:?}"),
+        }
+
+        // 3. Circle radius drag -> snaps radius to grid
+        let circle_xy: Vec<(f32, f32)> = (0..=48)
+            .map(|i| {
+                let a = (i as f32 / 48.0) * TAU;
+                (100.0 + 40.0 * a.cos(), 100.0 + 40.0 * a.sin())
+            })
+            .collect();
+        let mut s_circle = fit_shape_with_options(&pts_from_xy(&circle_xy), opts).unwrap();
+        adjust_snapped_shape(&mut s_circle, 182.0, 100.0);
+        match s_circle.geometry {
+            ShapeGeometry::Circle { cx, cy, radius } => {
+                assert!((cx - 100.0).abs() < 1e-3);
+                assert!((cy - 100.0).abs() < 1e-3);
+                assert!((radius - 80.0).abs() < 1e-3);
+            }
+            other => panic!("expected Circle, got {other:?}"),
+        }
+
+        // 4. Ellipse radius + angle drag -> snaps angle to 45 deg and rx to grid
+        let ellipse_xy: Vec<(f32, f32)> = (0..=48)
+            .map(|i| {
+                let a = (i as f32 / 48.0) * TAU;
+                (100.0 + 60.0 * a.cos(), 100.0 + 30.0 * a.sin())
+            })
+            .collect();
+        let mut s_ell = fit_shape_with_options(&pts_from_xy(&ellipse_xy), opts).unwrap();
+        adjust_snapped_shape(&mut s_ell, 171.0, 169.0); // dist ~99 -> snaps to 100, angle ~44.2 -> 45 deg
+        match s_ell.geometry {
+            ShapeGeometry::Ellipse { rx, angle, .. } => {
+                assert!((rx - 100.0).abs() < 1e-3);
+                assert!((angle - FRAC_PI_4).abs() < 1e-3);
+            }
+            other => panic!("expected Ellipse, got {other:?}"),
+        }
+
+        // 5. Rectangle uniform scale/rotate drag around centroid (zero drift on repeated calls)
+        let rect = interp_path(
+            &[(40.0, 40.0), (160.0, 40.0), (160.0, 120.0), (40.0, 120.0), (40.0, 40.0)],
+            12,
+        );
+        let mut s_rect = fit_shape_with_options(&rect, opts).unwrap();
+        // Drag radially outward 2x from centroid (100, 80) through start corner (40, 40) -> (-20, 0)
+        adjust_snapped_shape(&mut s_rect, 100.0 - 120.0, 80.0 - 80.0);
+        let first_corners = match s_rect.geometry {
+            ShapeGeometry::Rectangle { corners } => corners,
+            other => panic!("expected Rectangle, got {other:?}"),
+        };
+        // Repeating the same drag must be bit-identical (zero incremental drift).
+        adjust_snapped_shape(&mut s_rect, 100.0 - 120.0, 80.0 - 80.0);
+        let second_corners = match s_rect.geometry {
+            ShapeGeometry::Rectangle { corners } => corners,
+            other => panic!("expected Rectangle, got {other:?}"),
+        };
+        assert_eq!(first_corners, second_corners);
+        assert!(dist(first_corners[0], first_corners[1]) > 200.0);
+
+        // 6. Triangle uniform scale/rotate drag around centroid
+        let tri = interp_path(
+            &[(100.0, 20.0), (180.0, 140.0), (20.0, 140.0), (100.0, 20.0)],
+            12,
+        );
+        let mut s_tri = fit_shape_with_options(&tri, opts).unwrap();
+        let orig_tri_side = match s_tri.geometry {
+            ShapeGeometry::Triangle { corners } => dist(corners[0], corners[1]),
+            other => panic!("expected Triangle, got {other:?}"),
+        };
+        // Drag farther out along centroid -> (100, 20) ray -> scales up cleanly
+        adjust_snapped_shape(&mut s_tri, 100.0, -60.0);
+        let new_tri_side = match s_tri.geometry {
+            ShapeGeometry::Triangle { corners } => dist(corners[0], corners[1]),
+            other => panic!("expected Triangle, got {other:?}"),
+        };
+        assert!(new_tri_side > orig_tri_side * 1.5);
     }
 }

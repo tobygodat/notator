@@ -257,6 +257,51 @@ public final class NotatorBridge {
         return decode(PageSummary.self, from: json)?.id
     }
 
+    public func addPageWithPDF(
+        notebookId: String,
+        surface: NotatorTokens.PaperSurface,
+        template: NotatorTokens.PaperTemplate,
+        widthPt: Float,
+        heightPt: Float,
+        pdfAssetId: String?,
+        pdfPageIndex: Int32
+    ) -> String? {
+        guard let engine else { return nil }
+        let cSurface = NotatorPaperSurface(rawValue: UInt32(surface.rawValue))
+        let cTemplate = NotatorPaperTemplate(rawValue: UInt32(template.rawValue))
+        guard let json = notebookId.withCString({ cid in
+            withOptionalCString(pdfAssetId) { cPdfId in
+                takeString(
+                    notator_page_add_with_pdf(
+                        engine,
+                        cid,
+                        cSurface,
+                        cTemplate,
+                        widthPt,
+                        heightPt,
+                        cPdfId,
+                        pdfPageIndex
+                    )
+                )
+            }
+        }) else { return nil }
+        return decode(PageSummary.self, from: json)?.id
+    }
+
+    @discardableResult
+    public func setPagePDFBackground(
+        pageId: String,
+        pdfAssetId: String?,
+        pdfPageIndex: Int32
+    ) -> Bool {
+        guard let engine else { return false }
+        return pageId.withCString { cid in
+            withOptionalCString(pdfAssetId) { cPdfId in
+                notator_page_set_pdf_background(engine, cid, cPdfId, pdfPageIndex)
+            }
+        }
+    }
+
     @discardableResult
     public func deletePage(id: String) -> Bool {
         guard let engine else { return false }
@@ -342,6 +387,15 @@ public final class NotatorBridge {
         return notator_stroke_hold_snap(engine)
     }
 
+    public func strokeHoldSnapEx(
+        snapAngles: Bool,
+        snapToGrid: Bool,
+        gridSpacingPt: Float
+    ) -> NotatorStrokeUpdateResult {
+        guard let engine else { return Self.emptyUpdateResult }
+        return notator_stroke_hold_snap_ex(engine, snapAngles, snapToGrid, gridSpacingPt)
+    }
+
     public func strokeEnd() -> NotatorStrokeUpdateResult {
         guard let engine else { return Self.emptyUpdateResult }
         return notator_stroke_end(engine)
@@ -411,6 +465,23 @@ public final class NotatorBridge {
         body(UnsafeBufferPointer(start: ptr, count: ptr != nil ? count : 0))
     }
 
+    public func withPageRectVertices(
+        pageId: String,
+        rect: NotatorRect,
+        pass: NotatorRenderPass,
+        _ body: (UnsafeBufferPointer<NotatorInkVertex>) -> Void
+    ) {
+        guard let engine else {
+            body(UnsafeBufferPointer(start: nil, count: 0))
+            return
+        }
+        pageId.withCString { cid in
+            var count: Int = 0
+            let ptr = notator_query_page_rect_vertices(engine, cid, rect, pass, &count)
+            body(UnsafeBufferPointer(start: ptr, count: ptr != nil ? count : 0))
+        }
+    }
+
     public func withHoverHitVertices(
         x: Float,
         y: Float,
@@ -462,6 +533,45 @@ public final class NotatorBridge {
     public func lassoTranslate(dx: Float, dy: Float) -> NotatorRect {
         guard let engine else { return Self.emptyRect }
         return notator_lasso_translate(engine, dx, dy)
+    }
+
+    public func lassoTransform(
+        pivotX: Float,
+        pivotY: Float,
+        scaleX: Float,
+        scaleY: Float,
+        rotationRad: Float,
+        dx: Float,
+        dy: Float
+    ) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        return notator_lasso_transform(engine, pivotX, pivotY, scaleX, scaleY, rotationRad, dx, dy)
+    }
+
+    public func lassoRecolor(r: Float, g: Float, b: Float, a: Float) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        return notator_lasso_recolor(engine, r, g, b, a)
+    }
+
+    @discardableResult
+    public func lassoCopy() -> UInt32 {
+        guard let engine else { return 0 }
+        return notator_lasso_copy(engine)
+    }
+
+    public func lassoHasClipboard() -> Bool {
+        guard let engine else { return false }
+        return notator_lasso_has_clipboard(engine)
+    }
+
+    public func lassoDuplicate(offsetX: Float, offsetY: Float) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        return notator_lasso_duplicate(engine, offsetX, offsetY)
+    }
+
+    public func lassoPaste(centerX: Float, centerY: Float) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        return notator_lasso_paste(engine, centerX, centerY)
     }
 
     @discardableResult
