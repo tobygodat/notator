@@ -101,17 +101,21 @@ typedef struct NotatorInputSample {
     uint8_t  _pad[7];        /* reserved padding; set to 0 */
 } NotatorInputSample;
 
-/* Flat GPU-ready vertex for MTLPrimitiveType.triangle (40 bytes, 4-byte aligned). */
+/* Flat GPU-ready vertex for MTLPrimitiveType.triangle (40 bytes, 4-byte aligned).
+ * Ribbon segments emit 2 triangles (6 verts) across v in [-1, +1]; caps emit triangle fans
+ * with v = 0 at center and v = 1 on rim. `edge_dist` stores the rib core `half_width` in pt
+ * (AA feather = 0.75 pt), so fragment shaders evaluate exact signed distance as:
+ *   sd = edge_dist - abs(v) * (edge_dist + 0.75) */
 typedef struct NotatorInkVertex {
     float x;         /* canvas x in points */
     float y;         /* canvas y in points */
     float u;         /* cumulative arc length in points */
-    float v;         /* signed cross-stroke coordinate [-1.0, +1.0] */
+    float v;         /* signed cross-stroke coordinate [-1.0, +1.0] (0 at cap center, 1 on rim) */
     float r;         /* red [0.0, 1.0] */
     float g;         /* green [0.0, 1.0] */
     float b;         /* blue [0.0, 1.0] */
     float a;         /* alpha [0.0, 1.0] */
-    float edge_dist; /* signed distance to nominal ink edge in points (>0 inside, <=0 AA feather) */
+    float edge_dist; /* core stroke half-width in points; shader evaluates sd = edge_dist - abs(v) * (edge_dist + 0.75) */
     float grain;     /* pencil paper-tooth intensity [0.0, 1.0] */
 } NotatorInkVertex;
 
@@ -142,6 +146,13 @@ typedef struct NotatorStrokeUpdateResult {
     uint8_t          erased_by_scribble;    /* 1 on stroke_end when scribble atomically erased targets */
     uint8_t          _pad;
 } NotatorStrokeUpdateResult;
+
+typedef struct NotatorEstimationUpdateResult {
+    NotatorRect dirty_rect;        /* empty (max_x < min_x) if no matching sample found */
+    uint8_t     committed_changed; /* 1 only if an already-committed stroke was patched */
+    uint8_t     active_changed;    /* 1 if the active in-progress stroke was patched */
+    uint8_t     _pad[6];
+} NotatorEstimationUpdateResult;
 
 /* ============================================================================
  * Lifecycle & Error Handling
@@ -250,6 +261,16 @@ NotatorStrokeUpdateResult notator_stroke_set_predicted(
 
 /* Late Apple Pencil estimation patch by estimation_id; returns tight dirty rect of re-tessellated region. */
 NotatorRect notator_update_estimated_sample(NotatorEngine *engine, NotatorInputSample sample);
+
+/* Batched late Apple Pencil estimation patch: patches all matching samples in a single pass,
+ * re-tessellating the active stroke at most once. `committed_changed` is 1 ONLY when an
+ * already-committed stroke was patched (requiring TileCache invalidation); when only the
+ * active stroke changed, `active_changed` is 1 and `committed_changed` is 0. */
+NotatorEstimationUpdateResult notator_update_estimated_samples(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
 
 /* Hold-to-Snap: fits Line/Arrow/Circle/Ellipse/Rectangle/Triangle on active stroke (<0.2ms). */
 NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);

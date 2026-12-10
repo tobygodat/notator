@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::document::NotatorEngine;
 use crate::types::{
-    NotatorBrushConfig, NotatorInkVertex, NotatorInputSample, NotatorPaperSurface,
-    NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
+    NotatorBrushConfig, NotatorEstimationUpdateResult, NotatorInkVertex, NotatorInputSample,
+    NotatorPaperSurface, NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
     NotatorStrokeUpdateResult,
 };
 
@@ -755,6 +755,26 @@ pub unsafe extern "C" fn notator_update_estimated_sample(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_update_estimated_samples(
+    engine: *mut NotatorEngine,
+    samples: *const NotatorInputSample,
+    count: usize,
+) -> NotatorEstimationUpdateResult {
+    guarded(NotatorEstimationUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorEstimationUpdateResult::default();
+        };
+        if samples.is_null() || count == 0 {
+            return NotatorEstimationUpdateResult::default();
+        }
+        let slice = unsafe { std::slice::from_raw_parts(samples, count) };
+        engine.update_estimated_samples(slice)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_stroke_hold_snap(
     engine: *mut NotatorEngine,
 ) -> NotatorStrokeUpdateResult {
@@ -1212,7 +1232,7 @@ mod tests {
             let pred_ptr = notator_predicted_vertices(engine, &mut pred_len);
             assert!(!pred_ptr.is_null() && pred_len == pred_res.predicted_vertex_count as usize);
 
-            // Late estimation patch
+            // Late estimation patch (both single-sample compat and batched C ABI)
             let patch_rect = notator_update_estimated_sample(
                 engine,
                 NotatorInputSample {
@@ -1223,6 +1243,29 @@ mod tests {
                 },
             );
             assert!(!patch_rect.is_empty());
+
+            let batch_patches = [
+                NotatorInputSample {
+                    force: 0.9,
+                    altitude: 0.6,
+                    estimation_id: 79,
+                    ..Default::default()
+                },
+                NotatorInputSample {
+                    force: 0.95,
+                    altitude: 0.55,
+                    estimation_id: 80,
+                    ..Default::default()
+                },
+            ];
+            let batch_res = notator_update_estimated_samples(
+                engine,
+                batch_patches.as_ptr(),
+                batch_patches.len(),
+            );
+            assert_eq!(batch_res.active_changed, 1);
+            assert_eq!(batch_res.committed_changed, 0);
+            assert!(!batch_res.dirty_rect.is_empty());
 
             // Hold-to-snap line
             let snap_res = notator_stroke_hold_snap(engine);

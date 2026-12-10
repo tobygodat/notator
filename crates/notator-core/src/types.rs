@@ -374,6 +374,26 @@ impl Default for NotatorStrokeUpdateResult {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotatorEstimationUpdateResult {
+    pub dirty_rect: NotatorRect,
+    pub committed_changed: u8,
+    pub active_changed: u8,
+    pub _pad: [u8; 6],
+}
+
+impl Default for NotatorEstimationUpdateResult {
+    fn default() -> Self {
+        Self {
+            dirty_rect: NotatorRect::EMPTY,
+            committed_changed: 0,
+            active_changed: 0,
+            _pad: [0; 6],
+        }
+    }
+}
+
 /// Internal filtered/stored point used across spline, tessellation, and codec.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokePoint {
@@ -470,4 +490,5 @@ const _: () = {
     assert!(std::mem::size_of::<NotatorInkVertex>() == 40);
     assert!(std::mem::size_of::<NotatorBrushConfig>() == 40);
     assert!(std::mem::size_of::<NotatorStrokeUpdateResult>() == 36);
+    assert!(std::mem::size_of::<NotatorEstimationUpdateResult>() == 24);
 };

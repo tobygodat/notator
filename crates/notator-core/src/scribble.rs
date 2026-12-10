@@ -20,98 +20,89 @@ pub struct ScribbleAnalysis {
     pub target_stroke_ids: Vec<u64>,
 }
 
-/// Zero-ML, sub-frame Scribble-to-Erase detector.
+/// Output of the zero-allocation Stage-1 kinematic scribble gate.
+#[derive(Debug, Clone, Copy)]
+pub struct ScribbleKinematics {
+    pub reversal_count: usize,
+    pub compactness_ratio: f32,
+    pub window_bounds: NotatorRect,
+    pub window_start_idx: usize,
+}
+
+/// Stage-1 allocation-free kinematic scribble gate.
 ///
-/// Requires ALL four conditions simultaneously to eliminate false positives on handwriting
-/// (`m`, `w`, `z`, cursive loops) and blank-paper shading:
+/// Runs in O(recent_window) with zero heap allocations and zero spatial queries.
+/// Returns `Some(ScribbleKinematics)` only when all three kinematic conditions pass:
 /// 1. At least 3 sharp direction reversals (`dot(v_prev, v_curr) < -0.45`) within 700ms.
 /// 2. Compactness ratio `path_length / bbox_diagonal >= 2.4`.
-/// 3. Backtracking oscillation over overlapping footprint (not monotonic left-to-right writing
-///    like `m`/`w` where each zigzag advances horizontally without overlapping prior passes).
-/// 4. Intersection with at least one existing committed stroke supplied by `candidate_strokes`.
-pub fn detect_scribble<'a, I>(
-    active_points: &[StrokePoint],
-    candidate_strokes: I,
-    hit_tolerance_pt: f32,
-) -> ScribbleAnalysis
-where
-    I: IntoIterator<Item = (u64, &'a [StrokePoint], NotatorRect)>,
-{
-    let mut analysis = ScribbleAnalysis::default();
+/// 3. Backtracking oscillation over overlapping footprint (filtering out progressive `m`/`w`/`z`).
+pub fn check_scribble_kinematics(active_points: &[StrokePoint]) -> Option<ScribbleKinematics> {
     if active_points.len() < 8 {
-        return analysis;
+        return None;
     }
 
     let latest_t = active_points.last().unwrap().timestamp;
     let window_start_t = latest_t - REVERSAL_WINDOW_SEC;
 
-    // Collect recent stroke window for kinematic analysis.
+    // Scan backward from the tip so long strokes (N=1500) inspect only the last ~0.70s.
     let window_start_idx = active_points
         .iter()
-        .position(|p| p.timestamp >= window_start_t)
-        .unwrap_or(0);
+        .rposition(|p| p.timestamp < window_start_t)
+        .map_or(0, |i| i + 1);
     let window = &active_points[window_start_idx..];
     if window.len() < 6 {
-        return analysis;
+        return None;
     }
 
-    // Build coarsened motion vectors (each >= MIN_STEP_PT) to suppress micro-jitter.
-    let mut dirs: Vec<(f32, f32, f32, f32)> = Vec::new(); // (ux, uy, mid_x, mid_y)
+    // Single allocation-free streaming pass over coarsened motion vectors (>= MIN_STEP_PT).
     let mut anchor = window[0];
     let mut path_len = 0.0f32;
     let mut bounds = NotatorRect::EMPTY;
     bounds.include_point(anchor.x, anchor.y);
 
+    let mut dir_count = 0usize;
+    let mut last_dir: Option<(f32, f32)> = None;
+    let mut reversals = 0usize;
+
     for &p in &window[1..] {
         bounds.include_point(p.x, p.y);
         let dx = p.x - anchor.x;
         let dy = p.y - anchor.y;
-        let d = (dx * dx + dy * dy).sqrt();
-        if d >= MIN_STEP_PT {
+        let d_sq = dx * dx + dy * dy;
+        if d_sq >= MIN_STEP_PT * MIN_STEP_PT {
+            let d = d_sq.sqrt();
             path_len += d;
-            dirs.push((
-                dx / d,
-                dy / d,
-                0.5 * (anchor.x + p.x),
-                0.5 * (anchor.y + p.y),
-            ));
+            let ux = dx / d;
+            let uy = dy / d;
+            dir_count += 1;
+            if let Some((lx, ly)) = last_dir {
+                let dot = lx * ux + ly * uy;
+                if dot < REVERSAL_DOT_THRESHOLD {
+                    reversals += 1;
+                    last_dir = Some((ux, uy));
+                } else if dot < 0.7 {
+                    // Smoothly update reference direction along curves without double-counting reversals.
+                    last_dir = Some((ux, uy));
+                }
+            } else {
+                last_dir = Some((ux, uy));
+            }
             anchor = p;
         }
     }
 
     let diag = bounds.diagonal();
-    if diag < 8.0 || dirs.len() < 4 {
-        return analysis;
+    if diag < 8.0 || dir_count < 4 {
+        return None;
     }
 
     let compactness = path_len / diag;
-    analysis.compactness_ratio = compactness;
-
-    // Count sharp direction reversals (`dot < -0.45`) and track reversal turnaround points.
-    let mut reversals = 0usize;
-    let mut last_dir = (dirs[0].0, dirs[0].1);
-    let mut reversal_points: Vec<(f32, f32)> = Vec::new();
-    for &(ux, uy, mx, my) in &dirs[1..] {
-        let dot = last_dir.0 * ux + last_dir.1 * uy;
-        if dot < REVERSAL_DOT_THRESHOLD {
-            reversals += 1;
-            reversal_points.push((mx, my));
-            last_dir = (ux, uy);
-        } else if dot < 0.7 {
-            // Smoothly update reference direction along curves without double-counting reversals.
-            last_dir = (ux, uy);
-        }
-    }
-    analysis.reversal_count = reversals;
-
     if reversals < MIN_REVERSALS || compactness < MIN_COMPACTNESS_RATIO {
-        return analysis;
+        return None;
     }
 
     // Oscillation compactness check: distinguish true back-and-forth scribbling over the same
     // region from monotonic progressive letters like `m` or `w`.
-    // For a progressive `m`/`w`, consecutive stroke halves occupy mostly disjoint horizontal spans;
-    // for a scribble, passes overlap substantially or backtrack over the same centroid.
     let mid = window.len() / 2;
     let mut first_half = NotatorRect::EMPTY;
     for p in &window[..mid] {
@@ -132,23 +123,47 @@ where
     let min_h = first_half.height().min(second_half.height()).max(1.0);
     let overlap_ratio = (overlap_x / min_w) * (overlap_y / min_h);
 
-    // Also accept dense multi-reversal oscillation (>= 4 reversals + high compactness >= 3.2)
-    // when sweeping rapidly across a whole word from left to right.
     let is_compact_oscillation = overlap_ratio >= 0.25
         || (reversals >= 4 && compactness >= 3.0)
-        || (reversal_points.len() >= 3 && compactness >= 2.8);
+        || (reversals >= 3 && compactness >= 2.8);
     if !is_compact_oscillation {
-        return analysis;
+        return None;
     }
 
-    // Finally verify intersection against >= 1 existing committed stroke.
-    let scribble_bounds = bounds.expand(hit_tolerance_pt.max(4.0));
+    Some(ScribbleKinematics {
+        reversal_count: reversals,
+        compactness_ratio: compactness,
+        window_bounds: bounds,
+        window_start_idx,
+    })
+}
+
+/// Stage-2 geometric intersection test, called only after `check_scribble_kinematics` succeeds.
+pub fn find_scribble_targets<'a, I>(
+    active_points: &[StrokePoint],
+    kinematics: ScribbleKinematics,
+    candidate_strokes: I,
+    hit_tolerance_pt: f32,
+) -> ScribbleAnalysis
+where
+    I: IntoIterator<Item = (u64, &'a [StrokePoint], NotatorRect)>,
+{
+    let mut analysis = ScribbleAnalysis {
+        is_scribble: false,
+        reversal_count: kinematics.reversal_count,
+        compactness_ratio: kinematics.compactness_ratio,
+        target_stroke_ids: Vec::new(),
+    };
+
+    let scribble_window = &active_points[kinematics.window_start_idx.min(active_points.len())..];
+    let tol = hit_tolerance_pt.max(4.0);
+    let scribble_bounds = kinematics.window_bounds.expand(tol);
     let mut hits = Vec::new();
     for (stroke_id, stroke_pts, stroke_bounds) in candidate_strokes {
         if !scribble_bounds.intersects(stroke_bounds) {
             continue;
         }
-        if polylines_intersect(active_points, stroke_pts, hit_tolerance_pt.max(4.0)) {
+        if polylines_intersect(scribble_window, stroke_pts, tol) {
             hits.push(stroke_id);
         }
     }
@@ -158,6 +173,29 @@ where
         analysis.target_stroke_ids = hits;
     }
     analysis
+}
+
+/// Zero-ML, sub-frame Scribble-to-Erase detector.
+///
+/// Requires ALL four conditions simultaneously to eliminate false positives on handwriting
+/// (`m`, `w`, `z`, cursive loops) and blank-paper shading:
+/// 1. At least 3 sharp direction reversals (`dot(v_prev, v_curr) < -0.45`) within 700ms.
+/// 2. Compactness ratio `path_length / bbox_diagonal >= 2.4`.
+/// 3. Backtracking oscillation over overlapping footprint (not monotonic left-to-right writing
+///    like `m`/`w` where each zigzag advances horizontally without overlapping prior passes).
+/// 4. Intersection with at least one existing committed stroke supplied by `candidate_strokes`.
+pub fn detect_scribble<'a, I>(
+    active_points: &[StrokePoint],
+    candidate_strokes: I,
+    hit_tolerance_pt: f32,
+) -> ScribbleAnalysis
+where
+    I: IntoIterator<Item = (u64, &'a [StrokePoint], NotatorRect)>,
+{
+    let Some(kinematics) = check_scribble_kinematics(active_points) else {
+        return ScribbleAnalysis::default();
+    };
+    find_scribble_targets(active_points, kinematics, candidate_strokes, hit_tolerance_pt)
 }
 
 #[cfg(test)]
@@ -309,5 +347,26 @@ mod tests {
             !res_blank.is_scribble,
             "blank paper shading must never trigger scribble: {res_blank:?}"
         );
+    }
+
+    #[test]
+    fn kinematic_gate_rejects_normal_handwriting_without_spatial_lookup() {
+        let normal_line = polyline(&[(10.0, 50.0), (120.0, 52.0), (240.0, 48.0)], 0.35);
+        assert!(check_scribble_kinematics(&normal_line).is_none());
+
+        let scribble = polyline(
+            &[
+                (110.0, 92.0),
+                (170.0, 108.0),
+                (112.0, 105.0),
+                (168.0, 94.0),
+                (115.0, 110.0),
+                (165.0, 96.0),
+            ],
+            0.35,
+        );
+        let kin = check_scribble_kinematics(&scribble).expect("scribble must pass kinematic gate");
+        assert!(kin.reversal_count >= 3);
+        assert!(kin.compactness_ratio >= 2.4);
     }
 }

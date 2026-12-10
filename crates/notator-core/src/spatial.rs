@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::types::{NotatorPoint2D, NotatorRect, StrokePoint};
 
@@ -58,26 +58,35 @@ impl SpatialIndex {
         }
     }
 
-    /// Returns candidate stroke IDs intersecting `rect` (deduplicated).
-    pub fn query_rect(&self, rect: NotatorRect) -> Vec<u64> {
+    /// Appends deduplicated candidate stroke IDs intersecting `rect` into `out` (clears `out` first).
+    /// Uses sort+dedup on the caller's scratch buffer to avoid per-query `HashSet` allocations.
+    pub fn query_rect_into(&self, rect: NotatorRect, out: &mut Vec<u64>) {
+        out.clear();
         if rect.is_empty() {
-            return Vec::new();
+            return;
         }
         let (min_cx, min_cy, max_cx, max_cy) = Self::cell_range(rect);
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
         for cx in min_cx..=max_cx {
             for cy in min_cy..=max_cy {
                 if let Some(bucket) = self.cells.get(&(cx, cy)) {
-                    for &id in bucket {
-                        if seen.insert(id) {
-                            out.push(id);
-                        }
-                    }
+                    out.extend_from_slice(bucket);
                 }
             }
         }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Returns candidate stroke IDs intersecting `rect` (deduplicated).
+    pub fn query_rect(&self, rect: NotatorRect) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.query_rect_into(rect, &mut out);
         out
+    }
+
+    /// Appends candidate stroke IDs near `(x, y)` within `radius` into `out`.
+    pub fn query_point_into(&self, x: f32, y: f32, radius: f32, out: &mut Vec<u64>) {
+        self.query_rect_into(NotatorRect::from_point(x, y, radius.max(1.0)), out);
     }
 
     /// Returns candidate stroke IDs near `(x, y)` within `radius`.

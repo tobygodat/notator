@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::codec::{StoredStroke, decode_page_strokes, encode_page_strokes};
 use crate::filter::{StrokeFilter, patch_estimated_point};
-use crate::scribble::detect_scribble;
+use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
 use crate::shape::{SnappedShape, adjust_snapped_shape, fit_shape};
 use crate::spatial::{
     SpatialIndex, point_in_polygon, polyline_hits_circle, split_stroke_by_eraser,
@@ -13,12 +14,13 @@ use crate::storage::{
     FolderInfo, NotebookDetail, NotebookSummary, PageInfo, Storage, TagInfo,
 };
 use crate::tessellate::{
-    compute_pdf_point_widths, tessellate_predicted_tail, tessellate_stroke,
+    IncrementalTessellator, TessellatedStroke, compute_pdf_point_widths,
+    tessellate_predicted_tail_from_anchor, tessellate_stroke,
 };
 use crate::types::{
-    NotatorBrushConfig, NotatorInkVertex, NotatorInputSample, NotatorPaperSurface,
-    NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass, NotatorShapeKind,
-    NotatorStrokeUpdateResult, NotatorToolKind, StrokePoint, StrokeStyle,
+    NotatorBrushConfig, NotatorEstimationUpdateResult, NotatorInkVertex, NotatorInputSample,
+    NotatorPaperSurface, NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
+    NotatorShapeKind, NotatorStrokeUpdateResult, NotatorToolKind, StrokePoint, StrokeStyle,
 };
 
 #[derive(Debug, Clone)]
@@ -27,25 +29,34 @@ pub struct CommittedStroke {
     pub style: StrokeStyle,
     pub points: Vec<StrokePoint>,
     pub bounds: NotatorRect,
-    pub vertices: Vec<NotatorInkVertex>,
+    pub vertices: Arc<Vec<NotatorInkVertex>>,
 }
 
 impl CommittedStroke {
     pub fn new(id: u64, style: StrokeStyle, points: Vec<StrokePoint>) -> Self {
         let tess = tessellate_stroke(&points, style, true);
+        Self::from_tessellated(id, style, points, tess)
+    }
+
+    pub fn from_tessellated(
+        id: u64,
+        style: StrokeStyle,
+        points: Vec<StrokePoint>,
+        tess: TessellatedStroke,
+    ) -> Self {
         Self {
             id,
             style,
             points,
             bounds: tess.bounds,
-            vertices: tess.vertices,
+            vertices: Arc::new(tess.vertices),
         }
     }
 
     pub fn retessellate(&mut self) {
         let tess = tessellate_stroke(&self.points, self.style, true);
         self.bounds = tess.bounds;
-        self.vertices = tess.vertices;
+        self.vertices = Arc::new(tess.vertices);
     }
 
     pub fn translate(&mut self, dx: f32, dy: f32) {
@@ -53,7 +64,7 @@ impl CommittedStroke {
             p.x += dx;
             p.y += dy;
         }
-        for v in &mut self.vertices {
+        for v in Arc::make_mut(&mut self.vertices) {
             v.x += dx;
             v.y += dy;
         }
@@ -89,8 +100,7 @@ struct ActiveInkStroke {
     style: StrokeStyle,
     filter: StrokeFilter,
     points: Vec<StrokePoint>,
-    vertices: Vec<NotatorInkVertex>,
-    bounds: NotatorRect,
+    tess: IncrementalTessellator,
     snapped: Option<SnappedShape>,
     scribble_targets: Vec<u64>,
 }
@@ -111,6 +121,7 @@ struct LassoState {
 pub struct PageDocument {
     pub page_id: String,
     pub strokes: Vec<CommittedStroke>,
+    pub stroke_index_by_id: HashMap<u64, usize>,
     pub spatial: SpatialIndex,
     undo_stack: Vec<UndoCommand>,
     redo_stack: Vec<UndoCommand>,
@@ -121,17 +132,21 @@ pub struct PageDocument {
 impl PageDocument {
     fn from_stored(page_id: String, stored: Vec<StoredStroke>) -> Self {
         let mut strokes = Vec::with_capacity(stored.len());
+        let mut stroke_index_by_id = HashMap::with_capacity(stored.len());
         let mut spatial = SpatialIndex::new();
         let mut max_id = 0u64;
         for s in stored {
             max_id = max_id.max(s.id);
             let committed = CommittedStroke::new(s.id, s.style, s.points);
             spatial.insert(committed.id, committed.bounds);
+            let idx = strokes.len();
+            stroke_index_by_id.insert(committed.id, idx);
             strokes.push(committed);
         }
         Self {
             page_id,
             strokes,
+            stroke_index_by_id,
             spatial,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -144,6 +159,21 @@ impl PageDocument {
         let id = self.next_stroke_id;
         self.next_stroke_id += 1;
         id
+    }
+
+    fn push_stroke(&mut self, committed: CommittedStroke) {
+        let idx = self.strokes.len();
+        self.spatial.insert(committed.id, committed.bounds);
+        self.stroke_index_by_id.insert(committed.id, idx);
+        self.strokes.push(committed);
+    }
+
+    fn rebuild_stroke_index(&mut self) {
+        self.stroke_index_by_id.clear();
+        self.stroke_index_by_id.reserve(self.strokes.len());
+        for (idx, st) in self.strokes.iter().enumerate() {
+            self.stroke_index_by_id.insert(st.id, idx);
+        }
     }
 
     fn rebuild_spatial(&mut self) {
@@ -213,10 +243,13 @@ pub struct NotatorEngine {
     lasso: LassoState,
     predicted_vertices: Vec<NotatorInkVertex>,
     predicted_bounds: NotatorRect,
+    pred_points_scratch: Vec<StrokePoint>,
     scribble_highlight_vertices: Vec<NotatorInkVertex>,
     query_scratch_vertices: Vec<NotatorInkVertex>,
     hover_scratch_vertices: Vec<NotatorInkVertex>,
     thumb_scratch_vertices: Vec<NotatorInkVertex>,
+    spatial_scratch_ids: Vec<u64>,
+    z_order_scratch_indices: Vec<usize>,
     last_error: Option<String>,
 }
 
@@ -232,10 +265,13 @@ impl NotatorEngine {
             lasso: LassoState::default(),
             predicted_vertices: Vec::new(),
             predicted_bounds: NotatorRect::EMPTY,
+            pred_points_scratch: Vec::with_capacity(8),
             scribble_highlight_vertices: Vec::new(),
             query_scratch_vertices: Vec::new(),
             hover_scratch_vertices: Vec::new(),
             thumb_scratch_vertices: Vec::new(),
+            spatial_scratch_ids: Vec::with_capacity(64),
+            z_order_scratch_indices: Vec::with_capacity(64),
             last_error: None,
         })
     }
@@ -478,16 +514,16 @@ impl NotatorEngine {
                 let style = StrokeStyle::from(self.brush);
                 let mut filter = StrokeFilter::new(self.brush.smoothing);
                 let pt = filter.filter_sample(sample);
-                let points = vec![pt];
-                let tess = tessellate_stroke(&points, style, false);
-                let active_count = tess.vertices.len() as u32;
-                let dirty = tess.bounds;
+                let mut points = Vec::with_capacity(64);
+                points.push(pt);
+                let tess = IncrementalTessellator::new(style, pt);
+                let active_count = tess.vertices().len() as u32;
+                let dirty = tess.bounds();
                 self.active_ink = Some(ActiveInkStroke {
                     style,
                     filter,
                     points,
-                    vertices: tess.vertices,
-                    bounds: tess.bounds,
+                    tess,
                     snapped: None,
                     scribble_targets: Vec::new(),
                 });
@@ -543,19 +579,19 @@ impl NotatorEngine {
                 let Some(active) = self.active_ink.as_mut() else {
                     return NotatorStrokeUpdateResult::default();
                 };
-                let old_bounds = active.bounds;
+                let old_bounds = active.tess.bounds();
 
                 // If the stroke already snapped via Hold-to-Snap, dragging adjusts the shape live!
                 if let Some(ref mut snapped) = active.snapped {
                     let last = *samples.last().unwrap();
                     adjust_snapped_shape(snapped, last.x, last.y);
                     active.points = snapped.points.clone();
-                    let tess = tessellate_stroke(&active.points, active.style, false);
-                    active.vertices = tess.vertices;
-                    active.bounds = tess.bounds;
+                    active.tess.reset_and_rebuild(&active.points);
                     return NotatorStrokeUpdateResult {
-                        dirty_rect: old_bounds.union(active.bounds).union(prev_pred_bounds),
-                        active_vertex_count: active.vertices.len() as u32,
+                        dirty_rect: old_bounds
+                            .union(active.tess.bounds())
+                            .union(prev_pred_bounds),
+                        active_vertex_count: active.tess.vertices().len() as u32,
                         snapped_shape: snapped.kind,
                         ..Default::default()
                     };
@@ -563,23 +599,23 @@ impl NotatorEngine {
 
                 let mut segment_dirty = prev_pred_bounds;
                 let style = active.style;
+                let old_raw_len = active.points.len();
                 for &s in samples {
                     let pt = active.filter.filter_sample(s);
                     segment_dirty.include_point(pt.x, pt.y);
                     active.points.push(pt);
                 }
-                let tess = tessellate_stroke(&active.points, style, false);
-                active.vertices = tess.vertices;
-                active.bounds = tess.bounds;
-                let active_count = active.vertices.len() as u32;
-                let active_bounds = active.bounds;
+                let tail_dirty = active.tess.append_points(&active.points, old_raw_len);
+                let active_count = active.tess.vertices().len() as u32;
+                let active_bounds = active.tess.bounds();
                 let pad = style.width_pt.max(2.0) * 1.8 + 4.0;
-                let mut dirty = segment_dirty.expand(pad);
+                let mut dirty = segment_dirty.expand(pad).union(tail_dirty);
                 if dirty.is_empty() {
                     dirty = active_bounds;
                 }
 
-                // Live Scribble-to-Erase detection (zero-ML, sub-frame).
+                // Live Scribble-to-Erase detection (kinematic-first: zero alloc & zero spatial
+                // queries on normal handwriting; O(1) id->index lookup on candidates when gated in).
                 let mut scribble_active = 0u8;
                 let mut scribble_target_count = 0u32;
                 self.scribble_highlight_vertices.clear();
@@ -588,30 +624,34 @@ impl NotatorEngine {
                     && let Some(ref page) = self.page
                     && let Some(ref mut active_mut) = self.active_ink
                 {
-                    let candidates_ids = page.spatial.query_rect(active_bounds.expand(8.0));
-                    let candidates: Vec<(u64, &[StrokePoint], NotatorRect)> = page
-                        .strokes
-                        .iter()
-                        .filter(|st| candidates_ids.contains(&st.id))
-                        .map(|st| (st.id, st.points.as_slice(), st.bounds))
-                        .collect();
-                    let analysis = detect_scribble(
-                        &active_mut.points,
-                        candidates,
-                        (style.width_pt * 1.5).max(6.0),
-                    );
-                    if analysis.is_scribble {
-                        scribble_active = 1;
-                        scribble_target_count = analysis.target_stroke_ids.len() as u32;
-                        active_mut.scribble_targets = analysis.target_stroke_ids;
-                        let target_set: HashSet<u64> =
-                            active_mut.scribble_targets.iter().copied().collect();
-                        for st in &page.strokes {
-                            if target_set.contains(&st.id) {
-                                self.scribble_highlight_vertices
-                                    .extend_from_slice(&st.vertices);
-                                dirty = dirty.union(st.bounds);
+                    if let Some(kinematics) = check_scribble_kinematics(&active_mut.points) {
+                        let hit_tol = (style.width_pt * 1.5).max(6.0);
+                        page.spatial.query_rect_into(
+                            kinematics.window_bounds.expand(hit_tol + 4.0),
+                            &mut self.spatial_scratch_ids,
+                        );
+                        let candidates = self.spatial_scratch_ids.iter().filter_map(|id| {
+                            let &idx = page.stroke_index_by_id.get(id)?;
+                            let st = page.strokes.get(idx)?;
+                            Some((st.id, st.points.as_slice(), st.bounds))
+                        });
+                        let analysis =
+                            find_scribble_targets(&active_mut.points, kinematics, candidates, hit_tol);
+                        if analysis.is_scribble {
+                            scribble_active = 1;
+                            scribble_target_count = analysis.target_stroke_ids.len() as u32;
+                            active_mut.scribble_targets = analysis.target_stroke_ids;
+                            for &tid in &active_mut.scribble_targets {
+                                if let Some(&idx) = page.stroke_index_by_id.get(&tid)
+                                    && let Some(st) = page.strokes.get(idx)
+                                {
+                                    self.scribble_highlight_vertices
+                                        .extend_from_slice(&st.vertices);
+                                    dirty = dirty.union(st.bounds);
+                                }
                             }
+                        } else {
+                            active_mut.scribble_targets.clear();
                         }
                     } else {
                         active_mut.scribble_targets.clear();
@@ -646,19 +686,32 @@ impl NotatorEngine {
         if samples.is_empty() || active.snapped.is_some() {
             return NotatorStrokeUpdateResult {
                 dirty_rect: prev_bounds,
-                active_vertex_count: active.vertices.len() as u32,
+                active_vertex_count: active.tess.vertices().len() as u32,
                 ..Default::default()
             };
         }
 
-        let pred_pts: Vec<StrokePoint> = samples.iter().copied().map(StrokePoint::from_input).collect();
-        let tess = tessellate_predicted_tail(&active.points, &pred_pts, active.style);
-        self.predicted_vertices = tess.vertices;
-        self.predicted_bounds = tess.bounds;
+        // Pass predicted touches through a transient clone of `active.filter` so position,
+        // force, and altitude stay 100% continuous with the active filtered nib (zero snap).
+        self.pred_points_scratch.clear();
+        let mut pred_filter = active.filter.clone();
+        for &s in samples {
+            self.pred_points_scratch.push(pred_filter.filter_sample(s));
+        }
+
+        if let Some(anchor) = active.tess.tail_anchor() {
+            let tess = tessellate_predicted_tail_from_anchor(
+                anchor,
+                &self.pred_points_scratch,
+                active.style,
+            );
+            self.predicted_vertices = tess.vertices;
+            self.predicted_bounds = tess.bounds;
+        }
 
         NotatorStrokeUpdateResult {
             dirty_rect: prev_bounds.union(self.predicted_bounds),
-            active_vertex_count: active.vertices.len() as u32,
+            active_vertex_count: active.tess.vertices().len() as u32,
             predicted_vertex_count: self.predicted_vertices.len() as u32,
             scribble_target_count: active.scribble_targets.len() as u32,
             scribble_active: u8::from(!active.scribble_targets.is_empty()),
@@ -670,43 +723,109 @@ impl NotatorEngine {
         }
     }
 
-    /// Late Apple Pencil estimation patch (`estimation_id`) — patches force/altitude/azimuth/roll
-    /// in-place on the active stroke or recent committed strokes and returns tight dirty bounds.
-    pub fn update_estimated_sample(&mut self, sample: NotatorInputSample) -> NotatorRect {
-        if sample.estimation_id == 0 {
-            return NotatorRect::EMPTY;
-        }
-        // 1. Check active in-progress stroke first.
-        if let Some(ref mut active) = self.active_ink
-            && let Some(idx) = patch_estimated_point(&mut active.points, sample)
-        {
-            let window_dirty =
-                PageDocument::stroke_bounds_for_window(&active.points, idx, active.style.width_pt);
-            let tess = tessellate_stroke(&active.points, active.style, false);
-            active.vertices = tess.vertices;
-            active.bounds = tess.bounds;
-            return window_dirty;
+    /// Batched late Apple Pencil estimation patch (`estimation_id`) — patches all matching samples
+    /// first and re-tessellates each affected stroke at most once at the end of the batch.
+    /// Sets `committed_changed = 1` ONLY when an already-committed stroke was patched so the
+    /// renderer never invalidates `TileCache` mid-stroke!
+    pub fn update_estimated_samples(
+        &mut self,
+        samples: &[NotatorInputSample],
+    ) -> NotatorEstimationUpdateResult {
+        if samples.is_empty() {
+            return NotatorEstimationUpdateResult::default();
         }
 
-        // 2. Check recent committed strokes (delayed Bluetooth force packets arriving post-lift).
-        if let Some(ref mut page) = self.page {
-            let start = page.strokes.len().saturating_sub(8);
-            for st in page.strokes[start..].iter_mut().rev() {
-                if let Some(idx) = patch_estimated_point(&mut st.points, sample) {
-                    let window_dirty =
-                        PageDocument::stroke_bounds_for_window(&st.points, idx, st.style.width_pt);
-                    let old_bounds = st.bounds;
-                    st.retessellate();
-                    let new_bounds = st.bounds;
-                    let stroke_id = st.id;
-                    page.spatial.insert(stroke_id, new_bounds);
-                    page.dirty = true;
-                    return window_dirty.union(old_bounds.union(new_bounds));
+        let mut dirty = NotatorRect::EMPTY;
+        let mut active_changed = false;
+        let mut committed_changed = false;
+        let mut min_active_patched_idx: Option<usize> = None;
+        let mut committed_patched_mask = 0u8;
+
+        let committed_window_start = self
+            .page
+            .as_ref()
+            .map_or(0, |p| p.strokes.len().saturating_sub(8));
+
+        for &sample in samples {
+            if sample.estimation_id == 0 {
+                continue;
+            }
+            // 1. Check active in-progress stroke first.
+            if let Some(ref mut active) = self.active_ink
+                && let Some(idx) = patch_estimated_point(&mut active.points, sample)
+            {
+                active_changed = true;
+                min_active_patched_idx = Some(match min_active_patched_idx {
+                    Some(prev) => prev.min(idx),
+                    None => idx,
+                });
+                dirty = dirty.union(PageDocument::stroke_bounds_for_window(
+                    &active.points,
+                    idx,
+                    active.style.width_pt,
+                ));
+                continue;
+            }
+
+            // 2. Check recent committed strokes (delayed Bluetooth force packets arriving post-lift).
+            if let Some(ref mut page) = self.page {
+                for (offset, st) in page.strokes[committed_window_start..]
+                    .iter_mut()
+                    .enumerate()
+                    .rev()
+                {
+                    if let Some(idx) = patch_estimated_point(&mut st.points, sample) {
+                        committed_changed = true;
+                        committed_patched_mask |= 1u8 << offset;
+                        dirty = dirty.union(PageDocument::stroke_bounds_for_window(
+                            &st.points,
+                            idx,
+                            st.style.width_pt,
+                        ));
+                        break;
+                    }
                 }
             }
         }
 
-        NotatorRect::EMPTY
+        // Re-tessellate active stroke ONCE from the earliest patched sample forward.
+        if let Some(min_idx) = min_active_patched_idx
+            && let Some(ref mut active) = self.active_ink
+        {
+            active.tess.rebuild_from_raw_index(&active.points, min_idx);
+        }
+
+        // Re-tessellate any patched committed strokes ONCE each.
+        if committed_patched_mask != 0
+            && let Some(ref mut page) = self.page
+        {
+            let window_len = page.strokes.len().saturating_sub(committed_window_start);
+            for offset in 0..window_len {
+                if (committed_patched_mask & (1u8 << offset)) == 0 {
+                    continue;
+                }
+                let st = &mut page.strokes[committed_window_start + offset];
+                let old_bounds = st.bounds;
+                st.retessellate();
+                let new_bounds = st.bounds;
+                let stroke_id = st.id;
+                page.spatial.insert(stroke_id, new_bounds);
+                dirty = dirty.union(old_bounds).union(new_bounds);
+            }
+            page.dirty = true;
+        }
+
+        NotatorEstimationUpdateResult {
+            dirty_rect: dirty,
+            committed_changed: u8::from(committed_changed),
+            active_changed: u8::from(active_changed),
+            _pad: [0; 6],
+        }
+    }
+
+    /// Late Apple Pencil estimation patch (`estimation_id`) — single-sample compatibility wrapper.
+    pub fn update_estimated_sample(&mut self, sample: NotatorInputSample) -> NotatorRect {
+        self.update_estimated_samples(&[sample]).dirty_rect
     }
 
     pub fn stroke_hold_snap(&mut self) -> NotatorStrokeUpdateResult {
@@ -718,7 +837,7 @@ impl NotatorEngine {
         };
         if let Some(ref snapped) = active.snapped {
             return NotatorStrokeUpdateResult {
-                active_vertex_count: active.vertices.len() as u32,
+                active_vertex_count: active.tess.vertices().len() as u32,
                 snapped_shape: snapped.kind,
                 ..Default::default()
             };
@@ -726,12 +845,12 @@ impl NotatorEngine {
 
         let Some(snapped) = fit_shape(&active.points) else {
             return NotatorStrokeUpdateResult {
-                active_vertex_count: active.vertices.len() as u32,
+                active_vertex_count: active.tess.vertices().len() as u32,
                 ..Default::default()
             };
         };
 
-        let old_bounds = active.bounds;
+        let old_bounds = active.tess.bounds();
         let kind = snapped.kind;
         active.points = snapped.points.clone();
         active.snapped = Some(snapped);
@@ -740,13 +859,11 @@ impl NotatorEngine {
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
 
-        let tess = tessellate_stroke(&active.points, active.style, false);
-        active.vertices = tess.vertices;
-        active.bounds = tess.bounds;
+        active.tess.reset_and_rebuild(&active.points);
 
         NotatorStrokeUpdateResult {
-            dirty_rect: old_bounds.union(active.bounds),
-            active_vertex_count: active.vertices.len() as u32,
+            dirty_rect: old_bounds.union(active.tess.bounds()),
+            active_vertex_count: active.tess.vertices().len() as u32,
             snapped_shape: kind,
             ..Default::default()
         }
@@ -795,11 +912,17 @@ impl NotatorEngine {
                 for p in &self.lasso.outline {
                     lasso_bounds.include_point(p.x, p.y);
                 }
-                let candidates = page.spatial.query_rect(lasso_bounds);
-                for st in &page.strokes {
-                    if !candidates.contains(&st.id) {
-                        continue;
+                page.spatial
+                    .query_rect_into(lasso_bounds, &mut self.spatial_scratch_ids);
+                self.z_order_scratch_indices.clear();
+                for id in &self.spatial_scratch_ids {
+                    if let Some(&idx) = page.stroke_index_by_id.get(id) {
+                        self.z_order_scratch_indices.push(idx);
                     }
+                }
+                self.z_order_scratch_indices.sort_unstable();
+                for &idx in &self.z_order_scratch_indices {
+                    let st = &page.strokes[idx];
                     let hits = st
                         .points
                         .iter()
@@ -824,9 +947,10 @@ impl NotatorEngine {
             };
         };
 
+        let active_bounds = active.tess.bounds();
         let Some(ref mut page) = self.page else {
             return NotatorStrokeUpdateResult {
-                dirty_rect: active.bounds.union(pred_dirty),
+                dirty_rect: active_bounds.union(pred_dirty),
                 ..Default::default()
             };
         };
@@ -835,10 +959,10 @@ impl NotatorEngine {
         if !active.scribble_targets.is_empty() {
             let target_set: HashSet<u64> = active.scribble_targets.iter().copied().collect();
             let mut removed = Vec::new();
-            let mut dirty = active.bounds.union(pred_dirty);
+            let mut dirty = active_bounds.union(pred_dirty);
             let mut kept = Vec::with_capacity(page.strokes.len());
             let old_strokes = std::mem::take(&mut page.strokes);
-        for (idx, st) in old_strokes.into_iter().enumerate() {
+            for (idx, st) in old_strokes.into_iter().enumerate() {
                 if target_set.contains(&st.id) {
                     dirty = dirty.union(st.bounds);
                     page.spatial.remove(st.id);
@@ -848,6 +972,7 @@ impl NotatorEngine {
                 }
             }
             page.strokes = kept;
+            page.rebuild_stroke_index();
             let erased_count = removed.len() as u32;
             if !removed.is_empty() {
                 page.push_undo(UndoCommand::EraseStrokes(removed));
@@ -861,16 +986,16 @@ impl NotatorEngine {
             };
         }
 
-        // Normal stroke commit (re-tessellate with `is_finished = true` for crisp velocity lift taper).
+        // Normal stroke commit: O(tail) finish taper & zero-copy move of active vertices!
         let id = page.alloc_id();
         let snapped_kind = active
             .snapped
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
-        let committed = CommittedStroke::new(id, active.style, active.points);
-        let dirty = active.bounds.union(committed.bounds).union(pred_dirty);
-        page.spatial.insert(committed.id, committed.bounds);
-        page.strokes.push(committed.clone());
+        let finalized = active.tess.finalize_into_committed();
+        let committed = CommittedStroke::from_tessellated(id, active.style, active.points, finalized);
+        let dirty = active_bounds.union(committed.bounds).union(pred_dirty);
+        page.push_stroke(committed.clone());
         page.push_undo(UndoCommand::AddStroke(committed));
 
         NotatorStrokeUpdateResult {
@@ -884,7 +1009,7 @@ impl NotatorEngine {
     pub fn stroke_cancel(&mut self) -> NotatorRect {
         let mut dirty = self.predicted_bounds;
         if let Some(active) = self.active_ink.take() {
-            dirty = dirty.union(active.bounds);
+            dirty = dirty.union(active.tess.bounds());
         }
         self.active_eraser = None;
         self.predicted_vertices.clear();
@@ -957,6 +1082,9 @@ impl NotatorEngine {
         }
 
         page.strokes = new_strokes;
+        if !dirty.is_empty() {
+            page.rebuild_stroke_index();
+        }
         if let Some(ref mut g) = self.active_eraser {
             g.removed.extend(removed_now);
             g.added_ids.extend(added_ids_now);
@@ -972,7 +1100,7 @@ impl NotatorEngine {
     pub fn active_vertices(&self) -> &[NotatorInkVertex] {
         self.active_ink
             .as_ref()
-            .map_or(&[], |a| a.vertices.as_slice())
+            .map_or(&[], |a| a.tess.vertices())
     }
 
     pub fn active_is_highlighter(&self) -> bool {
@@ -1001,13 +1129,22 @@ impl NotatorEngine {
         if rect.is_empty() {
             return &self.query_scratch_vertices;
         }
-        let candidate_ids: HashSet<u64> = page.spatial.query_rect(rect).into_iter().collect();
-        if candidate_ids.is_empty() {
+        page.spatial
+            .query_rect_into(rect, &mut self.spatial_scratch_ids);
+        if self.spatial_scratch_ids.is_empty() {
             return &self.query_scratch_vertices;
         }
-        // Preserve exact z-order by iterating `page.strokes` in order.
-        for st in &page.strokes {
-            if !candidate_ids.contains(&st.id) || !st.bounds.intersects(rect) {
+        // Resolve O(1) z-indices and sort so we iterate ONLY matching strokes in exact z-order.
+        self.z_order_scratch_indices.clear();
+        for id in &self.spatial_scratch_ids {
+            if let Some(&idx) = page.stroke_index_by_id.get(id) {
+                self.z_order_scratch_indices.push(idx);
+            }
+        }
+        self.z_order_scratch_indices.sort_unstable();
+        for &idx in &self.z_order_scratch_indices {
+            let st = &page.strokes[idx];
+            if !st.bounds.intersects(rect) {
                 continue;
             }
             let include = match pass {
@@ -1028,11 +1165,23 @@ impl NotatorEngine {
             return &self.hover_scratch_vertices;
         };
         let r = radius_pt.max(3.0);
-        let candidates: HashSet<u64> = page.spatial.query_point(x, y, r + 4.0).into_iter().collect();
+        page.spatial
+            .query_point_into(x, y, r + 4.0, &mut self.spatial_scratch_ids);
+        if self.spatial_scratch_ids.is_empty() {
+            return &self.hover_scratch_vertices;
+        }
+        self.z_order_scratch_indices.clear();
+        for id in &self.spatial_scratch_ids {
+            if let Some(&idx) = page.stroke_index_by_id.get(id) {
+                self.z_order_scratch_indices.push(idx);
+            }
+        }
+        self.z_order_scratch_indices.sort_unstable();
         let highlighter_only = self.brush.eraser_highlighter_only != 0;
         // Top-most stroke under the hovered nib wins.
-        for st in page.strokes.iter().rev() {
-            if !candidates.contains(&st.id) || (highlighter_only && !st.style.tool.is_highlighter()) {
+        for &idx in self.z_order_scratch_indices.iter().rev() {
+            let st = &page.strokes[idx];
+            if highlighter_only && !st.style.tool.is_highlighter() {
                 continue;
             }
             if polyline_hits_circle(&st.points, x, y, r + st.style.width_pt * 0.5) {
@@ -1098,10 +1247,11 @@ impl NotatorEngine {
         let Some(ref page) = self.page else {
             return NotatorRect::EMPTY;
         };
-        let selected: HashSet<u64> = self.lasso.selected_ids.iter().copied().collect();
         let mut rect = NotatorRect::EMPTY;
-        for st in &page.strokes {
-            if selected.contains(&st.id) {
+        for id in &self.lasso.selected_ids {
+            if let Some(&idx) = page.stroke_index_by_id.get(id)
+                && let Some(st) = page.strokes.get(idx)
+            {
                 rect = rect.union(st.bounds);
             }
         }
@@ -1115,10 +1265,11 @@ impl NotatorEngine {
         if self.lasso.selected_ids.is_empty() {
             return NotatorRect::EMPTY;
         }
-        let selected: HashSet<u64> = self.lasso.selected_ids.iter().copied().collect();
         let mut dirty = NotatorRect::EMPTY;
-        for st in &mut page.strokes {
-            if selected.contains(&st.id) {
+        for id in &self.lasso.selected_ids {
+            if let Some(&idx) = page.stroke_index_by_id.get(id)
+                && let Some(st) = page.strokes.get_mut(idx)
+            {
                 dirty = dirty.union(st.bounds);
                 st.translate(dx, dy);
                 dirty = dirty.union(st.bounds);
@@ -1181,6 +1332,7 @@ impl NotatorEngine {
             }
         }
         page.strokes = kept;
+        page.rebuild_stroke_index();
         if !removed.is_empty() {
             page.push_undo(UndoCommand::EraseStrokes(removed));
         }
@@ -1219,6 +1371,7 @@ impl NotatorEngine {
                 dirty = dirty.union(st.bounds);
                 page.strokes.retain(|s| s.id != st.id);
                 page.spatial.remove(st.id);
+                page.rebuild_stroke_index();
             }
             UndoCommand::EraseStrokes(removed) => {
                 let mut sorted = removed.clone();
@@ -1229,6 +1382,7 @@ impl NotatorEngine {
                     page.spatial.insert(st.id, st.bounds);
                     page.strokes.insert(pos, st);
                 }
+                page.rebuild_stroke_index();
             }
             UndoCommand::ReplaceStrokes { removed, added } => {
                 let added_ids: HashSet<u64> = added.iter().map(|s| s.id).collect();
@@ -1245,11 +1399,13 @@ impl NotatorEngine {
                     page.spatial.insert(st.id, st.bounds);
                     page.strokes.insert(pos, st);
                 }
+                page.rebuild_stroke_index();
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                let id_set: HashSet<u64> = ids.iter().copied().collect();
-                for st in &mut page.strokes {
-                    if id_set.contains(&st.id) {
+                for id in ids {
+                    if let Some(&idx) = page.stroke_index_by_id.get(id)
+                        && let Some(st) = page.strokes.get_mut(idx)
+                    {
                         dirty = dirty.union(st.bounds);
                         st.translate(-*dx, -*dy);
                         dirty = dirty.union(st.bounds);
@@ -1263,6 +1419,7 @@ impl NotatorEngine {
                     dirty = dirty.union(st.bounds);
                 }
                 page.rebuild_spatial();
+                page.rebuild_stroke_index();
             }
         }
         page.redo_stack.push(cmd);
@@ -1282,8 +1439,7 @@ impl NotatorEngine {
         match &cmd {
             UndoCommand::AddStroke(st) => {
                 dirty = dirty.union(st.bounds);
-                page.spatial.insert(st.id, st.bounds);
-                page.strokes.push(st.clone());
+                page.push_stroke(st.clone());
             }
             UndoCommand::EraseStrokes(removed) => {
                 let ids: HashSet<u64> = removed.iter().map(|(_, s)| s.id).collect();
@@ -1292,6 +1448,7 @@ impl NotatorEngine {
                     page.spatial.remove(s.id);
                 }
                 page.strokes.retain(|s| !ids.contains(&s.id));
+                page.rebuild_stroke_index();
             }
             UndoCommand::ReplaceStrokes { removed, added } => {
                 let ids: HashSet<u64> = removed.iter().map(|(_, s)| s.id).collect();
@@ -1305,11 +1462,13 @@ impl NotatorEngine {
                     page.spatial.insert(st.id, st.bounds);
                     page.strokes.push(st.clone());
                 }
+                page.rebuild_stroke_index();
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                let id_set: HashSet<u64> = ids.iter().copied().collect();
-                for st in &mut page.strokes {
-                    if id_set.contains(&st.id) {
+                for id in ids {
+                    if let Some(&idx) = page.stroke_index_by_id.get(id)
+                        && let Some(st) = page.strokes.get_mut(idx)
+                    {
                         dirty = dirty.union(st.bounds);
                         st.translate(*dx, *dy);
                         dirty = dirty.union(st.bounds);
@@ -1323,6 +1482,7 @@ impl NotatorEngine {
                 }
                 page.strokes.clear();
                 page.spatial.clear();
+                page.stroke_index_by_id.clear();
             }
         }
         page.undo_stack.push(cmd);
@@ -1344,6 +1504,7 @@ impl NotatorEngine {
         }
         let prev = std::mem::take(&mut page.strokes);
         page.spatial.clear();
+        page.stroke_index_by_id.clear();
         page.push_undo(UndoCommand::ClearPage(prev));
         dirty
     }
@@ -1696,5 +1857,199 @@ mod tests {
             NotatorRenderPass::Ink,
         );
         assert!(!ink_verts.is_empty());
+    }
+
+    #[test]
+    fn batched_estimation_distinguishes_active_vs_committed_and_preserves_parity() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook(
+                "BatchEst",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.8,
+            pressure_sensitivity: 1.0,
+            ..Default::default()
+        });
+
+        engine.stroke_begin(NotatorInputSample {
+            x: 10.0,
+            y: 50.0,
+            timestamp: 0.0,
+            force: 0.25,
+            estimation_id: 9001,
+            ..Default::default()
+        });
+        let batch: Vec<NotatorInputSample> = (1..=12)
+            .map(|i| NotatorInputSample {
+                x: 10.0 + i as f32 * 5.0,
+                y: 50.0 + (i as f32 * 0.4).sin() * 4.0,
+                timestamp: i as f64 / 240.0,
+                force: 0.25,
+                estimation_id: 9001 + i as u64,
+                ..Default::default()
+            })
+            .collect();
+        engine.stroke_append(&batch);
+
+        let verts_before: Vec<NotatorInkVertex> = engine.active_vertices().to_vec();
+
+        // 1. Mid-stroke batched estimation update: MUST set active_changed=1, committed_changed=0!
+        let active_patches = [
+            NotatorInputSample {
+                force: 1.0,
+                altitude: 0.7,
+                estimation_id: 9009,
+                ..Default::default()
+            },
+            NotatorInputSample {
+                force: 1.1,
+                altitude: 0.6,
+                estimation_id: 9011,
+                ..Default::default()
+            },
+        ];
+        let res_active = engine.update_estimated_samples(&active_patches);
+        assert_eq!(res_active.active_changed, 1);
+        assert_eq!(
+            res_active.committed_changed, 0,
+            "active-only estimation patch must NEVER trigger committed TileCache invalidation"
+        );
+        assert!(!res_active.dirty_rect.is_empty());
+        assert_ne!(
+            engine.active_vertices(),
+            verts_before.as_slice(),
+            "patched active stroke vertices must reflect updated force"
+        );
+
+        // 2. End stroke, then send post-lift estimation patch: MUST set committed_changed=1, active_changed=0!
+        engine.stroke_end();
+        let res_committed = engine.update_estimated_samples(&[NotatorInputSample {
+            force: 0.95,
+            altitude: 0.5,
+            estimation_id: 9005,
+            ..Default::default()
+        }]);
+        assert_eq!(res_committed.active_changed, 0);
+        assert_eq!(res_committed.committed_changed, 1);
+        assert!(!res_committed.dirty_rect.is_empty());
+
+        // 3. Start a new stroke and send a mixed batch patching BOTH committed + active!
+        engine.stroke_begin(NotatorInputSample {
+            x: 10.0,
+            y: 120.0,
+            timestamp: 1.0,
+            force: 0.3,
+            estimation_id: 9101,
+            ..Default::default()
+        });
+        engine.stroke_append(&[NotatorInputSample {
+            x: 35.0,
+            y: 120.0,
+            timestamp: 1.01,
+            force: 0.3,
+            estimation_id: 9102,
+            ..Default::default()
+        }]);
+        let res_mixed = engine.update_estimated_samples(&[
+            NotatorInputSample {
+                force: 0.9,
+                estimation_id: 9006, // committed stroke
+                ..Default::default()
+            },
+            NotatorInputSample {
+                force: 0.95,
+                estimation_id: 9102, // active stroke
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(res_mixed.active_changed, 1);
+        assert_eq!(res_mixed.committed_changed, 1);
+    }
+
+    #[test]
+    fn predicted_tail_uses_transient_filter_without_mutating_active_state() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook(
+                "Pred",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.5,
+            smoothing: 0.6,
+            pressure_sensitivity: 1.0,
+            ..Default::default()
+        });
+
+        engine.stroke_begin(NotatorInputSample {
+            x: 20.0,
+            y: 80.0,
+            timestamp: 0.0,
+            force: 0.5,
+            ..Default::default()
+        });
+        let real: Vec<NotatorInputSample> = (1..=10)
+            .map(|i| NotatorInputSample {
+                x: 20.0 + i as f32 * 4.0,
+                y: 80.0,
+                timestamp: i as f64 / 240.0,
+                force: 0.5,
+                ..Default::default()
+            })
+            .collect();
+        engine.stroke_append(&real);
+        let active_verts_before = engine.active_vertices().to_vec();
+
+        // Feed a sudden high-force jump in predicted touches; transient EMA keeps width smooth
+        // and does not mutate active stroke's filter state.
+        let pred = [
+            NotatorInputSample {
+                x: 64.0,
+                y: 80.0,
+                timestamp: 11.0 / 240.0,
+                force: 1.0,
+                is_predicted: 1,
+                ..Default::default()
+            },
+            NotatorInputSample {
+                x: 68.0,
+                y: 80.0,
+                timestamp: 12.0 / 240.0,
+                force: 1.0,
+                is_predicted: 1,
+                ..Default::default()
+            },
+        ];
+        let pred_res = engine.stroke_set_predicted(&pred);
+        assert!(pred_res.predicted_vertex_count > 0);
+        assert_eq!(engine.active_vertices(), active_verts_before.as_slice());
+
+        // Calling stroke_set_predicted a second time with the same input produces bit-identical output
+        // (proving active.filter was cloned transiently and never mutated!).
+        let pred_verts_first = engine.predicted_vertices().to_vec();
+        engine.stroke_set_predicted(&pred);
+        assert_eq!(engine.predicted_vertices(), pred_verts_first.as_slice());
+
+        // First predicted vertex edge_dist matches active tip smoothly (zero abrupt snap).
+        let active_tip_hw = active_verts_before.last().unwrap().edge_dist;
+        let pred_start_hw = pred_verts_first[0].edge_dist;
+        assert!(
+            (pred_start_hw - active_tip_hw).abs() < 1e-4,
+            "predicted start half_width ({pred_start_hw}) diverged from active tip ({active_tip_hw})"
+        );
     }
 }
