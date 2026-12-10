@@ -41,14 +41,14 @@ private final class NotificationToken {
     }
 }
 
-/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (96 MB max; ~96 tiles = ~25M px,
-/// holds a full supersampled Fit-Width or zoomed page without thrashing during pan). Evicts stale
+/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (48 MB max; ~48 tiles = ~12.6M px,
+/// holds a full supersampled Fit-Width page without thrashing during pan). Evicts stale
 /// zoom-bucket tiles immediately on LOD change, evicts LRU tiles at budget, and purges cleanly
 /// on `UIApplication.didReceiveMemoryWarningNotification`.
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 96 * 1024 * 1024 // 96 MB cap
+    static let maxMemoryBytes: Int = 48 * 1024 * 1024 // 48 MB cap
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
     private let device: MTLDevice

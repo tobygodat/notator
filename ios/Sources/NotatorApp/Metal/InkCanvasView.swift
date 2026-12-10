@@ -5,21 +5,65 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// Weak-target proxy that breaks the `CADisplayLink` retain cycle.
+/// Weak-target proxy breaking retain cycles for `CAMetalDisplayLink` (device) / `CADisplayLink` (simulator).
 @MainActor
 private final class DisplayLinkProxy: NSObject {
     weak var owner: MetalInkCanvasUIView?
+    #if !targetEnvironment(simulator)
+    var metalDisplayLink: CAMetalDisplayLink?
+    #else
     var displayLink: CADisplayLink?
+    #endif
 
-    @objc func tick(_ link: CADisplayLink) {
-        owner?.handleDisplayLink(link)
+    var isPaused: Bool {
+        get {
+            #if !targetEnvironment(simulator)
+            return metalDisplayLink?.isPaused ?? true
+            #else
+            return displayLink?.isPaused ?? true
+            #endif
+        }
+        set {
+            #if !targetEnvironment(simulator)
+            metalDisplayLink?.isPaused = newValue
+            #else
+            displayLink?.isPaused = newValue
+            #endif
+        }
     }
+
+    #if targetEnvironment(simulator)
+    @objc func tick(_ link: CADisplayLink) {
+        owner?.handleSimulatorDisplayLink(link)
+    }
+    #endif
 
     func stop() {
+        #if !targetEnvironment(simulator)
+        metalDisplayLink?.invalidate()
+        metalDisplayLink = nil
+        #else
         displayLink?.invalidate()
         displayLink = nil
+        #endif
     }
 }
+
+#if !targetEnvironment(simulator)
+extension DisplayLinkProxy: CAMetalDisplayLinkDelegate {
+    nonisolated func metalDisplayLink(
+        _ link: CAMetalDisplayLink,
+        needsUpdate update: CAMetalDisplayLink.Update
+    ) {
+        // CAMetalDisplayLink is scheduled strictly on RunLoop.main; assumeIsolated runs synchronously on main.
+        nonisolated(unsafe) let linkRef = link
+        nonisolated(unsafe) let updateRef = update
+        MainActor.assumeIsolated {
+            self.owner?.handleMetalDisplayLink(linkRef, update: updateRef)
+        }
+    }
+}
+#endif
 
 /// High-frequency 240Hz Apple Pencil + locked 120Hz ProMotion Metal canvas (`CAMetalLayer`).
 /// Strictly demand-driven: `CADisplayLink` locks at 120Hz ONLY while drawing, panning,
@@ -74,9 +118,8 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
-    // Demand-driven display link (paused when idle!)
+    // Demand-driven display link (paused when idle -> 0% GPU!)
     private var displayLinkProxy: DisplayLinkProxy?
-    private var displayLink: CADisplayLink? { displayLinkProxy?.displayLink }
     private var needsRender: Bool = true
     private var isPanning: Bool = false
     private var isPinching: Bool = false
@@ -159,7 +202,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     // Optional live benchmark hooks (nil during normal writing)
-    var benchmarkFrameTick: ((_ link: CADisplayLink, _ now: CFTimeInterval) -> Int?)?
+    var benchmarkFrameTick: ((_ frameTimestamp: CFTimeInterval, _ now: CFTimeInterval) -> Int?)?
     var benchmarkRenderMetricsSink: ((_ frameId: Int, _ metrics: MetalInkRenderer.RenderMetrics) -> Void)?
 
     // Camera, responsive screen-fit, and gesture tracking
@@ -306,20 +349,30 @@ final class MetalInkCanvasUIView: UIView {
         ml.pixelFormat = .bgra8Unorm
         ml.framebufferOnly = true
         ml.presentsWithTransaction = false
-        // Keep 3 drawables so scanout overlap never stalls `nextDrawable()`, while
-        // `MetalInkRenderer.maxFramesInFlight = 2` caps in-flight queue depth to 2 frames.
-        ml.maximumDrawableCount = 3
+        // Double-buffered swapchain paired with CAMetalDisplayLink (preferredFrameLatency = 1.0)
+        // eliminates the 3-frame FIFO stall (-8 ms wait) and saves ~22.4 MB of Retina framebuffer RAM.
+        ml.maximumDrawableCount = 2
         ml.contentsScale = UIScreen.main.scale
     }
 
     private func configureDisplayLink() {
         let proxy = DisplayLinkProxy()
         proxy.owner = self
+        #if !targetEnvironment(simulator)
+        let link = CAMetalDisplayLink(metalLayer: metalLayer)
+        link.delegate = proxy
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+        link.preferredFrameLatency = 1.0
+        link.isPaused = true // Start idle (0% GPU) until first render request
+        link.add(to: .main, forMode: .common)
+        proxy.metalDisplayLink = link
+        #else
         let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         link.isPaused = true // Start idle (0% GPU) until first render request
         link.add(to: .main, forMode: .common)
         proxy.displayLink = link
+        #endif
         self.displayLinkProxy = proxy
     }
 
@@ -576,8 +629,8 @@ final class MetalInkCanvasUIView: UIView {
 
     func requestRedraw() {
         needsRender = true
-        if displayLink?.isPaused == true {
-            displayLink?.isPaused = false
+        if displayLinkProxy?.isPaused == true {
+            displayLinkProxy?.isPaused = false
         }
     }
 
@@ -1267,23 +1320,60 @@ final class MetalInkCanvasUIView: UIView {
         needsRender = true
     }
 
-    func handleDisplayLink(_ link: CADisplayLink) {
+    #if !targetEnvironment(simulator)
+    func handleMetalDisplayLink(_ link: CAMetalDisplayLink, update: CAMetalDisplayLink.Update) {
         let now = CACurrentMediaTime()
+        let presentationTs = update.targetPresentationTimestamp
+        let frameDur = presentationTs > update.targetTimestamp
+            ? max(presentationTs - update.targetTimestamp, 1.0 / 120.0)
+            : (1.0 / 120.0)
 
+        stepFrameAndRender(
+            frameTimestamp: update.targetTimestamp,
+            presentationTimestamp: presentationTs,
+            frameDuration: frameDur,
+            now: now,
+            preacquiredDrawable: update.drawable,
+            pause: { link.isPaused = true }
+        )
+    }
+    #else
+    func handleSimulatorDisplayLink(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        let frameDur = link.targetTimestamp > link.timestamp
+            ? (link.targetTimestamp - link.timestamp)
+            : link.duration
+
+        stepFrameAndRender(
+            frameTimestamp: link.timestamp,
+            presentationTimestamp: link.targetTimestamp,
+            frameDuration: frameDur,
+            now: now,
+            preacquiredDrawable: nil,
+            pause: { link.isPaused = true }
+        )
+    }
+    #endif
+
+    private func stepFrameAndRender(
+        frameTimestamp: CFTimeInterval,
+        presentationTimestamp: CFTimeInterval,
+        frameDuration: CFTimeInterval,
+        now: CFTimeInterval,
+        preacquiredDrawable: CAMetalDrawable?,
+        pause: () -> Void
+    ) {
         // Drive synthetic 240Hz->120Hz benchmark workload when active
         var benchmarkFrameId: Int = -1
         if isBenchmarkActive, let tick = benchmarkFrameTick {
-            if let fid = tick(link, now) {
+            if let fid = tick(frameTimestamp, now) {
                 benchmarkFrameId = fid
             }
             needsRender = true
         }
 
         // Step 120Hz independent X/Y scroll momentum & spring physics using exact VSync presentation timestamps.
-        let frameDur = link.targetTimestamp > link.timestamp
-            ? (link.targetTimestamp - link.timestamp)
-            : link.duration
-        stepCameraPhysics(targetTimestamp: link.targetTimestamp, frameDuration: frameDur)
+        stepCameraPhysics(targetTimestamp: presentationTimestamp, frameDuration: frameDuration)
 
         // Prune finished dissolve animations
         let hadDissolves = !dissolvingGroups.isEmpty
@@ -1292,18 +1382,26 @@ final class MetalInkCanvasUIView: UIView {
 
         if needsRender || animatingDissolve || hadDissolves {
             needsRender = false
-            drawFrame(now: now, benchmarkFrameId: benchmarkFrameId)
+            drawFrame(
+                now: now,
+                preacquiredDrawable: preacquiredDrawable,
+                benchmarkFrameId: benchmarkFrameId
+            )
         }
 
         // Pause immediately when completely idle -> 0% GPU/CPU usage!
         let shouldStayAwake = needsRender || isUserInteracting || isBenchmarkActive || animatingDissolve || hoverState.isVisible
         if !shouldStayAwake {
-            link.isPaused = true
+            pause()
             renderer?.trimIdleMemory()
         }
     }
 
-    private func drawFrame(now: CFTimeInterval, benchmarkFrameId: Int = -1) {
+    private func drawFrame(
+        now: CFTimeInterval,
+        preacquiredDrawable: CAMetalDrawable? = nil,
+        benchmarkFrameId: Int = -1
+    ) {
         guard let renderer else { return }
         let isDark = traitCollection.userInterfaceStyle == .dark
         let deskHex: UInt32 = isDark ? 0x141413 : 0xF2F0E8
@@ -1327,7 +1425,11 @@ final class MetalInkCanvasUIView: UIView {
             allowTilePrefetch: !isStrokeActive && !isPinching,
             benchmarkFrameId: benchmarkFrameId
         )
-        let metrics = renderer.render(into: metalLayer, state: state)
+        let metrics = renderer.render(
+            into: metalLayer,
+            preacquiredDrawable: preacquiredDrawable,
+            state: state
+        )
         if benchmarkFrameId >= 0 {
             benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
         }

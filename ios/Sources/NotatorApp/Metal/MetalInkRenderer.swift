@@ -223,7 +223,11 @@ final class MetalInkRenderer {
     /// acquires `metalLayer.nextDrawable()` AFTER dirty tile rasterization so the drawable
     /// is held for <1 ms during the final composite pass.
     @discardableResult
-    func render(into metalLayer: CAMetalLayer, state: FrameState) -> RenderMetrics {
+    func render(
+        into metalLayer: CAMetalLayer,
+        preacquiredDrawable: CAMetalDrawable? = nil,
+        state: FrameState
+    ) -> RenderMetrics {
         var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
         guard state.viewSize.width > 1, state.viewSize.height > 1 else { return metrics }
 
@@ -432,11 +436,20 @@ final class MetalInkRenderer {
         metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
         metrics.dirtyTileCount = dirtyCount
 
-        // 2. Acquire drawable RIGHT BEFORE the final composite pass (<1 ms hold time)
-        let drawableWaitStart = CACurrentMediaTime()
-        guard let drawable = metalLayer.nextDrawable() else { return metrics }
-        let encodeStart = CACurrentMediaTime()
-        metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+        // 2. Use CAMetalDisplayLink's pre-acquired drawable (0 ms wait!) or acquire on fallback path.
+        let drawable: CAMetalDrawable
+        let encodeStart: CFTimeInterval
+        if let preacquiredDrawable {
+            drawable = preacquiredDrawable
+            encodeStart = CACurrentMediaTime()
+            metrics.nextDrawableWaitUs = 0.0
+        } else {
+            let drawableWaitStart = CACurrentMediaTime()
+            guard let acquired = metalLayer.nextDrawable() else { return metrics }
+            drawable = acquired
+            encodeStart = CACurrentMediaTime()
+            metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+        }
 
         // 3. Main drawable composite pass
         let rpd = MTLRenderPassDescriptor()

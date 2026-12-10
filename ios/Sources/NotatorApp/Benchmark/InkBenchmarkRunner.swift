@@ -340,8 +340,8 @@ final class InkBenchmarkRunner {
         prevLinkTimestamp = 0
         nextEstimationId = 1
 
-        canvasView.benchmarkFrameTick = { [weak self] link, now in
-            self?.stepFrame(link: link, now: now)
+        canvasView.benchmarkFrameTick = { [weak self] frameTimestamp, now in
+            self?.stepFrame(frameTimestamp: frameTimestamp, now: now)
         }
         canvasView.benchmarkRenderMetricsSink = { [weak self] frameId, metrics in
             self?.recordRenderMetrics(frameId: frameId, metrics: metrics)
@@ -433,9 +433,9 @@ final class InkBenchmarkRunner {
         }
     }
 
-    // MARK: - Live 120Hz CADisplayLink Frame Step
+    // MARK: - Live 120Hz CAMetalDisplayLink / CADisplayLink Frame Step
 
-    private func stepFrame(link: CADisplayLink, now: CFTimeInterval) -> Int? {
+    private func stepFrame(frameTimestamp: CFTimeInterval, now: CFTimeInterval) -> Int? {
         guard let store, let canvasView else { return nil }
         let bridge = store.bridge
 
@@ -447,7 +447,7 @@ final class InkBenchmarkRunner {
             warmupRemaining -= 1
             if warmupRemaining <= 0 {
                 phase = .running
-                prevLinkTimestamp = link.timestamp
+                prevLinkTimestamp = frameTimestamp
                 onProgress?(
                     currentIteration + 1,
                     totalIterations,
@@ -490,8 +490,8 @@ final class InkBenchmarkRunner {
             return nil
 
         case .running:
-            let dtMs = prevLinkTimestamp > 0 ? (link.timestamp - prevLinkTimestamp) * 1000.0 : (1000.0 / 120.0)
-            prevLinkTimestamp = link.timestamp
+            let dtMs = prevLinkTimestamp > 0 ? (frameTimestamp - prevLinkTimestamp) * 1000.0 : (1000.0 / 120.0)
+            prevLinkTimestamp = frameTimestamp
 
             let frameId = frameCounter
             frameCounter += 1
