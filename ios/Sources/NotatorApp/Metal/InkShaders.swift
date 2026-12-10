@@ -108,6 +108,7 @@ final class InkShaderLibrary {
     let hoverCursorPipeline: MTLRenderPipelineState
     let rulerPipeline: MTLRenderPipelineState
     let tileSampler: MTLSamplerState
+    let pdfTileSampler: MTLSamplerState
 
     init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
         self.device = device
@@ -317,6 +318,17 @@ final class InkShaderLibrary {
             throw NSError(domain: "Notator.Metal", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to create tile sampler"])
         }
         self.tileSampler = sampler
+
+        let pdfSamplerDesc = MTLSamplerDescriptor()
+        pdfSamplerDesc.minFilter = .linear
+        pdfSamplerDesc.magFilter = .linear
+        pdfSamplerDesc.mipFilter = .linear
+        pdfSamplerDesc.sAddressMode = .clampToEdge
+        pdfSamplerDesc.tAddressMode = .clampToEdge
+        guard let pdfSampler = device.makeSamplerState(descriptor: pdfSamplerDesc) else {
+            throw NSError(domain: "Notator.Metal", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to create PDF tile sampler"])
+        }
+        self.pdfTileSampler = pdfSampler
     }
 
     /// Maps the frozen 40-byte `NotatorInkVertex` C struct directly to Metal vertex attributes.
