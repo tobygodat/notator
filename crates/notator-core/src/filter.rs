@@ -135,6 +135,16 @@ impl StrokeFilter {
         self.last_timestamp = None;
     }
 
+    /// Synchronizes force and altitude EMA state after a late estimation patch updates the
+    /// latest sample in-place, preventing subsequent samples and predicted tails from snapping
+    /// back toward stale pre-patch estimates.
+    pub fn sync_dynamics(&mut self, force: f32, altitude: f32) {
+        self.force_ema.initialized = true;
+        self.force_ema.y = force;
+        self.altitude_ema.initialized = true;
+        self.altitude_ema.y = altitude;
+    }
+
     pub fn filter_sample(&mut self, sample: NotatorInputSample) -> StrokePoint {
         let mut pt = StrokePoint::from_input(sample);
         let dt = match self.last_timestamp {
@@ -171,19 +181,20 @@ impl StrokeFilter {
     }
 }
 
-/// Removes involuntary Apple Pencil touch-down ticks and lift-off J-hooks ("fishhooks")
-/// from a completed ink stroke while preserving intentional letters, smooth tight loops
-/// (`b`, `e`, `o`, `c`, `a`), corners (`L`, `v`), and short marks.
-///
-/// Uses curvature-continuity prediction (`expected_angle = prev_kappa * tail_arc`) so steady
-/// circular arcs on small loops have ~0° excess angle and are never clipped, whereas sudden
-/// detachment kinks, reversals, and opposite-direction lift flicks stand out cleanly.
-/// Returns `true` if any endpoint samples were trimmed.
-pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
-    if points.len() < 6 {
-        return false;
-    }
+/// Distinguishes whether touch-down (head) and/or lift-off (tail) hooks were trimmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndpointTrimResult {
+    pub head: bool,
+    pub tail: bool,
+}
 
+impl EndpointTrimResult {
+    pub fn any(self) -> bool {
+        self.head || self.tail
+    }
+}
+
+fn compute_cum_len(points: &[StrokePoint]) -> Vec<f32> {
     let mut cum_len = Vec::with_capacity(points.len());
     cum_len.push(0.0f32);
     for w in points.windows(2) {
@@ -191,24 +202,73 @@ pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
         let dy = w[1].y - w[0].y;
         cum_len.push(*cum_len.last().unwrap() + (dx * dx + dy * dy).sqrt());
     }
-    let total_len = *cum_len.last().unwrap();
-    let total_dt = points.last().unwrap().timestamp - points[0].timestamp;
-    // Leave dots, punctuation, accents, and very short strokes untouched.
-    if total_len < 10.0 || total_dt < 0.030 {
-        return false;
-    }
+    cum_len
+}
 
-    // Robust median body force across the interior 60% of the stroke.
+fn median_body_force(points: &[StrokePoint]) -> f32 {
     let lo = points.len() / 5;
     let hi = ((points.len() * 4) / 5).max(lo + 1);
     let mut body_forces: Vec<f32> = points[lo..hi].iter().map(|p| p.force).collect();
     body_forces.sort_by(|a, b| a.total_cmp(b));
-    let body_force = body_forces[body_forces.len() / 2];
+    body_forces[body_forces.len() / 2]
+}
 
-    let mut trimmed = false;
+/// Estimates incoming unit tangent and signed curvature right before `points[k]`.
+fn incoming_tangent_and_kappa(
+    points: &[StrokePoint],
+    cum_len: &[f32],
+    k: usize,
+) -> Option<((f32, f32), f32, usize)> {
+    if k == 0 {
+        return None;
+    }
+    let mut ref1 = k - 1;
+    while ref1 > 0 && (cum_len[k] - cum_len[ref1]) < 1.8 {
+        ref1 -= 1;
+    }
+    let in_dx = points[k].x - points[ref1].x;
+    let in_dy = points[k].y - points[ref1].y;
+    let in_d = (in_dx * in_dx + in_dy * in_dy).sqrt();
+    if in_d < 0.5 {
+        return None;
+    }
+    let (in_ux, in_uy) = (in_dx / in_d, in_dy / in_d);
 
-    // 1. Trim terminal lift-off hook (only final <= 18 ms and <= 4.0 pt of nib detachment).
+    let prev_kappa = if ref1 > 0 {
+        let mut ref2 = ref1 - 1;
+        while ref2 > 0 && (cum_len[ref1] - cum_len[ref2]) < 1.8 {
+            ref2 -= 1;
+        }
+        let p_dx = points[ref1].x - points[ref2].x;
+        let p_dy = points[ref1].y - points[ref2].y;
+        let p_d = (p_dx * p_dx + p_dy * p_dy).sqrt();
+        if p_d >= 0.5 {
+            let (p_ux, p_uy) = (p_dx / p_d, p_dy / p_d);
+            let prev_cross = p_ux * in_uy - p_uy * in_ux;
+            let prev_dot = (p_ux * in_ux + p_uy * in_uy).clamp(-1.0, 1.0);
+            let prev_ang = prev_cross.atan2(prev_dot);
+            let prev_arc = 0.5 * (cum_len[k] - cum_len[ref2]);
+            (prev_ang / prev_arc.max(1.0)).clamp(-0.35, 0.35)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    Some(((in_ux, in_uy), prev_kappa, ref1))
+}
+
+fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) -> Option<usize> {
     let n = points.len();
+    if n < 6 {
+        return None;
+    }
+    let total_len = *cum_len.last()?;
+    let total_dt = points[n - 1].timestamp - points[0].timestamp;
+    if total_len < 10.0 || total_dt < 0.030 {
+        return None;
+    }
+
     let end_pt = points[n - 1];
     let mut tail_cut: Option<usize> = None;
     for k in (2..n - 1).rev() {
@@ -220,40 +280,10 @@ pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
         if tail_len < 0.15 {
             continue;
         }
-        // Short incoming tangent right before `k` (~1.8 pt) so tight loops don't alias.
-        let mut ref1 = k - 1;
-        while ref1 > 0 && (cum_len[k] - cum_len[ref1]) < 1.8 {
-            ref1 -= 1;
-        }
-        let in_dx = points[k].x - points[ref1].x;
-        let in_dy = points[k].y - points[ref1].y;
-        let in_d = (in_dx * in_dx + in_dy * in_dy).sqrt();
-        if in_d < 0.5 {
+        let Some(((in_ux, in_uy), prev_kappa, ref1)) =
+            incoming_tangent_and_kappa(points, cum_len, k)
+        else {
             continue;
-        }
-        let (in_ux, in_uy) = (in_dx / in_d, in_dy / in_d);
-
-        // Estimate existing signed curvature right before `k` using a second short chord.
-        let prev_kappa = if ref1 > 0 {
-            let mut ref2 = ref1 - 1;
-            while ref2 > 0 && (cum_len[ref1] - cum_len[ref2]) < 1.8 {
-                ref2 -= 1;
-            }
-            let p_dx = points[ref1].x - points[ref2].x;
-            let p_dy = points[ref1].y - points[ref2].y;
-            let p_d = (p_dx * p_dx + p_dy * p_dy).sqrt();
-            if p_d >= 0.5 {
-                let (p_ux, p_uy) = (p_dx / p_d, p_dy / p_d);
-                let prev_cross = p_ux * in_uy - p_uy * in_ux;
-                let prev_dot = (p_ux * in_ux + p_uy * in_uy).clamp(-1.0, 1.0);
-                let prev_ang = prev_cross.atan2(prev_dot);
-                let prev_arc = 0.5 * (cum_len[k] - cum_len[ref2]);
-                (prev_ang / prev_arc.max(1.0)).clamp(-0.35, 0.35)
-            } else {
-                0.0
-            }
-        } else {
-            0.0
         };
 
         let t_dx = end_pt.x - points[k].x;
@@ -303,12 +333,39 @@ pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
             tail_cut = Some(k);
         }
     }
-    if let Some(k) = tail_cut
+    tail_cut
+}
+
+/// Removes involuntary Apple Pencil touch-down ticks and lift-off J-hooks ("fishhooks")
+/// from a completed ink stroke while preserving intentional letters, smooth tight loops
+/// (`b`, `e`, `o`, `c`, `a`), corners (`L`, `v`), and short marks.
+///
+/// Uses curvature-continuity prediction (`expected_angle = prev_kappa * tail_arc`) so steady
+/// circular arcs on small loops have ~0° excess angle and are never clipped, whereas sudden
+/// detachment kinks, reversals, and opposite-direction lift flicks stand out cleanly.
+pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTrimResult {
+    let mut result = EndpointTrimResult::default();
+    if points.len() < 6 {
+        return result;
+    }
+
+    let mut cum_len = compute_cum_len(points);
+    let total_len = *cum_len.last().unwrap();
+    let total_dt = points.last().unwrap().timestamp - points[0].timestamp;
+    // Leave dots, punctuation, accents, and very short strokes untouched.
+    if total_len < 10.0 || total_dt < 0.030 {
+        return result;
+    }
+
+    let body_force = median_body_force(points);
+
+    // 1. Trim terminal lift-off hook (only final <= 18 ms and <= 4.0 pt of nib detachment).
+    if let Some(k) = find_tail_hook_cut(points, &cum_len, body_force)
         && k >= 2
     {
         points.truncate(k + 1);
         cum_len.truncate(k + 1);
-        trimmed = true;
+        result.tail = true;
     }
 
     // 2. Trim initial touch-down landing tick (first <= 14 ms and <= 3.0 pt).
@@ -388,11 +445,110 @@ pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
             && n - k >= 3
         {
             points.drain(0..k);
-            trimmed = true;
+            result.head = true;
         }
     }
 
-    trimmed
+    result
+}
+
+/// Returns `true` if any endpoint samples were trimmed.
+pub fn trim_endpoint_hooks(points: &mut Vec<StrokePoint>) -> bool {
+    trim_endpoint_hooks_detailed(points).any()
+}
+
+/// Smoothly catches up the causal One-Euro filter tail on pen lift so clean fast strokes end at
+/// the true final raw sample `raw_tail_xy.last()`, while preserving anti-hook suppression.
+///
+/// `raw_tail_xy` holds the chronological raw `(x, y)` coordinates aligned to the end of `points`
+/// (its last element corresponds to `points.last()`).
+/// Returns `true` if `points` was modified.
+pub fn catch_up_endpoint_to_raw_tail(
+    points: &mut [StrokePoint],
+    raw_tail_xy: &[(f32, f32)],
+    preserve_anti_hooks: bool,
+) -> bool {
+    let n = points.len();
+    if n < 2 || raw_tail_xy.is_empty() {
+        return false;
+    }
+    let target_xy = *raw_tail_xy.last().unwrap();
+    let last_pt = points[n - 1];
+    let lag_dx = target_xy.0 - last_pt.x;
+    let lag_dy = target_xy.1 - last_pt.y;
+    let lag_dist = (lag_dx * lag_dx + lag_dy * lag_dy).sqrt();
+    if lag_dist <= 1e-3 {
+        return false;
+    }
+
+    // Guard against re-introducing an involuntary raw lift-off hook that strong smoothing had
+    // attenuated below `trim_endpoint_hooks`'s threshold.
+    let body_force = if preserve_anti_hooks && n >= 6 {
+        let cum_len = compute_cum_len(points);
+        let total_len = *cum_len.last().unwrap();
+        let total_dt = last_pt.timestamp - points[0].timestamp;
+        if total_len >= 10.0 && total_dt >= 0.030 {
+            let bf = median_body_force(points);
+            if let Some(((in_ux, in_uy), prev_kappa, ref1)) =
+                incoming_tangent_and_kappa(points, &cum_len, n - 1)
+            {
+                let (c_ux, c_uy) = (lag_dx / lag_dist, lag_dy / lag_dist);
+                let cross = in_ux * c_uy - in_uy * c_ux;
+                let dot = (in_ux * c_ux + in_uy * c_uy).clamp(-1.0, 1.0);
+                let catch_ang = cross.atan2(dot);
+                let expected_ang = (0.5 * prev_kappa * lag_dist).clamp(-1.0, 1.0);
+                let excess = (catch_ang - expected_ang).abs();
+                let low_force_lift = bf > 0.03
+                    && last_pt.force < (bf * 0.40).max(0.05)
+                    && last_pt.force < points[ref1].force * 0.70;
+                if excess > 1.50
+                    || (lag_dist <= 4.5 && (excess > 0.87 || (low_force_lift && excess > 0.45)))
+                {
+                    return false;
+                }
+            }
+            Some(bf)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    const MAX_BLEND: usize = 8;
+    let blend_count = (n - 1).min(raw_tail_xy.len()).min(MAX_BLEND);
+    if blend_count == 0 {
+        return false;
+    }
+
+    let mut saved_xy = [(0.0f32, 0.0f32); MAX_BLEND];
+    for step in 1..=blend_count {
+        let rev_offset = blend_count - step;
+        let pt_idx = n - 1 - rev_offset;
+        let raw_idx = raw_tail_xy.len() - 1 - rev_offset;
+        saved_xy[step - 1] = (points[pt_idx].x, points[pt_idx].y);
+        let u = step as f32 / blend_count as f32;
+        let w = u * u;
+        points[pt_idx].x += (raw_tail_xy[raw_idx].0 - points[pt_idx].x) * w;
+        points[pt_idx].y += (raw_tail_xy[raw_idx].1 - points[pt_idx].y) * w;
+    }
+
+    // Post-blend anti-hook verification: if uncovering the raw tail reveals a lift-off hook,
+    // roll back the blend so the hook stays suppressed.
+    if let Some(bf) = body_force {
+        let blended_cum = compute_cum_len(points);
+        if find_tail_hook_cut(points, &blended_cum, bf).is_some() {
+            for step in 1..=blend_count {
+                let rev_offset = blend_count - step;
+                let pt_idx = n - 1 - rev_offset;
+                points[pt_idx].x = saved_xy[step - 1].0;
+                points[pt_idx].y = saved_xy[step - 1].1;
+            }
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Applies a gentle, corner-preserving zero-phase smoothing pass on stroke completion
@@ -792,5 +948,78 @@ mod tests {
         assert_eq!((l_pts[5].x, l_pts[5].y), corner_before, "90-deg corner must stay sharp");
         assert_eq!((l_pts[0].x, l_pts[0].y), start_before);
         assert_eq!((l_pts[10].x, l_pts[10].y), end_before);
+    }
+
+    #[test]
+    fn catch_up_fast_lift_reaches_true_sample_while_blocking_raw_lift_hooks() {
+        let dt = 1.0 / 240.0;
+
+        // 1. Clean fast curved lift at smoothing = 0.70 must end at true final sample.
+        let mut filter = StrokeFilter::new(0.70);
+        let mut filtered = Vec::new();
+        let mut raw_xy = Vec::new();
+        for i in 0..=20 {
+            let ang = (i as f32 / 20.0) * std::f32::consts::FRAC_PI_2;
+            let x = 100.0 + ang.cos() * 60.0;
+            let y = 100.0 + ang.sin() * 60.0;
+            raw_xy.push((x, y));
+            filtered.push(filter.filter_sample(NotatorInputSample {
+                x,
+                y,
+                timestamp: i as f64 * dt,
+                force: if i >= 19 { 0.12 } else { 0.45 },
+                ..Default::default()
+            }));
+        }
+        let target = *raw_xy.last().unwrap();
+        let lag_before = ((filtered.last().unwrap().x - target.0).powi(2)
+            + (filtered.last().unwrap().y - target.1).powi(2))
+        .sqrt();
+        assert!(lag_before > 1.0, "expected measurable One-Euro lag before catch-up");
+
+        let trim = trim_endpoint_hooks_detailed(&mut filtered);
+        assert!(!trim.tail);
+        assert!(catch_up_endpoint_to_raw_tail(&mut filtered, &raw_xy, true));
+        let end = filtered.last().unwrap();
+        assert!(
+            (end.x - target.0).abs() < 1e-4 && (end.y - target.1).abs() < 1e-4,
+            "curved fast lift did not reach true sample {:?}: got ({}, {})",
+            target,
+            end.x,
+            end.y
+        );
+
+        // 2. Vertical stem with strong smoothing (0.95) and sudden low-force raw J-hook on final sample
+        //    must NOT snap out to the raw hook.
+        let mut hook_filter = StrokeFilter::new(0.95);
+        let mut hook_pts = Vec::new();
+        let mut hook_raw = Vec::new();
+        for i in 0..=20 {
+            let (x, y, force) = if i < 20 {
+                (50.0, 20.0 + i as f32 * 1.2, 0.45)
+            } else {
+                (53.2, 41.5, 0.02)
+            };
+            hook_raw.push((x, y));
+            hook_pts.push(hook_filter.filter_sample(NotatorInputSample {
+                x,
+                y,
+                timestamp: i as f64 * dt,
+                force,
+                ..Default::default()
+            }));
+        }
+        let hook_trim = trim_endpoint_hooks_detailed(&mut hook_pts);
+        if !hook_trim.tail {
+            assert!(
+                !catch_up_endpoint_to_raw_tail(&mut hook_pts, &hook_raw, true),
+                "catch-up must reject raw low-force lift-off hook"
+            );
+        }
+        assert!(
+            hook_pts.last().unwrap().x < 51.0,
+            "hooked stem must stay near x=50: got {}",
+            hook_pts.last().unwrap().x
+        );
     }
 }

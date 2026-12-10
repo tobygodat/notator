@@ -99,8 +99,10 @@ final class InkShaderLibrary {
     let paperPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
     let highlighterPipeline: MTLRenderPipelineState
+    let pdfLiveHighlighterPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
+    let opaqueTileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
     let pdfHighlighterBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
@@ -113,14 +115,14 @@ final class InkShaderLibrary {
         self.device = device
 
         let options = MTLCompileOptions()
-        if #available(iOS 18.0, *) {
+        if #available(iOS 18.0, macOS 15.0, *) {
             options.mathMode = .fast
         } else {
             options.fastMathEnabled = true
         }
         let library = try device.makeLibrary(source: Self.mslSource, options: options)
 
-        #if !targetEnvironment(simulator)
+        #if os(iOS) && !targetEnvironment(simulator)
         let archiveURL = Self.binaryArchiveCacheURL()
         let archive = Self.openOrCreateBinaryArchive(device: device, url: archiveURL)
         let archives: [MTLBinaryArchive] = archive.map { [$0] } ?? []
@@ -174,6 +176,23 @@ final class InkShaderLibrary {
         hlDesc.binaryArchives = archives
         self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
 
+        // 3a-pdf. Live active highlighter preview pipeline over PDF pages (optical multiply preserves black PDF text)
+        let pdfLiveHlDesc = MTLRenderPipelineDescriptor()
+        pdfLiveHlDesc.label = "Notator.PDFLiveHighlighter"
+        pdfLiveHlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        pdfLiveHlDesc.fragmentFunction = library.makeFunction(name: "pdf_highlighter_live_frag")
+        pdfLiveHlDesc.vertexDescriptor = inkVertexDescriptor
+        pdfLiveHlDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pdfLiveHlDesc.colorAttachments[0].isBlendingEnabled = true
+        pdfLiveHlDesc.colorAttachments[0].rgbBlendOperation = .add
+        pdfLiveHlDesc.colorAttachments[0].alphaBlendOperation = .add
+        pdfLiveHlDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
+        pdfLiveHlDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
+        pdfLiveHlDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        pdfLiveHlDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        pdfLiveHlDesc.binaryArchives = archives
+        self.pdfLiveHighlighterPipeline = try device.makeRenderPipelineState(descriptor: pdfLiveHlDesc)
+
         // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
         //     texture so overlapping highlighter passes never self-darken before compositing on paper)
         let hlAccumDesc = MTLRenderPipelineDescriptor()
@@ -205,6 +224,16 @@ final class InkShaderLibrary {
         blitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         blitDesc.binaryArchives = archives
         self.tileBlitPipeline = try device.makeRenderPipelineState(descriptor: blitDesc)
+
+        // 4a-opaque. Opaque Tile Blit pipeline (non-blending copy for Layer 1 & PDF background underlay with .dontCare)
+        let opaqueBlitDesc = MTLRenderPipelineDescriptor()
+        opaqueBlitDesc.label = "Notator.OpaqueTileBlit"
+        opaqueBlitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        opaqueBlitDesc.fragmentFunction = library.makeFunction(name: "opaque_tile_blit_frag")
+        opaqueBlitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        opaqueBlitDesc.colorAttachments[0].isBlendingEnabled = false
+        opaqueBlitDesc.binaryArchives = archives
+        self.opaqueTileBlitPipeline = try device.makeRenderPipelineState(descriptor: opaqueBlitDesc)
 
         // 4b. Premultiplied Blit pipeline (composites accumulated highlighter texture once onto paper)
         let premulBlitDesc = MTLRenderPipelineDescriptor()
@@ -292,12 +321,12 @@ final class InkShaderLibrary {
         rulerDesc.binaryArchives = archives
         self.rulerPipeline = try device.makeRenderPipelineState(descriptor: rulerDesc)
 
-        #if !targetEnvironment(simulator)
-        // Persist pipeline binaries to Library/Caches/notator_shaders_v4.metallib on physical devices.
+        #if os(iOS) && !targetEnvironment(simulator)
+        // Persist pipeline binaries to Library/Caches/notator_shaders_v5.metallib on physical devices.
         if let archive {
             for desc in [
-                paperDesc, inkDesc, hlDesc, hlAccumDesc,
-                blitDesc, premulBlitDesc, pdfHlBlitDesc,
+                paperDesc, inkDesc, hlDesc, pdfLiveHlDesc, hlAccumDesc,
+                blitDesc, opaqueBlitDesc, premulBlitDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
@@ -349,12 +378,12 @@ final class InkShaderLibrary {
         return vd
     }
 
-    #if !targetEnvironment(simulator)
+    #if os(iOS) && !targetEnvironment(simulator)
     private static func binaryArchiveCacheURL() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return caches.appendingPathComponent("notator_shaders_v4.metallib")
+        return caches.appendingPathComponent("notator_shaders_v5.metallib")
     }
 
     private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
@@ -665,6 +694,23 @@ final class InkShaderLibrary {
         return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
     }
 
+    // Live optical multiply highlighter for PDF pages: matches pdf_highlighter_blit_frag
+    // (out = dst * (1 - a + rgb * a)) so pure black PDF text stays crisp during active strokes.
+    fragment float4 pdf_highlighter_live_frag(InkVertOut in [[stage_in]],
+                                              constant InkPassUniforms& u [[buffer(1)]]) {
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float grad = length(float2(dfdx(sd), dfdy(sd)));
+        float aa = max(grad * 0.60, 0.002);
+        float coverage = smoothstep(-aa, aa, sd);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
+        float3 tint = clamp(float3(1.0 - targetAlpha) + baseColor.rgb * targetAlpha, 0.0, 1.0);
+        return float4(tint, 1.0);
+    }
+
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {
         float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
@@ -709,6 +755,13 @@ final class InkShaderLibrary {
         float4 c = tex.sample(samp, in.uv);
         c.a *= u.alpha;
         return c;
+    }
+
+    fragment float4 opaque_tile_blit_frag(QuadOut in [[stage_in]],
+                                          texture2d<float> tex [[texture(0)]],
+                                          sampler samp [[sampler(0)]]) {
+        float4 c = tex.sample(samp, in.uv);
+        return float4(c.rgb, 1.0);
     }
 
     // Optical multiply factor for premultiplied accumulated highlighters over white PDF pages:

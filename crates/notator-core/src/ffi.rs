@@ -746,6 +746,66 @@ pub unsafe extern "C" fn notator_page_save(engine: *mut NotatorEngine) -> bool {
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_save_async(engine: *mut NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        match engine.enqueue_active_page_save() {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_saves_flush(engine: *mut NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        match engine.flush_saves() {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_saves_has_pending(engine: *const NotatorEngine) -> bool {
+    guarded(false, || {
+        unsafe { engine.as_ref() }.is_some_and(NotatorEngine::has_pending_saves)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_saves_last_error(engine: *const NotatorEngine) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        engine
+            .last_save_error()
+            .map(string_to_c)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_info_json(
     engine: *mut NotatorEngine,
     page_id: *const c_char,
@@ -1803,5 +1863,132 @@ mod tests {
 
             notator_engine_free(engine);
         }
+    }
+
+    #[test]
+    fn c_ffi_file_backed_async_save_flush_barrier_and_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "notator_ffi_autosave_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("ffi_autosave.sqlite");
+        let c_db_path = CString::new(db_path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            // Null safety checks for new async/flush exports.
+            assert!(!notator_page_save_async(ptr::null_mut()));
+            assert!(!notator_saves_flush(ptr::null_mut()));
+            assert!(!notator_saves_has_pending(ptr::null()));
+            assert!(notator_saves_last_error(ptr::null()).is_null());
+
+            let engine = notator_engine_new(c_db_path.as_ptr());
+            assert!(!engine.is_null());
+
+            let title = CString::new("FFI Autosave").unwrap();
+            let nb_ptr = notator_notebook_create(
+                engine,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Dotted5mm,
+            );
+            let nb_json = CStr::from_ptr(nb_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_ptr);
+            let nb_val: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            let nb_id = CString::new(nb_val["id"].as_str().unwrap()).unwrap();
+            let p0_id = CString::new(nb_val["first_page_id"].as_str().unwrap()).unwrap();
+
+            let p1_ptr = notator_page_add(
+                engine,
+                nb_id.as_ptr(),
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Dotted5mm,
+                612.0,
+                792.0,
+            );
+            let p1_json = CStr::from_ptr(p1_ptr).to_str().unwrap().to_string();
+            notator_string_free(p1_ptr);
+            let p1_val: serde_json::Value = serde_json::from_str(&p1_json).unwrap();
+            let p1_id = CString::new(p1_val["id"].as_str().unwrap()).unwrap();
+
+            assert!(notator_page_open(engine, p0_id.as_ptr()));
+            notator_set_brush(
+                engine,
+                NotatorBrushConfig {
+                    tool: NotatorToolKind::FountainPen,
+                    width_pt: 2.2,
+                    ..Default::default()
+                },
+            );
+
+            for i in 0..3 {
+                let y = 30.0 + i as f32 * 25.0;
+                notator_stroke_begin(
+                    engine,
+                    NotatorInputSample {
+                        x: 20.0,
+                        y,
+                        timestamp: i as f64 * 0.1,
+                        force: 0.6,
+                        ..Default::default()
+                    },
+                );
+                let tail = [NotatorInputSample {
+                    x: 150.0,
+                    y: y + 4.0,
+                    timestamp: i as f64 * 0.1 + 0.02,
+                    force: 0.6,
+                    ..Default::default()
+                }];
+                notator_stroke_append(engine, tail.as_ptr(), tail.len());
+                notator_stroke_end(engine);
+                assert!(notator_page_save_async(engine));
+            }
+
+            // Switch to page 1 (non-blocking handoff) and draw 2 strokes.
+            assert!(notator_page_open(engine, p1_id.as_ptr()));
+            for i in 0..2 {
+                let y = 50.0 + i as f32 * 30.0;
+                notator_stroke_begin(
+                    engine,
+                    NotatorInputSample {
+                        x: 40.0,
+                        y,
+                        timestamp: 1.0 + i as f64 * 0.1,
+                        force: 0.5,
+                        ..Default::default()
+                    },
+                );
+                let tail = [NotatorInputSample {
+                    x: 180.0,
+                    y,
+                    timestamp: 1.0 + i as f64 * 0.1 + 0.02,
+                    force: 0.5,
+                    ..Default::default()
+                }];
+                notator_stroke_append(engine, tail.as_ptr(), tail.len());
+                notator_stroke_end(engine);
+            }
+
+            assert!(notator_saves_flush(engine));
+            assert!(!notator_saves_has_pending(engine));
+            assert!(notator_saves_last_error(engine).is_null());
+            notator_engine_free(engine);
+
+            // Reopen the SQLite file in a new engine and verify both pages persisted.
+            let reopened = notator_engine_new(c_db_path.as_ptr());
+            assert!(!reopened.is_null());
+            assert!(notator_page_open(reopened, p0_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(reopened), 3);
+            assert!(notator_page_open(reopened, p1_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(reopened), 2);
+            notator_engine_free(reopened);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

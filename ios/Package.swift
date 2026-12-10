@@ -40,5 +40,10 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
             ]
         ),
+        .testTarget(
+            name: "NotatorAppTests",
+            dependencies: ["NotatorApp"],
+            path: "Tests/NotatorAppTests"
+        ),
     ]
 )

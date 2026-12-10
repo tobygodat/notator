@@ -22,6 +22,26 @@ public enum ActiveCanvasPopover: Equatable, Sendable {
     }
 }
 
+struct CanvasInputLoopIdentity: Hashable, Sendable {
+    let mode: CanvasInputLoopMode
+    let generation: Int
+}
+
+/// Owns `NotificationCenter` observer tokens so `NotatorStore` stays clean under Swift 6 concurrency.
+private final class LifecycleObserverBox: @unchecked Sendable {
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        tokens.append(token)
+    }
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 /// Root `@MainActor @Observable` state store bridging `NotatorBridge`, `MetalInkRenderer`,
 /// the Claude-inspired Library sidebar/grid, and the edge-to-edge Metal editor canvas.
 @MainActor
@@ -29,12 +49,18 @@ public enum ActiveCanvasPopover: Equatable, Sendable {
 public final class NotatorStore {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "NotatorStore")
     private static let preferredFitModeDefaultsKey = "notator.preferredFitMode"
+    private static let toolsKey = "notator.tools.v1"
+    private static let dockKey = "notator.dockEdge"
+    private static let notebookKey = "notator.lastNotebook"
+    private static func positionKey(_ id: String) -> String { "notator.position.\(id)" }
 
     public let bridge: NotatorBridge
+    private let defaults: UserDefaults
     let renderer: MetalInkRenderer?
 
     // Weak reference to live canvas view for dirty-rect invalidation & zoom reset
-    private weak var canvasView: MetalInkCanvasUIView?
+    private(set) weak var canvasView: MetalInkCanvasUIView?
+    private weak var writingStripView: WritingStripCanvasUIView?
 
     // MARK: - Library State
 
@@ -53,8 +79,25 @@ public final class NotatorStore {
 
     public var activeNotebook: NotebookDetail? = nil
     public var activePageIndex: Int = 0
-    public var toolSettings = ToolSettings()
-    public var dockEdge: DockEdge = .bottom
+    public var toolSettings = ToolSettings() {
+        didSet {
+            guard !isBenchmarkRunning, toolSettings != oldValue else { return }
+            if toolSettings.activeTool != oldValue.activeTool {
+                previousTool = oldValue.activeTool
+            }
+            guard settingsWrite == nil else { return }
+            // Combine mutations from applying a preset and keep encoding outside input delivery.
+            settingsWrite = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.persistToolSettings()
+            }
+        }
+    }
+    @ObservationIgnored private var settingsWrite: Task<Void, Never>?
+    private(set) var previousTool: ToolKind = .eraser
+    public var dockEdge: DockEdge = .bottom {
+        didSet { defaults.set(dockEdge.rawValue, forKey: Self.dockKey) }
+    }
 
     public var canUndo: Bool = false
     public var canRedo: Bool = false
@@ -81,6 +124,13 @@ public final class NotatorStore {
     public var isImportingPDF: Bool = false
     public var pdfImportError: String? = nil
 
+    // Magnified handwriting strip state
+    public var isWritingStripVisible: Bool = false
+    public var writingStripAutoAdvance: Bool = true
+    public var writingStripZoom: CGFloat = WritingStripState.defaultZoom
+    @ObservationIgnored var isWritingStripStrokeActive: Bool = false
+    @ObservationIgnored private var writingStripOriginByPageId: [String: CGPoint] = [:]
+
     // MARK: - Chrome Visibility & Popovers
 
     public var columnVisibility: NavigationSplitViewVisibility = .detailOnly
@@ -96,16 +146,47 @@ public final class NotatorStore {
     // Exported PDF share URL
     public var exportedPDFURL: URL? = nil
 
-    // Built-in 120Hz Benchmark Harness state
+    // Built-in 120Hz Benchmark Harness & Opt-In Physical Pencil Latency state
     public var isBenchmarkRunning: Bool = false
     public var benchmarkProgressText: String? = nil
     public var latestBenchmarkReport: InkBenchmarkReport? = nil
+    public var inputLoopMode: CanvasInputLoopMode = .metalDisplayLink
+    private(set) var inputLoopCanvasGeneration: Int = 0
+    public var isPencilLatencyRecording: Bool = false
+    public var isPencilLatencyFinalizing: Bool = false
+    public var latestPencilLatencyReport: PencilLatencyReport? = nil
+    @ObservationIgnored public private(set) var lastPageSaveCompletedTime: CFTimeInterval = 0
+
+    // Persistence error state (surfaced when a background autosave or flush barrier fails)
+    public var lastSaveError: String? = nil
+
+    private struct PendingPencilLatencyStart {
+        let requestedMode: CanvasInputLoopMode
+        weak var outgoingCanvas: MetalInkCanvasUIView?
+    }
 
     private var whisperDismissTask: Task<Void, Never>?
     private var pendingSaveTask: Task<Void, Never>?
     private var hasPendingPageSave: Bool = false
+    private var firstDirtySaveUptime: TimeInterval? = nil
+    private let lifecycleObserverBox = LifecycleObserverBox()
     private let benchmarkRunner = InkBenchmarkRunner()
     private var didTriggerLaunchBenchmark: Bool = false
+    @ObservationIgnored private(set) var activePencilLatencyRecorder: PencilLatencyRecorder? = nil
+    @ObservationIgnored private(set) weak var pencilLatencyRecorderCanvasView: MetalInkCanvasUIView? = nil
+    @ObservationIgnored private var pendingPencilLatencyStart: PendingPencilLatencyStart? = nil
+    @ObservationIgnored private weak var tornDownSwappedCanvas: MetalInkCanvasUIView? = nil
+    @ObservationIgnored private var pencilLatencyFinalizeTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var activeCanvasHostToken: UUID? = nil
+    private static let inputLoopModeDefaultsKey = "notator.diagnostics.inputLoopMode"
+
+    var canvasInputLoopIdentity: CanvasInputLoopIdentity {
+        CanvasInputLoopIdentity(mode: inputLoopMode, generation: inputLoopCanvasGeneration)
+    }
+
+    var hasPendingPencilLatencyStart: Bool {
+        pendingPencilLatencyStart != nil
+    }
 
     public var activePage: PageSummary? {
         guard let nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else {
@@ -114,25 +195,137 @@ public final class NotatorStore {
         return nb.pages[activePageIndex]
     }
 
-    public init(bridge: NotatorBridge = NotatorBridge()) {
+    public init(bridge: NotatorBridge = NotatorBridge(), defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.bridge = bridge
         self.renderer = MetalInkRenderer()
-        if let rawMode = UserDefaults.standard.string(forKey: Self.preferredFitModeDefaultsKey),
+        if let data = defaults.data(forKey: Self.toolsKey),
+           let settings = try? PropertyListDecoder().decode(ToolSettings.self, from: data) {
+            toolSettings = settings
+            previousTool = settings.activeTool == .eraser ? settings.previousDrawingTool : .eraser
+        }
+        if let value = defaults.string(forKey: Self.dockKey), let edge = DockEdge(rawValue: value) {
+            dockEdge = edge
+        }
+        if let rawMode = defaults.string(forKey: Self.preferredFitModeDefaultsKey),
            let savedMode = PreferredFitMode(rawValue: rawMode) {
             self.preferredFitMode = savedMode
         }
+        if let overrideMode = CanvasInputLoopMode.launchOverride {
+            self.inputLoopMode = Self.resolveInputLoopMode(overrideMode)
+        } else if let rawInputMode = defaults.string(forKey: Self.inputLoopModeDefaultsKey),
+                  let savedInputMode = CanvasInputLoopMode(rawValue: rawInputMode) {
+            self.inputLoopMode = Self.resolveInputLoopMode(savedInputMode)
+        }
+        registerLifecycleSaveObservers()
         reloadLibrary()
 
         // Open the most recent notebook on cold launch, or create a clean first note
-        if let first = notebooks.first {
+        let lastID = defaults.string(forKey: Self.notebookKey)
+        if let first = notebooks.first(where: { $0.id == lastID }) ?? notebooks.first {
             openNotebook(id: first.id)
         } else {
             createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
         }
     }
 
+    func registerCanvasHost(_ token: UUID) {
+        activeCanvasHostToken = token
+    }
+
+    func unregisterCanvasHost(_ token: UUID) {
+        guard activeCanvasHostToken == token else { return }
+        activeCanvasHostToken = nil
+        cancelPencilLatencyRecording()
+        if let currentCanvas = canvasView, currentCanvas.isSwappedOnInputModeChange, currentCanvas.window == nil {
+            canvasView = nil
+        }
+    }
+
     func attachCanvasView(_ view: MetalInkCanvasUIView) {
+        // Guard against stale swapped canvas callbacks whose mode no longer matches or whose loop was torn down.
+        if view.isSwappedOnInputModeChange && view.inputLoopMode != inputLoopMode {
+            return
+        }
+        if tornDownSwappedCanvas === view {
+            return
+        }
+        if let pending = pendingPencilLatencyStart, pending.outgoingCanvas === view {
+            return
+        }
+
         self.canvasView = view
+        tornDownSwappedCanvas = nil
+        if !view.isSwappedOnInputModeChange {
+            view.setInputLoopMode(inputLoopMode)
+        }
+
+        if let pending = pendingPencilLatencyStart {
+            pendingPencilLatencyStart = nil
+            guard pending.requestedMode == inputLoopMode,
+                  view.inputLoopMode == pending.requestedMode,
+                  activePage != nil,
+                  !isBenchmarkRunning,
+                  !isPencilLatencyRecording,
+                  !isPencilLatencyFinalizing
+            else { return }
+            beginPencilLatencyRecording(on: view, requestedMode: pending.requestedMode)
+            return
+        }
+
+        if isPencilLatencyRecording, let activePencilLatencyRecorder {
+            guard view.inputLoopMode == activePencilLatencyRecorder.requestedInputMode else {
+                cancelPencilLatencyRecording()
+                return
+            }
+            if let boundCanvas = pencilLatencyRecorderCanvasView, boundCanvas !== view {
+                boundCanvas.attachPencilLatencyRecorder(nil)
+            }
+            pencilLatencyRecorderCanvasView = view
+            view.attachPencilLatencyRecorder(activePencilLatencyRecorder)
+        }
+    }
+
+    func attachWritingStripView(_ view: WritingStripCanvasUIView) {
+        self.writingStripView = view
+    }
+
+    func detachWritingStripView(_ view: WritingStripCanvasUIView) {
+        if self.writingStripView === view {
+            self.writingStripView = nil
+        }
+        isWritingStripStrokeActive = false
+        canvasView?.updateWritingStripTargetRect(nil, pageId: nil)
+    }
+
+    var isMainCanvasStrokeActive: Bool {
+        canvasView?.isPrimaryStrokeActive ?? false
+    }
+
+    private func persistToolSettings() {
+        settingsWrite = nil
+        guard !isBenchmarkRunning, let data = try? PropertyListEncoder().encode(toolSettings) else { return }
+        defaults.set(data, forKey: Self.toolsKey)
+    }
+
+    func position(for notebookID: String) -> NotebookPosition? {
+        guard let data = defaults.data(forKey: Self.positionKey(notebookID)) else { return nil }
+        return try? PropertyListDecoder().decode(NotebookPosition.self, from: data)
+    }
+
+    func rememberCanvasPosition() {
+        guard !isBenchmarkRunning, let notebookID = activeNotebook?.id,
+              let position = canvasView?.position(in: notebookID), position.pageID == activePage?.id,
+              let data = try? PropertyListEncoder().encode(position) else { return }
+        defaults.set(data, forKey: Self.positionKey(notebookID))
+    }
+
+    func saveWorkspacePreferences() {
+        rememberCanvasPosition()
+        if settingsWrite != nil {
+            settingsWrite?.cancel()
+            persistToolSettings()
+        }
     }
 
     // MARK: - Library Operations
@@ -217,17 +410,21 @@ public final class NotatorStore {
     }
 
     public func openNotebook(id: String) {
+        writingStripView?.cancelActiveStrokeIfNeeded()
+        rememberCanvasPosition()
         flushPendingPageSave(force: true)
         guard let detail = bridge.getNotebookDetail(id: id) else { return }
+        let lastPageID = position(for: id)?.pageID
         activeNotebook = detail
-        activePageIndex = 0
+        activePageIndex = detail.pages.firstIndex { $0.id == lastPageID } ?? 0
+        if !isBenchmarkRunning { defaults.set(id, forKey: Self.notebookKey) }
         activePopover = .none
         isSqueezePaletteVisible = false
         lassoSelectedCount = 0
         lassoSelectionScreenRect = nil
 
-        if let firstPage = detail.pages.first {
-            _ = bridge.openPage(id: firstPage.id)
+        if let page = activePage {
+            _ = bridge.openPage(id: page.id)
             syncBrush()
             refreshUndoRedoState()
             canvasRevision &+= 1
@@ -235,11 +432,16 @@ public final class NotatorStore {
     }
 
     public func closeActiveNotebookToLibrary() {
+        writingStripView?.cancelActiveStrokeIfNeeded()
+        cancelPencilLatencyRecording()
+        rememberCanvasPosition()
         flushPendingPageSave(force: true)
         markThumbnailsDirty(pageId: activePage?.id)
         activeNotebook = nil
         activePopover = .none
         isSqueezePaletteVisible = false
+        isWritingStripVisible = false
+        canvasView?.updateWritingStripTargetRect(nil, pageId: nil)
         reloadLibrary()
     }
 
@@ -279,8 +481,16 @@ public final class NotatorStore {
     }
 
     public func deleteNotebook(id: String) {
+        if activeNotebook?.id == id {
+            writingStripView?.cancelActiveStrokeIfNeeded()
+        }
         if bridge.deleteNotebook(id: id) {
+            defaults.removeObject(forKey: Self.positionKey(id))
             if activeNotebook?.id == id {
+                cancelPencilLatencyRecording()
+                isWritingStripVisible = false
+                isWritingStripStrokeActive = false
+                canvasView?.updateWritingStripTargetRect(nil, pageId: nil)
                 activeNotebook = nil
             }
             reloadLibrary()
@@ -334,7 +544,7 @@ public final class NotatorStore {
         guard let nb = activeNotebook, nb.pages.indices.contains(index), index != activePageIndex else {
             return
         }
-        flushPendingPageSave(force: false)
+        enqueuePendingPageSave()
         activePageIndex = index
         let page = nb.pages[index]
         _ = bridge.openPage(id: page.id)
@@ -353,7 +563,8 @@ public final class NotatorStore {
             return
         }
         if index != activePageIndex {
-            flushPendingPageSave(force: true)
+            writingStripView?.cancelActiveStrokeIfNeeded()
+            enqueuePendingPageSave()
             activePageIndex = index
             let page = nb.pages[index]
             _ = bridge.openPage(id: page.id)
@@ -388,7 +599,8 @@ public final class NotatorStore {
             heightPt: resolvedHeight
         ) != nil else { return }
 
-        flushPendingPageSave(force: true)
+        writingStripView?.cancelActiveStrokeIfNeeded()
+        enqueuePendingPageSave()
         pullToAddProgress = 0
         isPullToAddArmed = false
 
@@ -438,7 +650,8 @@ public final class NotatorStore {
             widthPt: resolvedWidth,
             heightPt: resolvedHeight
         ) != nil else { return }
-        flushPendingPageSave(force: true)
+        writingStripView?.cancelActiveStrokeIfNeeded()
+        enqueuePendingPageSave()
         if let refreshed = bridge.getNotebookDetail(id: nb.id) {
             activeNotebook = refreshed
             let nextIndex = max(0, refreshed.pages.count - 1)
@@ -470,6 +683,7 @@ public final class NotatorStore {
         activeNotebook = nb
         syncBrush()
         canvasView?.invalidateAllTiles(pageId: current.id)
+        writingStripView?.requestRedraw()
         markThumbnailsDirty(pageId: current.id)
         reloadLibrary()
     }
@@ -478,6 +692,7 @@ public final class NotatorStore {
         let dirty = bridge.clearPage()
         flushPendingPageSave(force: true)
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        writingStripView?.requestRedraw()
         markThumbnailsDirty(pageId: activePage?.id)
         refreshUndoRedoState()
     }
@@ -493,6 +708,7 @@ public final class NotatorStore {
             let info = try PDFDocumentStore.shared.importPDF(from: url)
             guard let firstSize = info.pageSizes.first else {
                 PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                renderer?.tileCache.invalidatePDFAsset(info.assetId)
                 pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
                 showWhisper("PDF import failed")
                 return
@@ -514,6 +730,7 @@ public final class NotatorStore {
             ),
             let firstPageId = bridge.getNotebookDetail(id: newId)?.pages.first?.id else {
                 PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                renderer?.tileCache.invalidatePDFAsset(info.assetId)
                 pdfImportError = bridge.lastError() ?? "Could not create notebook for PDF."
                 showWhisper("PDF import failed")
                 return
@@ -559,6 +776,7 @@ public final class NotatorStore {
             let info = try PDFDocumentStore.shared.importPDF(from: url)
             guard !info.pageSizes.isEmpty else {
                 PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                renderer?.tileCache.invalidatePDFAsset(info.assetId)
                 pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
                 showWhisper("PDF import failed")
                 return
@@ -708,6 +926,134 @@ public final class NotatorStore {
         canvasView?.updateRulerVisibility(toolSettings.isRulerVisible)
     }
 
+    // MARK: - Magnified Handwriting Strip
+
+    public func setWritingStripVisible(_ visible: Bool) {
+        guard isWritingStripVisible != visible else { return }
+        if !visible {
+            writingStripView?.cancelActiveStrokeIfNeeded()
+            isWritingStripStrokeActive = false
+            canvasView?.updateWritingStripTargetRect(nil, pageId: nil)
+        }
+        isWritingStripVisible = visible
+    }
+
+    public func toggleWritingStrip() {
+        setWritingStripVisible(!isWritingStripVisible)
+    }
+
+    public func setWritingStripAutoAdvance(_ enabled: Bool) {
+        guard writingStripAutoAdvance != enabled else { return }
+        writingStripAutoAdvance = enabled
+    }
+
+    public func cycleWritingStripZoom() {
+        writingStripZoom = WritingStripState.nextPresetZoom(after: writingStripZoom)
+    }
+
+    func updateWritingStripZoomFromPinch(_ zoom: CGFloat) {
+        let clamped = WritingStripState.clampedZoom(zoom)
+        if abs(writingStripZoom - clamped) > 0.01 {
+            writingStripZoom = clamped
+        }
+    }
+
+    public func writingStripStepBackward() {
+        writingStripView?.stepHorizontal(direction: -1)
+    }
+
+    public func writingStripStepForward() {
+        writingStripView?.stepHorizontal(direction: 1)
+    }
+
+    public func writingStripReturnToNextLine() {
+        writingStripView?.returnToNextLine()
+    }
+
+    func savedWritingStripOrigin(for pageId: String) -> CGPoint? {
+        writingStripOriginByPageId[pageId]
+    }
+
+    func saveWritingStripOrigin(_ origin: CGPoint, for pageId: String) {
+        writingStripOriginByPageId[pageId] = origin
+    }
+
+    func notifyWritingStripTargetRectChanged(
+        _ pageRect: CGRect?,
+        pageId: String?,
+        ensureVisibleOnMainCanvas: Bool = false
+    ) {
+        canvasView?.updateWritingStripTargetRect(pageRect, pageId: pageId)
+        if ensureVisibleOnMainCanvas, let pageRect {
+            canvasView?.ensureActivePageRectVisible(pageRect, animated: true)
+        }
+    }
+
+    func applyWritingStripTargetDragDelta(_ deltaPage: CGPoint, finished: Bool) {
+        writingStripView?.applyExternalPageDelta(deltaPage, finished: finished)
+    }
+
+    func notifyWritingStripContentChanged() {
+        writingStripView?.requestRedraw()
+    }
+
+    func writingStripHoverLocation(in targetView: UIView) -> CGPoint? {
+        writingStripView?.activeHoverLocation(in: targetView)
+    }
+
+    public func clearLassoSelection() {
+        bridge.lassoClear()
+        lassoSelectedCount = 0
+        lassoSelectionScreenRect = nil
+        canvasView?.requestRedraw()
+        writingStripView?.requestRedraw()
+    }
+
+    func handleWritingStripStrokeBegan() {
+        isWritingStripStrokeActive = true
+        canvasView?.setStrokeActive(true)
+        canvasView?.requestRedraw()
+    }
+
+    func handleWritingStripStrokeMoved() {
+        canvasView?.requestRedraw()
+    }
+
+    func handleWritingStripLiveCommittedUpdate(dirtyRect: NotatorRect, pageId: String) {
+        canvasView?.invalidateDirtyRect(dirtyRect, pageId: pageId)
+    }
+
+    func handleWritingStripEstimatedUpdate(dirtyRect: NotatorRect, committedChanged: Bool) {
+        if committedChanged {
+            canvasView?.handleCommittedDirtyRect(dirtyRect, deferIfStrokeActive: true)
+        } else {
+            canvasView?.requestRedraw()
+        }
+    }
+
+    func handleWritingStripStrokeEnded(dirtyRect: NotatorRect, committedChanged: Bool, pageId: String) {
+        isWritingStripStrokeActive = false
+        canvasView?.setStrokeActive(false)
+        if committedChanged {
+            canvasView?.invalidateDirtyRect(dirtyRect, pageId: pageId)
+            scheduleDebouncedPageSave()
+        } else {
+            canvasView?.requestRedraw()
+            resumePendingPageSaveIfNeeded()
+        }
+        refreshUndoRedoState()
+        if toolSettings.activeTool == .lasso {
+            canvasView?.refreshLassoBoundsOverlay()
+        }
+    }
+
+    func handleWritingStripStrokeCancelled(dirtyRect: NotatorRect, pageId: String) {
+        isWritingStripStrokeActive = false
+        canvasView?.setStrokeActive(false)
+        canvasView?.invalidateDirtyRect(dirtyRect, pageId: pageId)
+        resumePendingPageSaveIfNeeded()
+    }
+
     public func applyPenPreset(at index: Int) {
         guard toolSettings.penPresets.indices.contains(index) else { return }
         if toolSettings.activeTool == .lasso {
@@ -741,6 +1087,7 @@ public final class NotatorStore {
             canvasView?.refreshLassoBoundsOverlay()
         }
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
             showWhisper("Undo")
@@ -757,6 +1104,7 @@ public final class NotatorStore {
             canvasView?.refreshLassoBoundsOverlay()
         }
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
             showWhisper("Redo")
@@ -770,6 +1118,7 @@ public final class NotatorStore {
         lassoSelectionScreenRect = nil
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         canvasView?.refreshLassoBoundsOverlay()
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
     }
 
@@ -781,6 +1130,7 @@ public final class NotatorStore {
         let dirty = bridge.lassoRecolor(r: rgba.x, g: rgba.y, b: rgba.z, a: -1.0)
         scheduleDebouncedPageSave()
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
     }
 
@@ -797,6 +1147,7 @@ public final class NotatorStore {
         lassoSelectedCount = bridge.lassoSelectedCount()
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         canvasView?.refreshLassoBoundsOverlay()
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
     }
 
@@ -818,34 +1169,119 @@ public final class NotatorStore {
         lassoSelectedCount = bridge.lassoSelectedCount()
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         canvasView?.refreshLassoBoundsOverlay()
+        writingStripView?.requestRedraw()
         refreshUndoRedoState()
     }
 
-    // MARK: - Debounced Main-Actor SQLite Persistence (Zero Between-Word Stalls)
+    // MARK: - Ordered Background Autosave & Flush Barriers
 
-    /// Debounces SQLite WAL flash I/O by 350ms after pen lift; cancelled immediately when the next stroke starts.
-    public func scheduleDebouncedPageSave() {
-        hasPendingPageSave = true
-        pendingSaveTask?.cancel()
-        pendingSaveTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard let self, !Task.isCancelled, self.hasPendingPageSave else { return }
-            self.hasPendingPageSave = false
-            _ = self.bridge.saveActivePage()
+    private static let autosaveDebounceNanoseconds: UInt64 = 150_000_000 // 150ms coalescing window
+    private static let autosaveMaxWaitSeconds: TimeInterval = 0.75
+
+    private func registerLifecycleSaveObservers() {
+        let center = NotificationCenter.default
+        let lifecycleNotifications: [Notification.Name] = [
+            UIApplication.didEnterBackgroundNotification,
+            UIApplication.willTerminateNotification,
+        ]
+        for name in lifecycleNotifications {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.saveWorkspacePreferences()
+                    self?.flushPendingPageSave(force: true)
+                }
+            }
+            lifecycleObserverBox.add(token)
         }
     }
 
+    /// Schedules a non-blocking snapshot handoff to the Rust background SQLite writer.
+    /// Coalesces rapid pen lifts over a 150ms window with a 750ms max-wait bound so continuous
+    /// writing stays durable without encoding or SQLite I/O on `@MainActor`.
+    public func scheduleDebouncedPageSave() {
+        let now = ProcessInfo.processInfo.systemUptime
+        hasPendingPageSave = true
+        if firstDirtySaveUptime == nil {
+            firstDirtySaveUptime = now
+        }
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+
+        if let first = firstDirtySaveUptime, now - first >= Self.autosaveMaxWaitSeconds {
+            enqueueActivePageSaveNow()
+            return
+        }
+
+        let debounceMs = Int64(Self.autosaveDebounceNanoseconds / 1_000_000)
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(debounceMs))
+            guard let self, !Task.isCancelled, self.hasPendingPageSave else { return }
+            self.enqueueActivePageSaveNow()
+        }
+    }
+
+    /// Cancels the pending debounce timer when a new stroke begins, preserving dirty/max-wait state.
     public func cancelPendingPageSave() {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
     }
 
+    /// Re-arms the debounced save timer if an earlier stroke left unsaved work and a subsequent
+    /// gesture ended without mutating the page (e.g., cancelled stroke or empty eraser swipe).
+    public func resumePendingPageSaveIfNeeded() {
+        guard hasPendingPageSave, pendingSaveTask == nil else { return }
+        scheduleDebouncedPageSave()
+    }
+
+    /// Hands off the active page snapshot immediately to the background writer without blocking.
+    public func enqueuePendingPageSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard hasPendingPageSave else { return }
+        enqueueActivePageSaveNow()
+    }
+
+    /// Durable flush barrier: enqueues any dirty pages and blocks until all queued and in-flight
+    /// background SQLite writes commit (used for export, close, clear, backgrounding, and exit).
     public func flushPendingPageSave(force: Bool = false) {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
-        guard force || hasPendingPageSave else { return }
+        firstDirtySaveUptime = nil
+        guard force || hasPendingPageSave || bridge.hasPendingSaves() else { return }
         hasPendingPageSave = false
-        _ = bridge.saveActivePage()
+        let ok = bridge.flushSaves()
+        if ok {
+            lastPageSaveCompletedTime = CACurrentMediaTime()
+            if lastSaveError != nil {
+                lastSaveError = nil
+            }
+        } else {
+            let err = bridge.lastSaveError() ?? bridge.lastError() ?? "Unknown autosave error"
+            lastSaveError = err
+            Self.logger.error("Durable page save flush failed: \(err, privacy: .public)")
+            showWhisper("Save failed")
+        }
+    }
+
+    private func enqueueActivePageSaveNow() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        hasPendingPageSave = false
+        firstDirtySaveUptime = nil
+        let ok = bridge.enqueueActivePageSave()
+        if ok {
+            lastPageSaveCompletedTime = CACurrentMediaTime()
+        }
+        if let err = bridge.lastSaveError() {
+            lastSaveError = err
+            Self.logger.error("Background page autosave failed: \(err, privacy: .public)")
+        } else if !ok, activePage != nil {
+            let err = bridge.lastError() ?? "Failed to enqueue page autosave"
+            lastSaveError = err
+            Self.logger.error("Failed to enqueue page autosave: \(err, privacy: .public)")
+        } else if lastSaveError != nil {
+            lastSaveError = nil
+        }
     }
 
     public func refreshUndoRedoState() {
@@ -915,11 +1351,16 @@ public final class NotatorStore {
         }
     }
 
+    func togglePencilPopover(_ popover: ActiveCanvasPopover) {
+        isSqueezePaletteVisible = false
+        activePopover = activePopover == popover ? .none : popover
+    }
+
     public func setPreferredFitMode(_ mode: PreferredFitMode) {
         if preferredFitMode != mode {
             preferredFitMode = mode
         }
-        UserDefaults.standard.set(mode.rawValue, forKey: Self.preferredFitModeDefaultsKey)
+        defaults.set(mode.rawValue, forKey: Self.preferredFitModeDefaultsKey)
     }
 
     public func resetZoom(animated: Bool = true) {
@@ -932,10 +1373,185 @@ public final class NotatorStore {
         canvasView?.fitToWidth(animated: animated)
     }
 
-    // MARK: - 120Hz On-Device Ink Benchmark Harness
+    // MARK: - 120Hz On-Device Ink Benchmark Harness & Opt-In Pencil Latency Diagnostics
+
+    public var activeFrameLoopLabel: String {
+        if let canvasView,
+           canvasView.inputLoopMode == inputLoopMode,
+           tornDownSwappedCanvas !== canvasView {
+            return canvasView.activeFrameLoopLabel
+        }
+        return inputLoopMode.displayName
+    }
+
+    private static func resolveInputLoopMode(_ mode: CanvasInputLoopMode) -> CanvasInputLoopMode {
+        (mode == .uiUpdateLinkLowLatency && !CanvasInputLoopMode.isUIUpdateLinkSupportedByOS)
+            ? .metalDisplayLink
+            : mode
+    }
+
+    public func setInputLoopMode(_ mode: CanvasInputLoopMode) {
+        guard !isPencilLatencyRecording, !isPencilLatencyFinalizing, !isBenchmarkRunning else { return }
+        pendingPencilLatencyStart = nil
+        applyInputLoopMode(Self.resolveInputLoopMode(mode))
+    }
+
+    /// Switches input loop mode and starts Pencil latency recording on the matching canvas.
+    /// When SwiftUI swaps the canvas (`isSwappedOnInputModeChange == true`), recording defers
+    /// until the newly created canvas for the requested mode attaches so the recorder binds to
+    /// the new canvas and captures its fresh `activeFrameLoopLabel`.
+    public func switchInputLoopModeAndStartPencilLatencyRecording(to mode: CanvasInputLoopMode) {
+        guard !isBenchmarkRunning, !isPencilLatencyRecording, !isPencilLatencyFinalizing else { return }
+        let resolved = Self.resolveInputLoopMode(mode)
+
+        activePopover = .none
+        isSqueezePaletteVisible = false
+        latestPencilLatencyReport = nil
+
+        guard activePage != nil, let currentCanvas = canvasView else {
+            pendingPencilLatencyStart = nil
+            applyInputLoopMode(resolved)
+            return
+        }
+
+        let modeWillChange = inputLoopMode != resolved
+        let currentCanvasIsPendingSwap = currentCanvas.isSwappedOnInputModeChange &&
+            (modeWillChange ||
+             currentCanvas.inputLoopMode != resolved ||
+             tornDownSwappedCanvas === currentCanvas)
+
+        if modeWillChange {
+            applyInputLoopMode(resolved)
+        } else {
+            defaults.set(resolved.rawValue, forKey: Self.inputLoopModeDefaultsKey)
+            if !currentCanvas.isSwappedOnInputModeChange && currentCanvas.inputLoopMode != resolved {
+                currentCanvas.setInputLoopMode(resolved)
+            }
+        }
+
+        if currentCanvasIsPendingSwap {
+            pendingPencilLatencyStart = PendingPencilLatencyStart(
+                requestedMode: resolved,
+                outgoingCanvas: currentCanvas
+            )
+            return
+        }
+
+        pendingPencilLatencyStart = nil
+        beginPencilLatencyRecording(on: currentCanvas, requestedMode: resolved)
+    }
+
+    public func startPencilLatencyRecording() {
+        guard !isBenchmarkRunning, !isPencilLatencyRecording, !isPencilLatencyFinalizing,
+              activePage != nil, let canvasView else { return }
+        activePopover = .none
+        isSqueezePaletteVisible = false
+        latestPencilLatencyReport = nil
+
+        if canvasView.isSwappedOnInputModeChange &&
+            (canvasView.inputLoopMode != inputLoopMode || tornDownSwappedCanvas === canvasView) {
+            pendingPencilLatencyStart = PendingPencilLatencyStart(
+                requestedMode: inputLoopMode,
+                outgoingCanvas: canvasView
+            )
+            return
+        }
+
+        pendingPencilLatencyStart = nil
+        beginPencilLatencyRecording(on: canvasView, requestedMode: inputLoopMode)
+    }
+
+    public func stopPencilLatencyRecording() {
+        guard isPencilLatencyRecording, let recorder = activePencilLatencyRecorder else { return }
+        isPencilLatencyRecording = false
+        isPencilLatencyFinalizing = true
+        // Stop accepting new frames immediately while keeping `onFramePresented` wired for in-flight drawables.
+        detachPencilLatencyRecorderFromCanvas()
+        renderer?.onFramePresented = recorder.makePresentedCallback
+
+        pencilLatencyFinalizeTask?.cancel()
+        pencilLatencyFinalizeTask = Task { @MainActor [weak self] in
+            // Allow final in-flight drawable presentation callbacks to settle before finalizing.
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self,
+                  !Task.isCancelled,
+                  self.isPencilLatencyFinalizing,
+                  self.activePencilLatencyRecorder === recorder
+            else { return }
+            let report = recorder.finalize()
+            if !self.isBenchmarkRunning {
+                self.renderer?.onFramePresented = nil
+            }
+            self.activePencilLatencyRecorder = nil
+            self.pencilLatencyFinalizeTask = nil
+            self.isPencilLatencyFinalizing = false
+            self.latestPencilLatencyReport = report
+        }
+    }
+
+    public func cancelPencilLatencyRecording() {
+        let hadPending = pendingPencilLatencyStart != nil
+        pendingPencilLatencyStart = nil
+        pencilLatencyFinalizeTask?.cancel()
+        pencilLatencyFinalizeTask = nil
+        guard hadPending || isPencilLatencyRecording || isPencilLatencyFinalizing || activePencilLatencyRecorder != nil else {
+            return
+        }
+        isPencilLatencyRecording = false
+        isPencilLatencyFinalizing = false
+        activePencilLatencyRecorder = nil
+        detachPencilLatencyRecorderFromCanvas()
+        if !isBenchmarkRunning {
+            renderer?.onFramePresented = nil
+        }
+    }
+
+    private func applyInputLoopMode(_ resolved: CanvasInputLoopMode) {
+        let changed = inputLoopMode != resolved
+        if changed {
+            rememberCanvasPosition()
+            if let currentCanvas = canvasView, currentCanvas.isSwappedOnInputModeChange {
+                tornDownSwappedCanvas = currentCanvas
+                currentCanvas.tearDownInputLoops()
+            }
+            inputLoopMode = resolved
+            inputLoopCanvasGeneration &+= 1
+        }
+        defaults.set(resolved.rawValue, forKey: Self.inputLoopModeDefaultsKey)
+        if canvasView?.isSwappedOnInputModeChange != true {
+            canvasView?.setInputLoopMode(resolved)
+        }
+    }
+
+    private func beginPencilLatencyRecording(
+        on targetCanvas: MetalInkCanvasUIView,
+        requestedMode: CanvasInputLoopMode
+    ) {
+        let recorder = PencilLatencyRecorder(
+            requestedInputMode: requestedMode,
+            activeFrameLoopLabel: targetCanvas.activeFrameLoopLabel
+        )
+        activePencilLatencyRecorder = recorder
+        pencilLatencyRecorderCanvasView = targetCanvas
+        targetCanvas.attachPencilLatencyRecorder(recorder)
+        isPencilLatencyRecording = true
+    }
+
+    private func detachPencilLatencyRecorderFromCanvas() {
+        let boundCanvas = pencilLatencyRecorderCanvasView
+        pencilLatencyRecorderCanvasView = nil
+        boundCanvas?.attachPencilLatencyRecorder(nil)
+        if let currentCanvas = canvasView, currentCanvas !== boundCanvas {
+            currentCanvas.attachPencilLatencyRecorder(nil)
+        }
+    }
 
     public func startBenchmark(iterations: Int = 5) {
         guard !isBenchmarkRunning, let canvasView else { return }
+        if hasPendingPencilLatencyStart || isPencilLatencyRecording || isPencilLatencyFinalizing {
+            cancelPencilLatencyRecording()
+        }
+        saveWorkspacePreferences()
         isBenchmarkRunning = true
         benchmarkProgressText = "Preparing 200-stroke page…"
         benchmarkRunner.start(
@@ -996,11 +1612,10 @@ public final class NotatorStore {
     public func showWhisper(_ text: String) {
         whisperDismissTask?.cancel()
         whisperToastText = text
-        whisperDismissTask = Task {
+        whisperDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
-            if !Task.isCancelled {
-                self.whisperToastText = nil
-            }
+            guard let self, !Task.isCancelled else { return }
+            self.whisperToastText = nil
         }
     }
 }

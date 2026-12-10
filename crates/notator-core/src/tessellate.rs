@@ -1,9 +1,9 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::spline::{
-    CLEAN_MIN_DIST_PT, SplineSample, dedup_control_points_incremental, make_initial_sample,
-    recompute_tangents_range, resample_catmull_rom, resample_catmull_rom_adaptive,
-    resample_segment_into,
+    CLEAN_MIN_DIST_PT, SplineSample, dedup_control_points_incremental, fold_stationary_point,
+    make_initial_sample, recompute_tangents_range, resample_catmull_rom,
+    resample_catmull_rom_adaptive, resample_segment_into,
 };
 use crate::types::{NotatorInkVertex, NotatorRect, NotatorToolKind, StrokePoint, StrokeStyle};
 
@@ -593,6 +593,11 @@ impl IncrementalTessellator {
         self.bounds
     }
 
+    #[inline]
+    pub fn is_single_point(&self) -> bool {
+        self.clean.len() <= 1
+    }
+
     pub fn tail_anchor(&self) -> Option<PredictedTailAnchor> {
         let last_clean = *self.clean.last()?;
         let last_sample = *self.samples.last()?;
@@ -623,6 +628,12 @@ impl IncrementalTessellator {
     /// Returns the tight dirty bounding box of the newly modified tail.
     pub fn append_points(&mut self, raw_points: &[StrokePoint], old_raw_len: usize) -> NotatorRect {
         let old_clean_len = self.clean.len();
+        let prev_first = if old_clean_len == 1 {
+            self.clean.first().copied()
+        } else {
+            None
+        };
+        let old_bounds = self.bounds;
         let added = dedup_control_points_incremental(
             raw_points,
             old_raw_len,
@@ -630,10 +641,14 @@ impl IncrementalTessellator {
             &mut self.clean_raw_indices,
         );
         if added == 0 {
+            if self.clean.len() == 1 && self.clean.first().copied() != prev_first {
+                let new_bounds = self.rebuild_from_segment(0, false);
+                return old_bounds.union(new_bounds);
+            }
             return NotatorRect::EMPTY;
         }
         if old_clean_len <= 1 {
-            return self.rebuild_from_segment(0, false);
+            return old_bounds.union(self.rebuild_from_segment(0, false));
         }
         // Only segment `old_clean_len - 2` had its Catmull-Rom `p3` phantom endpoint replaced.
         let rebuild_seg = old_clean_len - 2;
@@ -642,17 +657,41 @@ impl IncrementalTessellator {
 
     /// Incrementally re-tessellates after late Apple Pencil estimation patches mutated attributes
     /// (force, altitude, azimuth, roll) at `raw_points[min_raw_idx..]` without moving `(x, y)`.
-    pub fn rebuild_from_raw_index(&mut self, raw_points: &[StrokePoint], min_raw_idx: usize) {
-        if self.clean.is_empty() {
+    pub fn rebuild_from_raw_index(
+        &mut self,
+        raw_points: &[StrokePoint],
+        min_raw_idx: usize,
+    ) -> NotatorRect {
+        let old_bounds = self.bounds;
+        if self.clean.len() <= 1 {
             self.reset_and_rebuild(raw_points);
-            return;
+            return old_bounds.union(self.bounds);
+        }
+        // If the patch landed inside the initial stationary cluster before `clean[1]`,
+        // recompute `clean[0]` identically to `dedup_control_points_incremental`.
+        let first_moved_raw = self.clean_raw_indices[1].min(raw_points.len());
+        if min_raw_idx < first_moved_raw {
+            if let Some(&first) = raw_points.first() {
+                let mut anchor = first;
+                for &p in &raw_points[1..first_moved_raw] {
+                    fold_stationary_point(&mut anchor, p);
+                }
+                self.clean[0] = anchor;
+            }
+            for c_idx in 1..self.clean.len() {
+                let r_idx = self.clean_raw_indices[c_idx];
+                if r_idx < raw_points.len() {
+                    self.clean[c_idx] = raw_points[r_idx];
+                }
+            }
+            return old_bounds.union(self.rebuild_from_segment(0, false));
         }
         // Find the first deduplicated control point at or after `min_raw_idx`.
         let first_clean_idx = match self.clean_raw_indices.binary_search(&min_raw_idx) {
             Ok(i) | Err(i) => i,
         };
         if first_clean_idx >= self.clean.len() {
-            return;
+            return NotatorRect::EMPTY;
         }
         for c_idx in first_clean_idx..self.clean.len() {
             let r_idx = self.clean_raw_indices[c_idx];
@@ -660,13 +699,9 @@ impl IncrementalTessellator {
                 self.clean[c_idx] = raw_points[r_idx];
             }
         }
-        if self.clean.len() <= 1 {
-            self.rebuild_from_segment(0, false);
-            return;
-        }
         // Control point `c` affects segment `c - 1` (its end point) and segment `c` (its start point).
         let rebuild_seg = first_clean_idx.saturating_sub(1);
-        self.rebuild_from_segment(rebuild_seg, false);
+        self.rebuild_from_segment(rebuild_seg, false)
     }
 
     /// Re-tessellates segments `rebuild_seg .. clean.len()-1` in place (`O(tail)`).
@@ -1007,6 +1042,145 @@ pub fn tessellate_samples(
     TessellatedStroke { vertices, bounds }
 }
 
+/// Reusable scratch buffers for zero-allocation predicted tail tessellation at 120–240Hz.
+#[derive(Debug, Default)]
+pub(crate) struct PredictedTailScratch {
+    local_clean: Vec<StrokePoint>,
+    samples: Vec<SplineSample>,
+    ribs: Vec<RibProfile>,
+}
+
+impl PredictedTailScratch {
+    pub fn new() -> Self {
+        Self {
+            local_clean: Vec::with_capacity(16),
+            samples: Vec::with_capacity(64),
+            ribs: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn shrink_if_oversized(&mut self) {
+        self.local_clean.clear();
+        if self.local_clean.capacity() > 64 {
+            self.local_clean.shrink_to(64);
+        }
+        self.samples.clear();
+        if self.samples.capacity() > 256 {
+            self.samples.shrink_to(256);
+        }
+        self.ribs.clear();
+        if self.ribs.capacity() > 256 {
+            self.ribs.shrink_to(256);
+        }
+    }
+}
+
+/// Tessellates ephemeral predicted samples into `out_vertices` (reusing `scratch` and `out_vertices`
+/// capacities for zero steady-state allocations), anchored cleanly on an active stroke's exact last
+/// rib with zero overlapping triangles over `[n-2..n-1]` and zero start cap.
+pub(crate) fn tessellate_predicted_tail_into(
+    anchor: PredictedTailAnchor,
+    predicted: &[StrokePoint],
+    style: StrokeStyle,
+    scratch: &mut PredictedTailScratch,
+    out_vertices: &mut Vec<NotatorInkVertex>,
+) -> NotatorRect {
+    out_vertices.clear();
+    if predicted.is_empty() {
+        return NotatorRect::EMPTY;
+    }
+
+    scratch.local_clean.clear();
+    if let Some(prev) = anchor.prev_clean {
+        scratch.local_clean.push(prev);
+    }
+    let join_clean_idx = scratch.local_clean.len();
+    scratch.local_clean.push(anchor.last_clean);
+
+    let min_d2 = CLEAN_MIN_DIST_PT * CLEAN_MIN_DIST_PT;
+    for &p in predicted {
+        let prev = *scratch.local_clean.last().unwrap();
+        let dx = p.x - prev.x;
+        let dy = p.y - prev.y;
+        if dx * dx + dy * dy >= min_d2 {
+            scratch.local_clean.push(p);
+        }
+    }
+
+    if scratch.local_clean.len() <= join_clean_idx + 1 {
+        return NotatorRect::EMPTY;
+    }
+
+    scratch.samples.clear();
+    scratch.samples.push(anchor.last_sample);
+    let mut cumulative_len = anchor.last_sample.arc_len;
+    for seg_idx in join_clean_idx..scratch.local_clean.len() - 1 {
+        resample_segment_into(
+            &scratch.local_clean,
+            seg_idx,
+            None,
+            &mut scratch.samples,
+            &mut cumulative_len,
+        );
+    }
+
+    if scratch.samples.len() < 2 {
+        return NotatorRect::EMPTY;
+    }
+
+    // Preserve active tip tangent for C1 continuity; if active was a single dot, orient forward.
+    if anchor.single_point_active {
+        recompute_tangents_range(&mut scratch.samples, 0);
+    } else {
+        recompute_tangents_range(&mut scratch.samples, 1);
+    }
+
+    scratch.ribs.clear();
+    if anchor.single_point_active {
+        scratch
+            .ribs
+            .push(evaluate_rib(scratch.samples[0], style, 0.0, false));
+    } else {
+        // Exact bit-for-bit match with active stroke's last ribbon rib -> zero gap/kink/width jump.
+        scratch.ribs.push(anchor.last_rib);
+    }
+    for &s in &scratch.samples[1..] {
+        scratch.ribs.push(evaluate_rib(s, style, 0.0, false));
+    }
+
+    let mut bounds = NotatorRect::EMPTY;
+
+    // Emit ONLY forward continuation quads (no start cap, no overlap over [n-2..n-1]).
+    for i in 0..scratch.samples.len() - 1 {
+        emit_ribbon_quad(
+            out_vertices,
+            &mut bounds,
+            scratch.samples[i],
+            scratch.ribs[i],
+            scratch.samples[i + 1],
+            scratch.ribs[i + 1],
+            style.color,
+        );
+    }
+
+    if style.tool != NotatorToolKind::Highlighter {
+        let last_idx = scratch.samples.len() - 1;
+        emit_semicircle_cap(
+            out_vertices,
+            &mut bounds,
+            scratch.samples[last_idx],
+            scratch.ribs[last_idx],
+            style.color,
+            (
+                scratch.samples[last_idx].tangent_x,
+                scratch.samples[last_idx].tangent_y,
+            ),
+        );
+    }
+
+    bounds
+}
+
 /// Tessellates ephemeral predicted samples starting cleanly from an active stroke's exact last rib
 /// with zero overlapping triangles over `[n-2..n-1]` and zero start cap.
 pub(crate) fn tessellate_predicted_tail_from_anchor(
@@ -1014,97 +1188,10 @@ pub(crate) fn tessellate_predicted_tail_from_anchor(
     predicted: &[StrokePoint],
     style: StrokeStyle,
 ) -> TessellatedStroke {
-    if predicted.is_empty() {
-        return TessellatedStroke {
-            vertices: Vec::new(),
-            bounds: NotatorRect::EMPTY,
-        };
-    }
-
-    let mut local_clean = Vec::with_capacity(2 + predicted.len());
-    if let Some(prev) = anchor.prev_clean {
-        local_clean.push(prev);
-    }
-    let join_clean_idx = local_clean.len();
-    local_clean.push(anchor.last_clean);
-
-    let min_d2 = CLEAN_MIN_DIST_PT * CLEAN_MIN_DIST_PT;
-    for &p in predicted {
-        let prev = *local_clean.last().unwrap();
-        let dx = p.x - prev.x;
-        let dy = p.y - prev.y;
-        if dx * dx + dy * dy >= min_d2 {
-            local_clean.push(p);
-        }
-    }
-
-    if local_clean.len() <= join_clean_idx + 1 {
-        return TessellatedStroke {
-            vertices: Vec::new(),
-            bounds: NotatorRect::EMPTY,
-        };
-    }
-
-    let mut samples = Vec::with_capacity((local_clean.len() - join_clean_idx) * 3 + 2);
-    samples.push(anchor.last_sample);
-    let mut cumulative_len = anchor.last_sample.arc_len;
-    for seg_idx in join_clean_idx..local_clean.len() - 1 {
-        resample_segment_into(&local_clean, seg_idx, None, &mut samples, &mut cumulative_len);
-    }
-
-    if samples.len() < 2 {
-        return TessellatedStroke {
-            vertices: Vec::new(),
-            bounds: NotatorRect::EMPTY,
-        };
-    }
-
-    // Preserve active tip tangent for C1 continuity; if active was a single dot, orient forward.
-    if anchor.single_point_active {
-        recompute_tangents_range(&mut samples, 0);
-    } else {
-        recompute_tangents_range(&mut samples, 1);
-    }
-
-    let mut ribs = Vec::with_capacity(samples.len());
-    if anchor.single_point_active {
-        ribs.push(evaluate_rib(samples[0], style, 0.0, false));
-    } else {
-        // Exact bit-for-bit match with active stroke's last ribbon rib -> zero gap/kink/width jump.
-        ribs.push(anchor.last_rib);
-    }
-    for &s in &samples[1..] {
-        ribs.push(evaluate_rib(s, style, 0.0, false));
-    }
-
-    let mut vertices = Vec::with_capacity((samples.len() - 1) * 6 + 24);
-    let mut bounds = NotatorRect::EMPTY;
-
-    // Emit ONLY forward continuation quads (no start cap, no overlap over [n-2..n-1]).
-    for i in 0..samples.len() - 1 {
-        emit_ribbon_quad(
-            &mut vertices,
-            &mut bounds,
-            samples[i],
-            ribs[i],
-            samples[i + 1],
-            ribs[i + 1],
-            style.color,
-        );
-    }
-
-    if style.tool != NotatorToolKind::Highlighter {
-        let last_idx = samples.len() - 1;
-        emit_semicircle_cap(
-            &mut vertices,
-            &mut bounds,
-            samples[last_idx],
-            ribs[last_idx],
-            style.color,
-            (samples[last_idx].tangent_x, samples[last_idx].tangent_y),
-        );
-    }
-
+    let mut scratch = PredictedTailScratch::default();
+    let mut vertices = Vec::new();
+    let bounds =
+        tessellate_predicted_tail_into(anchor, predicted, style, &mut scratch, &mut vertices);
     TessellatedStroke { vertices, bounds }
 }
 
@@ -1478,5 +1565,166 @@ mod tests {
             "bottom spike beyond radius: max_y={}",
             committed.bounds.max_y
         );
+    }
+
+    #[test]
+    fn stationary_pressure_sensitive_dots_match_incremental_and_committed_rendering() {
+        let tools = [
+            NotatorToolKind::FountainPen,
+            NotatorToolKind::Ballpoint,
+            NotatorToolKind::Pencil,
+        ];
+
+        for tool in tools {
+            let style = StrokeStyle {
+                tool,
+                width_pt: 4.0,
+                color: [0.1, 0.1, 0.1, 1.0],
+                pressure_sensitivity: 1.0,
+                tilt_sensitivity: 0.8,
+            };
+
+            let light_only = vec![StrokePoint::from_input(NotatorInputSample {
+                x: 80.0,
+                y: 80.0,
+                timestamp: 0.0,
+                force: 0.15,
+                altitude: FRAC_PI_2,
+                estimation_id: 1,
+                ..Default::default()
+            })];
+            let light_tess = tessellate_stroke(&light_only, style, true);
+
+            // Multi-sample stationary dot (all within < CLEAN_MIN_DIST_PT): light -> heavy -> lift.
+            let p0 = light_only[0];
+            let p1 = StrokePoint::from_input(NotatorInputSample {
+                x: 80.1,
+                y: 80.05,
+                timestamp: 1.0 / 240.0,
+                force: 1.05,
+                altitude: FRAC_PI_2,
+                estimation_id: 2,
+                ..Default::default()
+            });
+            let p2 = StrokePoint::from_input(NotatorInputSample {
+                x: 80.1,
+                y: 80.05,
+                timestamp: 2.0 / 240.0,
+                force: 0.05,
+                altitude: FRAC_PI_2,
+                estimation_id: 3,
+                ..Default::default()
+            });
+
+            let mut raw = vec![p0];
+            let mut inc = IncrementalTessellator::new(style, p0);
+            let initial_width = inc.bounds().width();
+
+            raw.push(p1);
+            let dirty_heavy = inc.append_points(&raw, 1);
+            assert!(
+                !dirty_heavy.is_empty(),
+                "{tool:?}: pressure increase on stationary dot must emit dirty rect"
+            );
+            let heavy_width = inc.bounds().width();
+            assert!(
+                heavy_width > initial_width * 1.15,
+                "{tool:?}: heavy stationary dot ({heavy_width}) must be wider than light ({initial_width})"
+            );
+
+            // Lift-off low-force sample at same spot must not shrink peak dot.
+            raw.push(p2);
+            inc.append_points(&raw, 2);
+            assert!(
+                (inc.bounds().width() - heavy_width).abs() < 1e-4,
+                "{tool:?}: lift sample must not shrink stationary dot"
+            );
+
+            let full_active = tessellate_stroke(&raw, style, false);
+            assert_vertices_close(
+                inc.vertices(),
+                &full_active.vertices,
+                &format!("{tool:?} stationary dot active parity"),
+            );
+
+            // Late estimation patch on non-zero raw sample (idx 1) must update dot consistently.
+            raw[1].force = 0.45;
+            inc.rebuild_from_raw_index(&raw, 1);
+            let full_patched = tessellate_stroke(&raw, style, false);
+            assert_vertices_close(
+                inc.vertices(),
+                &full_patched.vertices,
+                &format!("{tool:?} stationary dot patch-down parity"),
+            );
+
+            raw[1].force = 1.25;
+            inc.rebuild_from_raw_index(&raw, 1);
+            let full_patched_up = tessellate_stroke(&raw, style, false);
+            assert_vertices_close(
+                inc.vertices(),
+                &full_patched_up.vertices,
+                &format!("{tool:?} stationary dot patch-up parity"),
+            );
+
+            let committed = inc.finalize_into_committed();
+            let full_committed = tessellate_stroke(&raw, style, true);
+            assert_vertices_close(
+                &committed.vertices,
+                &full_committed.vertices,
+                &format!("{tool:?} stationary dot committed parity"),
+            );
+            assert!(
+                committed.bounds.width() > light_tess.bounds.width() * 1.2,
+                "{tool:?}: committed heavy dot must stay wider than light dot"
+            );
+        }
+    }
+
+    #[test]
+    fn predicted_tail_into_reuses_scratch_and_matches_allocating_helper() {
+        let style = StrokeStyle {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 3.0,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.85,
+            tilt_sensitivity: 0.6,
+        };
+        let pts = sample_line(0.7, 0.9, 0.0);
+        let active_pts = &pts[..12];
+        let pred_pts = &pts[12..];
+
+        let mut inc = IncrementalTessellator::new(style, active_pts[0]);
+        inc.append_points(active_pts, 1);
+        let anchor = inc.tail_anchor().unwrap();
+
+        let expected = tessellate_predicted_tail_from_anchor(anchor, pred_pts, style);
+        let mut scratch = PredictedTailScratch::new();
+        let mut out_vertices = Vec::with_capacity(128);
+
+        let b0 =
+            tessellate_predicted_tail_into(anchor, pred_pts, style, &mut scratch, &mut out_vertices);
+        assert_eq!(out_vertices, expected.vertices);
+        assert_eq!(b0, expected.bounds);
+
+        let verts_ptr = out_vertices.as_ptr();
+        let clean_ptr = scratch.local_clean.as_ptr();
+        let samples_ptr = scratch.samples.as_ptr();
+        let ribs_ptr = scratch.ribs.as_ptr();
+
+        for _ in 0..8 {
+            let b = tessellate_predicted_tail_into(
+                anchor,
+                pred_pts,
+                style,
+                &mut scratch,
+                &mut out_vertices,
+            );
+            assert_eq!(out_vertices, expected.vertices);
+            assert_eq!(b, expected.bounds);
+            assert_eq!(out_vertices.as_ptr(), verts_ptr);
+            assert_eq!(scratch.local_clean.as_ptr(), clean_ptr);
+            assert_eq!(scratch.samples.as_ptr(), samples_ptr);
+            assert_eq!(scratch.ribs.as_ptr(), ribs_ptr);
+        }
     }
 }

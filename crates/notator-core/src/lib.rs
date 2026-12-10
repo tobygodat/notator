@@ -1,6 +1,7 @@
 //! Notator Core: ultra-low-latency Rust ink engine, shape/scribble geometry,
 //! compact binary stroke codec, SQLite WAL persistence, and panic-safe C ABI.
 
+pub mod autosave;
 pub mod codec;
 pub mod document;
 pub mod ffi;
