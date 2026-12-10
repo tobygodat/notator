@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::autosave::{BackgroundPageWriter, PageSaveJob};
 use crate::codec::{SnapshotStroke, StoredStroke, decode_page_strokes, encode_page_snapshot};
 use crate::filter::{
-    StrokeFilter, catch_up_endpoint_to_raw_tail, patch_estimated_point, smooth_committed_points,
+    StrokeFilter, catch_up_endpoint_to_raw_tail, corrected_dynamics, patch_estimated_point, smooth_committed_points,
     smooth_committed_points_against_anchor, smooth_trailing_window, trim_endpoint_hooks_detailed,
 };
 use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
@@ -1353,7 +1353,8 @@ impl NotatorEngine {
                     .enumerate()
                     .rev()
                 {
-                    if let Some(idx) = patch_estimated_point(&mut st.points, sample) {
+                    if let Some(idx) = st.points.iter().rposition(|p| p.estimation_id == sample.estimation_id) {
+                        st.points[idx] = corrected_dynamics(st.points[idx], sample);
                         committed_changed = true;
                         committed_patched_mask |= 1u8 << offset;
                         dirty = dirty.union(PageDocument::stroke_bounds_for_window(

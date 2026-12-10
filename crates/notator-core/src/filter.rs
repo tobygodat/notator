@@ -1150,6 +1150,18 @@ pub fn smooth_committed_points_against_anchor(
     changed
 }
 
+pub(crate) fn corrected_dynamics(point: StrokePoint, sample: NotatorInputSample) -> StrokePoint {
+    let incoming = StrokePoint::from_input(sample);
+    StrokePoint {
+        force: incoming.force,
+        altitude: incoming.altitude,
+        azimuth_x: incoming.azimuth_x,
+        azimuth_y: incoming.azimuth_y,
+        roll_angle: incoming.roll_angle,
+        ..point
+    }
+}
+
 /// Applies a late Apple Pencil estimation patch (`estimation_id`) to a point list in-place.
 /// Returns `(patched_index, abs_delta_force, abs_delta_altitude)` if found.
 pub fn patch_estimated_point_with_delta(
@@ -1162,15 +1174,11 @@ pub fn patch_estimated_point_with_delta(
     let idx = points
         .iter()
         .rposition(|p| p.estimation_id == sample.estimation_id)?;
-    let incoming = StrokePoint::from_input(sample);
-    let target = &mut points[idx];
-    let df = (incoming.force - target.force).abs();
-    let da = (incoming.altitude - target.altitude).abs();
-    target.force = incoming.force;
-    target.altitude = incoming.altitude;
-    target.azimuth_x = incoming.azimuth_x;
-    target.azimuth_y = incoming.azimuth_y;
-    target.roll_angle = incoming.roll_angle;
+    let old = points[idx];
+    let corrected = corrected_dynamics(old, sample);
+    let df = (corrected.force - old.force).abs();
+    let da = (corrected.altitude - old.altitude).abs();
+    points[idx] = corrected;
     Some((idx, df, da))
 }
 
