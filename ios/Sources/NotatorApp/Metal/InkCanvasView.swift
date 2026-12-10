@@ -1224,6 +1224,7 @@ final class MetalInkCanvasUIView: UIView {
         isStrokeActive = active
         if !active {
             flushPendingCommittedDirtyRect()
+            handleViewportGeometryChangedIfNeeded()
         }
     }
 
@@ -3764,10 +3765,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
-        defer {
-            handleViewportGeometryChangedIfNeeded()
-            recoverOutOfBoundsIfIdle()
-        }
+        defer { recoverOutOfBoundsIfIdle() }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
@@ -3779,6 +3777,7 @@ final class MetalInkCanvasUIView: UIView {
         lastReportedAutoFade = false
 
         if lassoDragMode != .none {
+            defer { handleViewportGeometryChangedIfNeeded() }
             lassoDragMode = .none
             activeRulerSnapEdge = .none
             let committed = bridge.lassoCommitTransform()
