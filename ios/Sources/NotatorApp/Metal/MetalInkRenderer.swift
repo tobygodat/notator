@@ -1295,18 +1295,18 @@ final class MetalInkRenderer {
 
     // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
 
-    /// Rect queries return complete strokes. Only triangles touching this cell contribute texels.
+    /// Bound the annotation geometry conservatively on the original tile's texel grid.
     private func annotationPixelBounds(_ vertices: UnsafeBufferPointer<NotatorInkVertex>, in cell: CGRect) -> CGRect? {
-        var covered = CGRect.null
-        for i in stride(from: 0, to: vertices.count - vertices.count % 3, by: 3) {
-            let a = vertices[i], b = vertices[i + 1], c = vertices[i + 2]
-            let x = min(a.x, b.x, c.x), y = min(a.y, b.y, c.y)
-            let triangle = CGRect(x: CGFloat(x), y: CGFloat(y),
-                                  width: CGFloat(max(a.x, b.x, c.x) - x),
-                                  height: CGFloat(max(a.y, b.y, c.y) - y))
-            covered = covered.union(triangle.intersection(cell))
-            if covered == cell { break }
+        guard vertices.count >= 3 else { return nil }
+        var lo = SIMD2<Float>(repeating: .infinity)
+        var hi = SIMD2<Float>(repeating: -.infinity)
+        for vertex in vertices {
+            let point = SIMD2(vertex.x, vertex.y)
+            lo = simd_min(lo, point)
+            hi = simd_max(hi, point)
         }
+        let covered = CGRect(x: CGFloat(lo.x), y: CGFloat(lo.y),
+                             width: CGFloat(hi.x - lo.x), height: CGFloat(hi.y - lo.y)).intersection(cell)
         guard !covered.isNull else { return nil }
         let density = CGFloat(TileCache.tilePixelSize) / cell.width
         let local = covered.offsetBy(dx: -cell.minX, dy: -cell.minY)
