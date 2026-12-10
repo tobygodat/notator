@@ -2660,7 +2660,28 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    private func shouldCancelNavigation(_ recognizer: UIGestureRecognizer) -> Bool {
+        recognizer.state == .cancelled || recognizer.state == .failed ||
+            (recognizer.state == .ended && (activeStylusTouch != nil || !rulerTouches.isEmpty))
+    }
+
+    private func settleCancelledNavigation() {
+        guard !isCameraMoving else { return }
+        finishCameraSettle()
+        handleViewportGeometryChangedIfNeeded()
+        recoverOutOfBoundsIfIdle()
+        requestRedraw()
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        if shouldCancelNavigation(recognizer) {
+            guard isPanning else { return }
+            isPanning = false
+            isPanFallbackPinching = false
+            resetPullToAddIndicator()
+            settleCancelledNavigation()
+            return
+        }
         // When finger drawing is toggled ON, require 2 fingers for panning so 1 finger can draw
         if toolSettings.drawWithFinger && recognizer.numberOfTouches < 2 && recognizer.state == .began {
             return
@@ -2831,7 +2852,7 @@ final class MetalInkCanvasUIView: UIView {
             }
             requestRedraw()
 
-        case .ended, .cancelled, .failed:
+        case .ended:
             defer { handleViewportGeometryChangedIfNeeded() }
             let wasFallbackPinching = isPanFallbackPinching
             isPanning = false
@@ -2902,6 +2923,12 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        if shouldCancelNavigation(recognizer) {
+            guard isPinching else { return }
+            isPinching = false
+            settleCancelledNavigation()
+            return
+        }
         guard activeStylusTouch?.type != .pencil, rulerTouches.isEmpty else { return }
         cancelDirectFingerStrokeIfActive()
 
@@ -2946,7 +2973,7 @@ final class MetalInkCanvasUIView: UIView {
 
             applyPinchUpdate(centroid: centroid, cumulativeScale: recognizer.scale, now: now)
 
-        case .ended, .cancelled, .failed:
+        case .ended:
             guard isPinching else { return }
             isPinching = false
             let continuingPan = isPanning && panGesture.numberOfTouches == 1 && !toolSettings.drawWithFinger
