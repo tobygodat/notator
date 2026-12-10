@@ -1060,6 +1060,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard store?.isBenchmarkRunning != true else { return }
         let cam = stripState.camera(for: bounds.size)
         estimatedScratch.removeAll(keepingCapacity: true)
         for touch in touches {
