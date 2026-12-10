@@ -414,6 +414,8 @@ final class MetalInkRenderer {
         var minVisibleIdx = Int.max
         var maxVisibleIdx = -1
         let activeIsHL = state.bridge.activeStrokeIsHighlighter()
+        // During a zoom gesture one flattened tile covers both layers at the locked LOD.
+        let layerActivePaper = state.lockedTileZoom == nil || activeIsHL
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
         for i in 0..<layouts.count {
             if layouts[i].docFrame.intersects(visibleDocRect) {
@@ -453,7 +455,7 @@ final class MetalInkRenderer {
                     let local = visibleLocalRect(for: layout)
                     guard !local.isNull && !local.isEmpty else { continue }
                     let bounds = tileBounds(in: local, tileSize: tileWorldPts)
-                    let passes = layout.page.hasPDFBackground || layout.page.id == activePage.id ? 2 : 1
+                    let passes = layout.page.hasPDFBackground || (layerActivePaper && layout.page.id == activePage.id) ? 2 : 1
                     visibleTileCount += bounds.x.count * bounds.y.count * passes
                 }
                 if visibleTileCount <= tileCache.tileBudget { break }
@@ -563,7 +565,7 @@ final class MetalInkRenderer {
                 let bounds = tileBounds(in: visibleLocal, tileSize: tileWorldPts)
 
                 let usePDF = layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page)
-                if usePDF || layout.page.id == activePage.id {
+                if usePDF || (layerActivePaper && layout.page.id == activePage.id) {
                     let pdfBase = usePDF ? pdfTextureCache.baseTexture(for: layout.page, priority: 0) : nil
                     if let pdfBase, pdfBase.needsMipmaps {
                         mipmapPendingTexturesScratch.append(pdfBase.texture)
@@ -828,7 +830,7 @@ final class MetalInkRenderer {
 
                 prefetchPages: for idx in prefetchStart...prefetchEnd {
                     let layout = layouts[idx]
-                    guard !layout.page.hasPDFBackground, layout.page.id != activePage.id else { continue }
+                    guard !layout.page.hasPDFBackground, !(layerActivePaper && layout.page.id == activePage.id) else { continue }
                     tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                     let pageW = layout.docFrame.width
                     let pageH = layout.docFrame.height
