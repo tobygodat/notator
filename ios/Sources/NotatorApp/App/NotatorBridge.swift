@@ -443,6 +443,21 @@ public final class NotatorBridge {
         body(UnsafeBufferPointer(start: ptr, count: ptr != nil ? count : 0))
     }
 
+    public func withLastCommittedStrokeVertices(_ body: (UnsafeBufferPointer<NotatorInkVertex>) -> Void) {
+        guard let engine else {
+            body(UnsafeBufferPointer(start: nil, count: 0))
+            return
+        }
+        var count: Int = 0
+        let ptr = notator_last_committed_stroke_vertices(engine, &count)
+        body(UnsafeBufferPointer(start: ptr, count: ptr != nil ? count : 0))
+    }
+
+    public func lastCommittedStrokeIsHighlighter() -> Bool {
+        guard let engine else { return false }
+        return notator_last_committed_stroke_is_highlighter(engine)
+    }
+
     public func snapshotScribbleHighlightVertices() -> [NotatorInkVertex] {
         var result: [NotatorInkVertex] = []
         withScribbleHighlightVertices { buf in

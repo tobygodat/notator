@@ -8,7 +8,7 @@ use crate::spline::{
 use crate::types::{NotatorInkVertex, NotatorRect, NotatorToolKind, StrokePoint, StrokeStyle};
 
 /// Extra analytic anti-aliasing feather width in canvas points beyond the nominal ink edge.
-/// Matched identically by `InkShaders.swift`: `sd = edge_dist - abs(v) * (edge_dist + 0.75)`.
+/// Matched identically by `InkShaders.swift`: `sd = edge_dist - length(uv) * (edge_dist + 0.75)`.
 pub const AA_FEATHER_PT: f32 = 0.75;
 
 /// Output of stroke tessellation: flat triangle list + tight bounding box.
@@ -20,8 +20,10 @@ pub struct TessellatedStroke {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RibProfile {
-    /// Half-width along the stroke normal in points (core ink radius).
+    /// Half-width along the stroke normal in points (core ink radius, after exit taper).
     half_width: f32,
+    /// Spatially smoothed pre-taper half-width carried forward for O(tail) incremental parity.
+    base_half_width: f32,
     /// Alpha multiplier [0..1].
     alpha: f32,
     /// Pencil paper-tooth grain intensity [0..1].
@@ -43,12 +45,78 @@ pub(crate) struct PredictedTailAnchor {
 
 #[inline]
 fn cap_segments_for_radius(half_width: f32) -> usize {
-    if half_width <= 2.0 {
-        4
-    } else if half_width <= 6.0 {
-        6
-    } else {
+    if half_width <= 3.0 {
         8
+    } else if half_width <= 8.0 {
+        10
+    } else {
+        14
+    }
+}
+
+/// Maps normalized Apple Pencil force (`force / maximumPossibleForce`, where relaxed everyday
+/// handwriting sits around `0.12..0.28` and `0.50` is the pressureless default) through a smooth
+/// perceptual Hill curve so light strokes stay delicate, everyday writing hits exact selected width,
+/// and firm downstrokes swell smoothly without harsh blobbing.
+#[inline]
+fn perceptual_pressure(force: f32) -> f32 {
+    let f = force.clamp(0.01, 1.5);
+    let f_pow = f.powf(0.82);
+    let k_pow = 0.30_f32.powf(0.82);
+    ((f_pow / (f_pow + k_pow)) * (1.0 + k_pow)).clamp(0.0, 1.12)
+}
+
+#[inline]
+fn evaluate_exit_taper(
+    sample: SplineSample,
+    style: StrokeStyle,
+    progress_from_end_pt: f32,
+    is_finished: bool,
+) -> f32 {
+    if !is_finished {
+        return 1.0;
+    }
+    let sharpness = style.tilt_sensitivity.clamp(0.0, 1.0);
+    match style.tool {
+        NotatorToolKind::FountainPen
+            if progress_from_end_pt < 10.0 && sample.speed_pt_per_sec > 120.0 =>
+        {
+            let tail_t = (progress_from_end_pt / 10.0).clamp(0.0, 1.0);
+            let u = 1.0 - tail_t;
+            let max_taper = 0.34 + 0.50 * sharpness;
+            let vel_k = ((sample.speed_pt_per_sec - 120.0) / 820.0).clamp(0.0, max_taper);
+            1.0 - vel_k * u * u
+        }
+        NotatorToolKind::BrushPen
+            if progress_from_end_pt < 13.0 && sample.speed_pt_per_sec > 90.0 =>
+        {
+            let tail_t = (progress_from_end_pt / 13.0).clamp(0.0, 1.0);
+            let u = 1.0 - tail_t;
+            let max_taper = 0.44 + 0.44 * sharpness;
+            let vel_k = ((sample.speed_pt_per_sec - 90.0) / 760.0).clamp(0.0, max_taper);
+            1.0 - vel_k * u * u
+        }
+        NotatorToolKind::Ballpoint
+            if progress_from_end_pt < 6.0 && sample.speed_pt_per_sec > 120.0 =>
+        {
+            let tail_t = (progress_from_end_pt / 6.0).clamp(0.0, 1.0);
+            let u = 1.0 - tail_t;
+            let max_taper = 0.20 + 0.34 * sharpness;
+            let vel_k = ((sample.speed_pt_per_sec - 120.0) / 760.0).clamp(0.0, max_taper);
+            1.0 - vel_k * u * u
+        }
+        _ => 1.0,
+    }
+}
+
+#[inline]
+fn width_smooth_length_pt(tool: NotatorToolKind) -> f32 {
+    match tool {
+        NotatorToolKind::FountainPen => 2.2,
+        NotatorToolKind::BrushPen => 2.6,
+        NotatorToolKind::Ballpoint => 2.0,
+        NotatorToolKind::Pencil => 2.4,
+        _ => 0.0,
     }
 }
 
@@ -57,6 +125,8 @@ fn evaluate_rib(
     style: StrokeStyle,
     progress_from_end_pt: f32,
     is_finished: bool,
+    prev_base_half_width: Option<f32>,
+    step_arc_len: f32,
 ) -> RibProfile {
     let base_r = (style.width_pt * 0.5).max(0.2);
     let nx = -sample.tangent_y;
@@ -64,95 +134,87 @@ fn evaluate_rib(
     let p_sens = style.pressure_sensitivity.clamp(0.0, 1.0);
     let t_sens = style.tilt_sensitivity.clamp(0.0, 1.0);
 
-    // Normalized pressure around 0.5 nominal midpoint.
-    let f = sample.force.clamp(0.05, 1.5);
+    let p = perceptual_pressure(sample.force);
     // Tilt factor: 0 when vertical (pi/2), 1 when flat (0 rad).
     let tilt = (1.0 - (sample.altitude / FRAC_PI_2).clamp(0.0, 1.0)) * t_sens;
     let speed_norm = (sample.speed_pt_per_sec / 1200.0).clamp(0.0, 1.0);
 
-    match style.tool {
+    let (raw_base_hw, alpha, grain, axis_x, axis_y) = match style.tool {
         NotatorToolKind::FountainPen => {
-            // Strong pressure-to-width variance + calligraphic nib aspect rotated by azimuth + barrel roll.
-            let pressure_scale = (1.0 - p_sens) + p_sens * (0.32 + 1.35 * f.powf(0.85));
-            let nib_angle = sample.azimuth_y.atan2(sample.azimuth_x)
-                + sample.roll_angle
-                + std::f32::consts::FRAC_PI_4;
+            // Expressive perceptual pressure curve calibrated to real Apple Pencil force +
+            // classic 42-deg calligraphic nib rotated cleanly by Pencil Pro barrel roll
+            // (immune to upright hand-azimuth jitter). `t_sens` drives Tip Sharpness contrast.
+            let pressure_scale = (1.0 - p_sens) + p_sens * (0.28 + 1.32 * p);
+            let nib_angle = 0.733_f32 + sample.roll_angle;
             let nib_x = nib_angle.cos();
             let nib_y = nib_angle.sin();
-            // Projection of nib broad edge onto stroke normal gives calligraphy thick/thin modulation.
             let cross_align = (nib_x * nx + nib_y * ny).abs();
-            let aspect_scale = 0.50 + 0.65 * cross_align;
+            let contrast = 0.24 + 0.34 * t_sens;
+            let aspect_scale = (1.0 - 0.62 * contrast) + contrast * cross_align;
 
-            // Subtle velocity lift taper near the end of finished strokes.
-            let mut taper = 1.0f32;
-            if is_finished && progress_from_end_pt < 10.0 && sample.speed_pt_per_sec > 180.0 {
-                let tail_t = (progress_from_end_pt / 10.0).clamp(0.0, 1.0);
-                let vel_k = ((sample.speed_pt_per_sec - 180.0) / 900.0).clamp(0.0, 0.75);
-                taper = 1.0 - vel_k * (1.0 - tail_t);
-            }
+            // Subtle velocity crispness on brisk strokes + graceful fast entry lead-in.
+            let vel_crisp = 1.0 - 0.10 * speed_norm;
+            let entry_taper = if sample.arc_len < 3.5 && sample.speed_pt_per_sec > 160.0 {
+                let u = (sample.arc_len / 3.5).clamp(0.0, 1.0);
+                let max_in = 0.14 + 0.20 * t_sens;
+                let vel_k = ((sample.speed_pt_per_sec - 160.0) / 680.0).clamp(0.0, max_in);
+                1.0 - vel_k * (1.0 - u) * (1.0 - u)
+            } else {
+                1.0
+            };
 
-            let half_width = (base_r * pressure_scale * aspect_scale * taper).max(0.2);
-            RibProfile {
-                half_width,
-                alpha: style.color[3],
-                grain: 0.0,
-                axis_x: nx,
-                axis_y: ny,
-            }
+            let hw = (base_r * pressure_scale * aspect_scale * vel_crisp * entry_taper).max(0.2);
+            (hw, style.color[3], 0.0, nx, ny)
+        }
+        NotatorToolKind::BrushPen => {
+            // Lush, velvety GoodNotes/Noteful-grade brush pen: wide expressive pressure swell,
+            // crisp pointed entry/exit tapers controlled by Tip Sharpness, 100% solid opaque ink.
+            let pressure_scale = (1.0 - p_sens) + p_sens * (0.20 + 1.65 * p);
+            let vel_thin = 1.0 - 0.14 * speed_norm;
+            let entry_len = 3.0 + 3.0 * t_sens;
+            let entry_taper = if sample.arc_len < entry_len && sample.speed_pt_per_sec > 110.0 {
+                let u = (sample.arc_len / entry_len).clamp(0.0, 1.0);
+                let max_in = 0.22 + 0.28 * t_sens;
+                let vel_k = ((sample.speed_pt_per_sec - 110.0) / 650.0).clamp(0.0, max_in);
+                1.0 - vel_k * (1.0 - u) * (1.0 - u)
+            } else {
+                1.0
+            };
+            let hw = (base_r * pressure_scale * vel_thin * entry_taper).max(0.2);
+            (hw, style.color[3], 0.0, nx, ny)
         }
         NotatorToolKind::Ballpoint => {
-            // Subtle pressure response, crisp dense line, slight velocity thinning & clean lift release.
-            let pressure_scale = (1.0 - p_sens) + p_sens * (0.70 + 0.44 * f.powf(0.85));
-            let vel_thin = 1.0 - 0.14 * speed_norm;
-            let mut taper = 1.0f32;
-            if is_finished && progress_from_end_pt < 5.0 && sample.speed_pt_per_sec > 140.0 {
-                let tail_t = (progress_from_end_pt / 5.0).clamp(0.0, 1.0);
-                let vel_k = ((sample.speed_pt_per_sec - 140.0) / 800.0).clamp(0.0, 0.38);
-                taper = 1.0 - vel_k * (1.0 - tail_t);
-            }
-            let half_width = (base_r * pressure_scale * vel_thin * taper).max(0.2);
-            // Solid dense ink at normal writing pressure so overlapping strokes/joins never darken;
-            // gentle lightness only on ultra-light grazes.
-            let light_fade = 0.86 + 0.14 * (f / 0.30).clamp(0.0, 1.0);
-            let alpha_mod = light_fade * style.color[3];
-            RibProfile {
-                half_width,
-                alpha: alpha_mod.clamp(0.0, 1.0),
-                grain: 0.0,
-                axis_x: nx,
-                axis_y: ny,
-            }
+            // Tidy, confident gel/ballpoint feel: restrained pressure nuance, slight velocity
+            // crispness, and 100% solid dense ink so overlapping letter loops never form dark knots.
+            let pressure_scale = (1.0 - p_sens) + p_sens * (0.82 + 0.30 * p);
+            let vel_thin = 1.0 - 0.10 * speed_norm;
+            let entry_taper = if sample.arc_len < 2.0 && sample.speed_pt_per_sec > 200.0 {
+                let u = (sample.arc_len / 2.0).clamp(0.0, 1.0);
+                let vel_k = ((sample.speed_pt_per_sec - 200.0) / 800.0).clamp(0.0, 0.16);
+                1.0 - vel_k * (1.0 - u) * (1.0 - u)
+            } else {
+                1.0
+            };
+            let hw = (base_r * pressure_scale * vel_thin * entry_taper).max(0.2);
+            (hw, style.color[3], 0.0, nx, ny)
         }
-        NotatorToolKind::Monoline => RibProfile {
-            half_width: base_r,
-            alpha: style.color[3],
-            grain: 0.0,
-            axis_x: nx,
-            axis_y: ny,
-        },
+        NotatorToolKind::Monoline => (base_r, style.color[3], 0.0, nx, ny),
         NotatorToolKind::Pencil => {
-            // Tilting widens tip into graphite shading swath and increases paper-tooth grain.
-            let pressure_scale = (1.0 - p_sens) + p_sens * (0.65 + 0.65 * f);
-            let shading_widen = 1.0 + tilt * 2.4;
-            let half_width = (base_r * pressure_scale * shading_widen).max(0.25);
-            let grain = (0.45 + 0.45 * tilt + 0.15 * (1.0 - f.min(1.0))).clamp(0.25, 1.0);
-            let alpha = (style.color[3] * (0.42 + 0.48 * f.min(1.0)) * (1.0 - 0.25 * tilt))
-                .clamp(0.12, 1.0);
-            RibProfile {
-                half_width,
-                alpha,
-                grain,
-                axis_x: nx,
-                axis_y: ny,
-            }
+            // Tilting widens tip into a graphite shading swath with rich cotton-paper grain.
+            let pressure_scale = (1.0 - p_sens) + p_sens * (0.65 + 0.55 * p);
+            let shading_widen = 1.0 + tilt * 2.5;
+            let hw = (base_r * pressure_scale * shading_widen).max(0.25);
+            let grain = (0.42 + 0.46 * tilt + 0.18 * (1.0 - p.min(1.0))).clamp(0.25, 1.0);
+            let alpha = (style.color[3] * (0.36 + 0.56 * p.min(1.0)) * (1.0 - 0.22 * tilt))
+                .clamp(0.14, 1.0);
+            (hw, alpha, grain, nx, ny)
         }
         NotatorToolKind::Highlighter => {
-            // Flat chisel tip oriented by azimuth + Pencil Pro barrel roll (or ~70 deg default).
+            // Smooth chisel tip oriented by filtered azimuth + Pencil Pro barrel roll.
             let chisel_angle =
                 sample.azimuth_y.atan2(sample.azimuth_x) + sample.roll_angle + FRAC_PI_2 * 0.78;
             let cx = chisel_angle.cos();
             let cy = chisel_angle.sin();
-            // Ensure consistent handedness with stroke normal so quads never twist/bowtie.
             let dot = cx * nx + cy * ny;
             let (ax, ay) = if dot.abs() < 0.25 {
                 (nx, ny)
@@ -161,23 +223,36 @@ fn evaluate_rib(
             } else {
                 (cx, cy)
             };
-            RibProfile {
-                half_width: base_r.max(2.0),
-                alpha: style.color[3],
-                grain: 0.0,
-                axis_x: ax,
-                axis_y: ay,
-            }
+            (base_r.max(2.0), style.color[3], 0.0, ax, ay)
         }
         NotatorToolKind::EraserStroke
         | NotatorToolKind::EraserPrecision
-        | NotatorToolKind::Lasso => RibProfile {
-            half_width: base_r,
-            alpha: style.color[3],
-            grain: 0.0,
-            axis_x: nx,
-            axis_y: ny,
-        },
+        | NotatorToolKind::Lasso => (base_r, style.color[3], 0.0, nx, ny),
+    };
+
+    // Spatial exponential width smoothing along arc length eliminates pressure/estimation beading
+    // while keeping incremental and full tessellation bit-for-bit identical.
+    let tau = width_smooth_length_pt(style.tool);
+    let base_half_width = if tau > 0.0
+        && let Some(prev_hw) = prev_base_half_width
+    {
+        let ds = step_arc_len.max(0.0);
+        let alpha_w = 1.0 - (-ds / tau).exp();
+        (prev_hw + alpha_w * (raw_base_hw - prev_hw)).max(0.2)
+    } else {
+        raw_base_hw
+    };
+
+    let exit_taper = evaluate_exit_taper(sample, style, progress_from_end_pt, is_finished);
+    let half_width = (base_half_width * exit_taper).max(0.18);
+
+    RibProfile {
+        half_width,
+        base_half_width,
+        alpha,
+        grain,
+        axis_x,
+        axis_y,
     }
 }
 
@@ -221,8 +296,8 @@ fn make_vertex(
 }
 
 /// Emits one 2-triangle (6-vertex) ribbon quad between consecutive ribs `(s0, r0)` and `(s1, r1)`.
-/// `edge_dist` stores `half_width` and `v` spans `[-1, +1]`, allowing the fragment shader to
-/// evaluate exact signed distance `sd = edge_dist - abs(v) * (edge_dist + AA_FEATHER_PT)`.
+/// `uv = (0, ±1)` so `length(uv) == abs(v)` matches caps/discs/joins seamlessly in the SDF shader:
+/// `sd = edge_dist - length(uv) * (edge_dist + AA_FEATHER_PT)`.
 #[inline]
 fn emit_ribbon_quad(
     out: &mut Vec<NotatorInkVertex>,
@@ -238,7 +313,7 @@ fn emit_ribbon_quad(
 
     let l0 = make_vertex(
         (s0.x + r0.axis_x * outer0, s0.y + r0.axis_y * outer0),
-        (s0.arc_len, 1.0),
+        (0.0, 1.0),
         color,
         r0.alpha,
         r0.half_width,
@@ -246,7 +321,7 @@ fn emit_ribbon_quad(
     );
     let ri0 = make_vertex(
         (s0.x - r0.axis_x * outer0, s0.y - r0.axis_y * outer0),
-        (s0.arc_len, -1.0),
+        (0.0, -1.0),
         color,
         r0.alpha,
         r0.half_width,
@@ -254,7 +329,7 @@ fn emit_ribbon_quad(
     );
     let l1 = make_vertex(
         (s1.x + r1.axis_x * outer1, s1.y + r1.axis_y * outer1),
-        (s1.arc_len, 1.0),
+        (0.0, 1.0),
         color,
         r1.alpha,
         r1.half_width,
@@ -262,7 +337,7 @@ fn emit_ribbon_quad(
     );
     let ri1 = make_vertex(
         (s1.x - r1.axis_x * outer1, s1.y - r1.axis_y * outer1),
-        (s1.arc_len, -1.0),
+        (0.0, -1.0),
         color,
         r1.alpha,
         r1.half_width,
@@ -293,7 +368,7 @@ fn emit_disc(
     let outer_r = rib.half_width + AA_FEATHER_PT;
     let center = make_vertex(
         (sample.x, sample.y),
-        (sample.arc_len, 0.0),
+        (0.0, 0.0),
         color,
         rib.alpha,
         rib.half_width,
@@ -306,7 +381,7 @@ fn emit_disc(
         let sin_t = theta.sin();
         let v = make_vertex(
             (sample.x + cos_t * outer_r, sample.y + sin_t * outer_r),
-            (sample.arc_len, 1.0),
+            (cos_t, sin_t),
             color,
             rib.alpha,
             rib.half_width,
@@ -332,7 +407,7 @@ fn emit_semicircle_cap(
     let base_angle = rib.axis_y.atan2(rib.axis_x);
     let center = make_vertex(
         (sample.x, sample.y),
-        (sample.arc_len, 0.0),
+        (0.0, 0.0),
         color,
         rib.alpha,
         rib.half_width,
@@ -348,10 +423,13 @@ fn emit_semicircle_cap(
     let start_len = out.len();
     let mut prev = None;
     for i in 0..=segments {
-        let theta = base_angle + sign * (i as f32 / segments as f32) * PI;
+        let frac = i as f32 / segments as f32;
+        let local_ang = frac * PI;
+        let theta = base_angle + sign * local_ang;
+        // Local radial UV: (0, +1) at +axis seam, (1, 0) at apex, (0, -1) at -axis seam.
         let v = make_vertex(
             (sample.x + theta.cos() * outer_r, sample.y + theta.sin() * outer_r),
-            (sample.arc_len, 1.0),
+            (local_ang.sin(), local_ang.cos()),
             color,
             rib.alpha,
             rib.half_width,
@@ -406,11 +484,11 @@ fn classify_round_joint(samples: &[SplineSample], ribs: &[RibProfile], idx: usiz
     let outer = ribs[idx].half_width + AA_FEATHER_PT;
     let min_len = len_in.min(len_out);
 
-    let must_split = if dot < 0.96 {
+    let must_split = if dot < 0.92 {
         true
     } else {
         let tan_half = ((1.0 - dot) / (1.0 + dot).max(1e-4)).max(0.0).sqrt();
-        outer * tan_half > min_len * 0.85
+        outer * tan_half > min_len * 0.72
     };
     if must_split {
         return JointMode::Split { d_in, d_out };
@@ -459,11 +537,11 @@ fn emit_round_join(
     } else {
         (n_in.1.atan2(n_in.0), -theta)
     };
-    let segments = ((theta / std::f32::consts::FRAC_PI_4).ceil() as usize).clamp(1, 6);
+    let segments = ((theta / (PI / 8.0)).ceil() as usize).clamp(2, 10);
     let outer_r = rib.half_width + AA_FEATHER_PT;
     let center = make_vertex(
         (sample.x, sample.y),
-        (sample.arc_len, 0.0),
+        (0.0, 0.0),
         color,
         rib.alpha,
         rib.half_width,
@@ -471,10 +549,12 @@ fn emit_round_join(
     );
     let mut prev = None;
     for s in 0..=segments {
-        let ang = start_angle + sweep * (s as f32 / segments as f32);
+        let frac = s as f32 / segments as f32;
+        let local_ang = frac * theta;
+        let ang = start_angle + sweep * frac;
         let v = make_vertex(
             (sample.x + ang.cos() * outer_r, sample.y + ang.sin() * outer_r),
-            (sample.arc_len, 1.0),
+            (local_ang.sin(), local_ang.cos()),
             color,
             rib.alpha,
             rib.half_width,
@@ -640,10 +720,12 @@ impl IncrementalTessellator {
         self.rebuild_from_segment(rebuild_seg, false)
     }
 
-    /// Incrementally re-tessellates after late Apple Pencil estimation patches mutated attributes
-    /// (force, altitude, azimuth, roll) at `raw_points[min_raw_idx..]` without moving `(x, y)`.
+    /// Incrementally re-tessellates after either late Apple Pencil estimation patches OR live
+    /// trailing-window stabilization mutated `raw_points[min_raw_idx..]`.
+    /// Re-deduplicates control points from `min_raw_idx` and rebuilds from `first_clean_idx - 2`
+    /// so Catmull-Rom's 4-point stencil stays bit-for-bit identical to full `tessellate_stroke`.
     pub fn rebuild_from_raw_index(&mut self, raw_points: &[StrokePoint], min_raw_idx: usize) {
-        if self.clean.is_empty() {
+        if self.clean.is_empty() || min_raw_idx == 0 {
             self.reset_and_rebuild(raw_points);
             return;
         }
@@ -651,21 +733,27 @@ impl IncrementalTessellator {
         let first_clean_idx = match self.clean_raw_indices.binary_search(&min_raw_idx) {
             Ok(i) | Err(i) => i,
         };
-        if first_clean_idx >= self.clean.len() {
-            return;
-        }
-        for c_idx in first_clean_idx..self.clean.len() {
-            let r_idx = self.clean_raw_indices[c_idx];
-            if r_idx < raw_points.len() {
-                self.clean[c_idx] = raw_points[r_idx];
-            }
-        }
+        let keep_clean = first_clean_idx.min(self.clean.len());
+        let start_raw = if keep_clean > 0 {
+            self.clean_raw_indices[keep_clean - 1] + 1
+        } else {
+            0
+        };
+        self.clean.truncate(keep_clean);
+        self.clean_raw_indices.truncate(keep_clean);
+        dedup_control_points_incremental(
+            raw_points,
+            start_raw,
+            &mut self.clean,
+            &mut self.clean_raw_indices,
+        );
         if self.clean.len() <= 1 {
             self.rebuild_from_segment(0, false);
             return;
         }
-        // Control point `c` affects segment `c - 1` (its end point) and segment `c` (its start point).
-        let rebuild_seg = first_clean_idx.saturating_sub(1);
+        // Control point `c` affects segments `c - 2` (as `p3`), `c - 1` (as `p2`), `c` (as `p1`),
+        // and `c + 1` (as `p0`), so start rebuilding at `keep_clean.saturating_sub(2)`.
+        let rebuild_seg = keep_clean.saturating_sub(2);
         self.rebuild_from_segment(rebuild_seg, false);
     }
 
@@ -690,7 +778,7 @@ impl IncrementalTessellator {
             self.bounds = NotatorRect::EMPTY;
 
             let s0 = make_initial_sample(&self.clean);
-            let r0 = evaluate_rib(s0, self.style, 0.0, is_finished);
+            let r0 = evaluate_rib(s0, self.style, 0.0, is_finished, None, 0.0);
             self.samples.push(s0);
             self.ribs.push(r0);
             emit_disc(&mut self.vertices, &mut self.bounds, s0, r0, self.style.color);
@@ -728,13 +816,25 @@ impl IncrementalTessellator {
             recompute_tangents_range(&mut self.samples, 0);
 
             let total_len = self.samples.last().map_or(0.0, |s| s.arc_len);
+            let mut prev_base_hw: Option<f32> = None;
+            let mut prev_arc = 0.0f32;
             for &s in &self.samples {
                 let rem = if is_finished {
                     (total_len - s.arc_len).max(0.0)
                 } else {
                     0.0
                 };
-                self.ribs.push(evaluate_rib(s, self.style, rem, is_finished));
+                let rib = evaluate_rib(
+                    s,
+                    self.style,
+                    rem,
+                    is_finished,
+                    prev_base_hw,
+                    s.arc_len - prev_arc,
+                );
+                prev_base_hw = Some(rib.base_half_width);
+                prev_arc = s.arc_len;
+                self.ribs.push(rib);
             }
 
             if self.style.tool != NotatorToolKind::Highlighter {
@@ -812,8 +912,28 @@ impl IncrementalTessellator {
         }
         recompute_tangents_range(&mut self.samples, anchor);
 
+        let mut prev_base_hw = if anchor > 0 {
+            Some(self.ribs[anchor - 1].base_half_width)
+        } else {
+            None
+        };
+        let mut prev_arc = if anchor > 0 {
+            self.samples[anchor - 1].arc_len
+        } else {
+            0.0
+        };
         for &s in &self.samples[anchor..] {
-            self.ribs.push(evaluate_rib(s, self.style, 0.0, false));
+            let rib = evaluate_rib(
+                s,
+                self.style,
+                0.0,
+                false,
+                prev_base_hw,
+                s.arc_len - prev_arc,
+            );
+            prev_base_hw = Some(rib.base_half_width);
+            prev_arc = s.arc_len;
+            self.ribs.push(rib);
         }
 
         let mut tail_dirty = NotatorRect::EMPTY;
@@ -857,7 +977,8 @@ impl IncrementalTessellator {
     pub fn finalize_into_committed(mut self) -> TessellatedStroke {
         let taper_window = match self.style.tool {
             NotatorToolKind::FountainPen => 10.0,
-            NotatorToolKind::Ballpoint => 5.0,
+            NotatorToolKind::BrushPen => 13.0,
+            NotatorToolKind::Ballpoint => 6.0,
             _ => 0.0,
         };
         if taper_window > 0.0 && self.samples.len() >= 2 {
@@ -872,10 +993,22 @@ impl IncrementalTessellator {
                 // Entire stroke is shorter than taper window: re-emit start cap + quads + end cap cleanly.
                 self.rebuild_from_segment(0, true);
             } else if taper_start < self.samples.len() {
+                let mut prev_base_hw = Some(self.ribs[taper_start - 1].base_half_width);
+                let mut prev_arc = self.samples[taper_start - 1].arc_len;
                 for k in taper_start..self.samples.len() {
                     let s = self.samples[k];
                     let rem = (total_len - s.arc_len).max(0.0);
-                    self.ribs[k] = evaluate_rib(s, self.style, rem, true);
+                    let rib = evaluate_rib(
+                        s,
+                        self.style,
+                        rem,
+                        true,
+                        prev_base_hw,
+                        s.arc_len - prev_arc,
+                    );
+                    prev_base_hw = Some(rib.base_half_width);
+                    prev_arc = s.arc_len;
+                    self.ribs[k] = rib;
                 }
                 let trunc_seg = taper_start - 1;
                 self.vertices.truncate(self.sample_vert_start[trunc_seg]);
@@ -953,15 +1086,27 @@ pub fn tessellate_samples(
     let mut bounds = NotatorRect::EMPTY;
 
     if samples.len() == 1 {
-        let rib = evaluate_rib(samples[0], style, 0.0, is_finished);
+        let rib = evaluate_rib(samples[0], style, 0.0, is_finished, None, 0.0);
         emit_disc(&mut vertices, &mut bounds, samples[0], rib, style.color);
         return TessellatedStroke { vertices, bounds };
     }
 
-    let ribs: Vec<RibProfile> = samples
-        .iter()
-        .map(|&s| evaluate_rib(s, style, (total_len - s.arc_len).max(0.0), is_finished))
-        .collect();
+    let mut ribs = Vec::with_capacity(samples.len());
+    let mut prev_base_hw: Option<f32> = None;
+    let mut prev_arc = 0.0f32;
+    for &s in samples {
+        let rib = evaluate_rib(
+            s,
+            style,
+            (total_len - s.arc_len).max(0.0),
+            is_finished,
+            prev_base_hw,
+            s.arc_len - prev_arc,
+        );
+        prev_base_hw = Some(rib.base_half_width);
+        prev_arc = s.arc_len;
+        ribs.push(rib);
+    }
 
     // Start cap (round for pen/monoline/pencil; flat chisel for highlighter)
     if style.tool != NotatorToolKind::Highlighter {
@@ -1067,14 +1212,22 @@ pub(crate) fn tessellate_predicted_tail_from_anchor(
     }
 
     let mut ribs = Vec::with_capacity(samples.len());
+    let mut prev_base_hw: Option<f32>;
     if anchor.single_point_active {
-        ribs.push(evaluate_rib(samples[0], style, 0.0, false));
+        let r0 = evaluate_rib(samples[0], style, 0.0, false, None, 0.0);
+        prev_base_hw = Some(r0.base_half_width);
+        ribs.push(r0);
     } else {
         // Exact bit-for-bit match with active stroke's last ribbon rib -> zero gap/kink/width jump.
+        prev_base_hw = Some(anchor.last_rib.base_half_width);
         ribs.push(anchor.last_rib);
     }
+    let mut prev_arc = samples[0].arc_len;
     for &s in &samples[1..] {
-        ribs.push(evaluate_rib(s, style, 0.0, false));
+        let r = evaluate_rib(s, style, 0.0, false, prev_base_hw, s.arc_len - prev_arc);
+        prev_base_hw = Some(r.base_half_width);
+        prev_arc = s.arc_len;
+        ribs.push(r);
     }
 
     let mut vertices = Vec::with_capacity((samples.len() - 1) * 6 + 24);
@@ -1136,10 +1289,21 @@ pub fn tessellate_predicted_tail(
 pub fn compute_pdf_point_widths(points: &[StrokePoint], style: StrokeStyle) -> Vec<(f32, f32, f32)> {
     let samples = resample_catmull_rom(points, 1.5);
     let total_len = samples.last().map_or(0.0, |s| s.arc_len);
+    let mut prev_base_hw: Option<f32> = None;
+    let mut prev_arc = 0.0f32;
     samples
         .into_iter()
         .map(|s| {
-            let rib = evaluate_rib(s, style, (total_len - s.arc_len).max(0.0), true);
+            let rib = evaluate_rib(
+                s,
+                style,
+                (total_len - s.arc_len).max(0.0),
+                true,
+                prev_base_hw,
+                s.arc_len - prev_arc,
+            );
+            prev_base_hw = Some(rib.base_half_width);
+            prev_arc = s.arc_len;
             (s.x, s.y, rib.half_width * 2.0)
         })
         .collect()
@@ -1478,5 +1642,114 @@ mod tests {
             "bottom spike beyond radius: max_y={}",
             committed.bounds.max_y
         );
+    }
+
+    #[test]
+    fn ballpoint_is_fully_opaque_and_fountain_pen_resists_azimuth_jitter() {
+        // 1. Ballpoint stays 100% opaque at realistic light/normal Apple Pencil force (0.12..0.25)
+        //    so overlapping letter loops never double-blend into dark knots.
+        let bp_style = StrokeStyle {
+            tool: NotatorToolKind::Ballpoint,
+            width_pt: 2.27,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.72,
+            tilt_sensitivity: 0.0,
+        };
+        let bp = tessellate_stroke(&sample_line(0.14, FRAC_PI_2, 0.0), bp_style, true);
+        assert!(
+            bp.vertices.iter().all(|v| (v.a - 1.0).abs() < 1e-5),
+            "ballpoint must stay 100% opaque at normal writing pressure"
+        );
+
+        // 2. FountainPen is immune to noisy upright azimuth jitter, while responding cleanly to Pencil Pro roll.
+        let fp_style = StrokeStyle {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.4,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.75,
+            tilt_sensitivity: 0.75,
+        };
+        let mut noisy_az = sample_line(0.22, 1.35, 0.0);
+        for (i, p) in noisy_az.iter_mut().enumerate() {
+            let ang = if i % 2 == 0 { 0.0f32 } else { 1.4f32 };
+            p.azimuth_x = ang.cos();
+            p.azimuth_y = ang.sin();
+        }
+        let steady = tessellate_stroke(&sample_line(0.22, 1.35, 0.0), fp_style, true);
+        let jittered = tessellate_stroke(&noisy_az, fp_style, true);
+        assert_vertices_close(&steady.vertices, &jittered.vertices, "fountain azimuth immunity");
+
+        // Rolling Pencil Pro barrel rotates the calligraphic nib ratio on horizontal stroke.
+        let rolled = tessellate_stroke(&sample_line(0.22, 1.35, FRAC_PI_2), fp_style, true);
+        assert!(
+            (steady.bounds.height() - rolled.bounds.height()).abs() > 0.05,
+            "fountain pen should respond to Pencil Pro barrel roll"
+        );
+    }
+
+    #[test]
+    fn analytic_circular_sdf_uvs_and_spatial_width_smoothing_hold() {
+        let style = StrokeStyle {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.6,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.85,
+            tilt_sensitivity: 0.5,
+        };
+        let mut pts = sample_line(0.12, 1.2, 0.0);
+        // Inject a sudden force step in the middle; spatial smoothing keeps edge_dist continuous.
+        for p in pts[7..].iter_mut() {
+            p.force = 0.85;
+        }
+        let tess = tessellate_stroke(&pts, style, true);
+        for v in &tess.vertices {
+            let uv_len = (v.u * v.u + v.v * v.v).sqrt();
+            assert!(
+                uv_len <= 1.001,
+                "radial SDF uv must stay within unit circle: u={}, v={}, len={uv_len}",
+                v.u,
+                v.v
+            );
+        }
+        // Single-point disc uses unit radial rim & zero center.
+        let dot = tessellate_stroke(&pts[..1], style, true);
+        assert!(!dot.vertices.is_empty());
+        assert!(dot.vertices.iter().any(|v| v.u == 0.0 && v.v == 0.0));
+        assert!(dot
+            .vertices
+            .iter()
+            .any(|v| ((v.u * v.u + v.v * v.v).sqrt() - 1.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn brush_pen_pressure_dynamics_and_incremental_parity_hold() {
+        let style = StrokeStyle {
+            tool: NotatorToolKind::BrushPen,
+            width_pt: 2.6,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.85,
+            tilt_sensitivity: 0.70, // tip sharpness
+        };
+        let light = tessellate_stroke(&sample_line(0.10, FRAC_PI_2, 0.0), style, true);
+        let heavy = tessellate_stroke(&sample_line(0.95, FRAC_PI_2, 0.0), style, true);
+        let light_core = light.bounds.height() - 2.0 * AA_FEATHER_PT;
+        let heavy_core = heavy.bounds.height() - 2.0 * AA_FEATHER_PT;
+        assert!(
+            heavy_core > light_core * 1.85,
+            "brush pen should swell expressively with pressure: light_core={light_core}, heavy_core={heavy_core}"
+        );
+        assert!(
+            light.vertices.iter().all(|v| (v.a - 1.0).abs() < 1e-5),
+            "brush pen must remain 100% opaque"
+        );
+
+        let pts = sample_line(0.35, FRAC_PI_2, 0.0);
+        let mut inc = IncrementalTessellator::new(style, pts[0]);
+        for i in 1..pts.len() {
+            inc.append_points(&pts[..=i], i);
+        }
+        let committed = inc.finalize_into_committed();
+        let full = tessellate_stroke(&pts, style, true);
+        assert_vertices_close(&committed.vertices, &full.vertices, "brush pen finalize parity");
     }
 }

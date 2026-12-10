@@ -129,6 +129,20 @@ final class MetalInkCanvasUIView: UIView {
     private var isPanFallbackPinching: Bool = false
     private var panTwoFingerStartDistance: CGFloat = 0
     private var isBenchmarkActive: Bool = false
+    /// Brief ProMotion warm-stay window after pen lift (0% GPU work when `!needsRender`,
+    /// avoids 120Hz -> 24Hz -> 120Hz ramp-up stutter between letters of a word).
+    private var keepWarmUntil: CFTimeInterval = 0
+    private var lastHoverMoveTime: CFTimeInterval = 0
+
+    // Optional single-stroke O(1) incremental tile stamp queued for next render frame
+    private var pendingFastStampRect: CGRect? = nil
+    private var pendingFastStampPageId: String? = nil
+
+    // Palm-rejection tracking (reverts accidental palm-heel nudges <180ms before Pencil lands)
+    private var lastPencilLiftTime: CFTimeInterval = 0
+    private var panBeganTime: CFTimeInterval = 0
+    private var cameraOffsetBeforePan: CGPoint = .zero
+    private var panCumulativeDistance: CGFloat = 0
 
     private var isAnyPinching: Bool {
         isPinching || isPanFallbackPinching
@@ -264,7 +278,7 @@ final class MetalInkCanvasUIView: UIView {
     private var lassoLastDetentIndex: Int? = nil
     private var lassoWasAtUnityScale: Bool = true
     private var activeStrokeStartTime: CFTimeInterval = 0
-    private var lastStylusPagePoint: CGPoint = .zero
+    private var lastStylusViewPoint: CGPoint = .zero
     private var lastStylusMoveTime: CFTimeInterval = 0
     private var didSnapCurrentStroke: Bool = false
     private var holdSnapWorkItem: DispatchWorkItem?
@@ -287,8 +301,14 @@ final class MetalInkCanvasUIView: UIView {
     // Dissolve animations (140ms ease-out after Scribble-to-Erase lift)
     private var dissolvingGroups: [DissolvingVertices] = []
 
-    // 120Hz hover state
+    // 120Hz hover state & graceful low-latency prediction tracking
     private var hoverState = PencilHoverState()
+    private var lastTouchSamplePagePt: CGPoint = .zero
+    private var prevTouchSamplePagePt: CGPoint = .zero
+    private var prev2TouchSamplePagePt: CGPoint = .zero
+    private var hasLastTouchSample: Bool = false
+    private var touchSampleCount: Int = 0
+    private var consecutiveEmptyPredictedFrames: Int = 0
 
     // Haptics (pre-prepared for frame-aligned tactile response)
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
@@ -441,6 +461,8 @@ final class MetalInkCanvasUIView: UIView {
             hasInitializedCamera = false
             isStrokeActive = false
             pendingCommittedDirtyRect = nil
+            pendingFastStampRect = nil
+            pendingFastStampPageId = nil
             lassoDragMode = .none
             activeRulerSnapEdge = .none
             resetPullToAddIndicator()
@@ -670,6 +692,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     func invalidateDirtyRect(_ rect: NotatorRect, pageId: String? = nil) {
+        flushPendingFastStampToInvalidation()
         let targetPageId = pageId ?? currentPage.id
         if !rect.isEmpty {
             renderer?.tileCache.invalidate(
@@ -678,6 +701,33 @@ final class MetalInkCanvasUIView: UIView {
             )
         }
         requestRedraw()
+    }
+
+    func commitStrokeDirtyRect(_ rect: NotatorRect, canFastStamp: Bool, pageId: String? = nil) {
+        guard !rect.isEmpty else {
+            requestRedraw()
+            return
+        }
+        let targetPageId = pageId ?? currentPage.id
+        if canFastStamp && pendingFastStampRect == nil {
+            pendingFastStampRect = rect.cgRect
+            pendingFastStampPageId = targetPageId
+            requestRedraw()
+        } else {
+            invalidateDirtyRect(rect, pageId: targetPageId)
+        }
+    }
+
+    private func flushPendingFastStampToInvalidation() {
+        if let pending = pendingFastStampRect {
+            let targetPageId = pendingFastStampPageId ?? currentPage.id
+            pendingFastStampRect = nil
+            pendingFastStampPageId = nil
+            renderer?.tileCache.invalidate(
+                pageId: targetPageId,
+                dirtyPageRect: pending.insetBy(dx: -8, dy: -8)
+            )
+        }
     }
 
     /// Tracks whether an active stroke is in progress (real stylus or benchmark).
@@ -722,11 +772,17 @@ final class MetalInkCanvasUIView: UIView {
 
     func invalidateAllTiles(pageId: String? = nil) {
         if let pageId {
+            if pageId == pendingFastStampPageId {
+                pendingFastStampRect = nil
+                pendingFastStampPageId = nil
+            }
             if pageId == currentPage.id {
                 pendingCommittedDirtyRect = nil
             }
             renderer?.tileCache.invalidatePage(pageId)
         } else {
+            pendingFastStampRect = nil
+            pendingFastStampPageId = nil
             pendingCommittedDirtyRect = nil
             if pageLayouts.isEmpty {
                 renderer?.tileCache.invalidatePage(currentPage.id)
@@ -1436,10 +1492,13 @@ final class MetalInkCanvasUIView: UIView {
             )
         }
 
-        // Keep ProMotion locked at 120Hz across brief inter-event gaps while interacting,
-        // and pause cleanly when stationary/idle for 0% GPU/CPU usage.
-        let withinWarmWindow = (isUserInteracting || hoverState.isVisible) && (now - lastRenderRequestTime) < 0.12
-        let shouldStayAwake = needsRender || isCameraPhysicsActive || isBenchmarkActive || animatingDissolve || withinWarmWindow
+        // Keep ProMotion locked at 120Hz across brief inter-event & inter-letter gaps (0% GPU while `!needsRender`),
+        // then pause cleanly when stationary/idle for 0% CPU + 0% GPU usage.
+        let withinWarmWindow = now < keepWarmUntil ||
+            ((isUserInteracting || hoverState.isVisible) && (now - lastRenderRequestTime) < 0.12)
+        let activeHoverMotion = hoverState.isVisible && (now - lastHoverMoveTime) < 0.25
+        let shouldStayAwake = needsRender || activeStylusTouch != nil || isCameraPhysicsActive ||
+            isBenchmarkActive || animatingDissolve || withinWarmWindow || activeHoverMotion
         if !shouldStayAwake {
             pause()
             renderer?.trimIdleMemory()
@@ -1454,6 +1513,10 @@ final class MetalInkCanvasUIView: UIView {
         guard let renderer else { return }
         let isDark = traitCollection.userInterfaceStyle == .dark
         let deskHex: UInt32 = isDark ? 0x141413 : 0xF2F0E8
+        let fastStampRect = pendingFastStampRect
+        let fastStampPageId = pendingFastStampPageId
+        pendingFastStampRect = nil
+        pendingFastStampPageId = nil
 
         var scrollVx: CGFloat = 0
         var scrollVy: CGFloat = 0
@@ -1481,6 +1544,8 @@ final class MetalInkCanvasUIView: UIView {
             allowTilePrefetch: !isStrokeActive && !isAnyPinching,
             allowPDFDetailUpgrade: allowPDFDetail,
             scrollDirectionHint: scrollDirectionHint,
+            fastStampDirtyRect: fastStampRect,
+            fastStampPageId: fastStampPageId,
             benchmarkFrameId: benchmarkFrameId
         )
         let metrics = renderer.render(
@@ -1488,6 +1553,10 @@ final class MetalInkCanvasUIView: UIView {
             acquireDrawable: acquireDrawable,
             state: state
         )
+        if metrics.hasRemainingDirtyTiles {
+            // Budgeted dirty-tile refresh: schedule next 120Hz tick to finish remaining 1-2 tiles with zero drop.
+            needsRender = true
+        }
         if benchmarkFrameId >= 0 {
             benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
         }
@@ -1508,6 +1577,7 @@ final class MetalInkCanvasUIView: UIView {
         panGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGesture.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
         panGesture.maximumNumberOfTouches = 2
+        panGesture.delaysTouchesBegan = false
         panGesture.delegate = self
         addGestureRecognizer(panGesture)
 
@@ -1518,6 +1588,7 @@ final class MetalInkCanvasUIView: UIView {
             NSNumber(value: UITouch.TouchType.indirect.rawValue),
             NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
         ]
+        pinchGesture.delaysTouchesBegan = false
         pinchGesture.delegate = self
         addGestureRecognizer(pinchGesture)
 
@@ -1526,6 +1597,8 @@ final class MetalInkCanvasUIView: UIView {
         twoFingerUndoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         twoFingerUndoTap.numberOfTouchesRequired = 2
         twoFingerUndoTap.numberOfTapsRequired = 1
+        twoFingerUndoTap.delaysTouchesBegan = false
+        twoFingerUndoTap.cancelsTouchesInView = false
         twoFingerUndoTap.delegate = self
         addGestureRecognizer(twoFingerUndoTap)
 
@@ -1534,14 +1607,18 @@ final class MetalInkCanvasUIView: UIView {
         threeFingerRedoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         threeFingerRedoTap.numberOfTouchesRequired = 3
         threeFingerRedoTap.numberOfTapsRequired = 1
+        threeFingerRedoTap.delaysTouchesBegan = false
+        threeFingerRedoTap.cancelsTouchesInView = false
         threeFingerRedoTap.delegate = self
         addGestureRecognizer(threeFingerRedoTap)
 
-        // Single finger tap wakes auto-faded floating chrome (or clears lasso)
+        // Single finger tap wakes auto-faded floating chrome (or clears lasso) without stealing finger-draw dots
         singleFingerWakeTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         singleFingerWakeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         singleFingerWakeTap.numberOfTouchesRequired = 1
         singleFingerWakeTap.numberOfTapsRequired = 1
+        singleFingerWakeTap.delaysTouchesBegan = false
+        singleFingerWakeTap.cancelsTouchesInView = false
         singleFingerWakeTap.delegate = self
         addGestureRecognizer(singleFingerWakeTap)
 
@@ -1550,6 +1627,8 @@ final class MetalInkCanvasUIView: UIView {
         singleFingerDoubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         singleFingerDoubleTap.numberOfTouchesRequired = 1
         singleFingerDoubleTap.numberOfTapsRequired = 2
+        singleFingerDoubleTap.delaysTouchesBegan = false
+        singleFingerDoubleTap.cancelsTouchesInView = false
         singleFingerDoubleTap.delegate = self
         addGestureRecognizer(singleFingerDoubleTap)
 
@@ -1874,6 +1953,10 @@ final class MetalInkCanvasUIView: UIView {
         case .began:
             isPanning = true
             isPanFallbackPinching = false
+            let now = CACurrentMediaTime()
+            panBeganTime = now
+            cameraOffsetBeforePan = camera.offset
+            panCumulativeDistance = 0
             lastPanTouchCount = recognizer.numberOfTouches
             let initial = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
@@ -1882,7 +1965,7 @@ final class MetalInkCanvasUIView: UIView {
             panPerpAccum = 0
             panEffectiveAccum = .zero
             panVelocitySamples.removeAll(keepingCapacity: true)
-            panVelocitySamples.append(PanPositionSample(timestamp: CACurrentMediaTime(), position: .zero))
+            panVelocitySamples.append(PanPositionSample(timestamp: now, position: .zero))
             resetPullToAddIndicator()
             softImpact.prepare()
             if let twoFinger = twoFingerGeometry(from: recognizer) {
@@ -1965,6 +2048,7 @@ final class MetalInkCanvasUIView: UIView {
 
             let delta = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
+            panCumulativeDistance += hypot(delta.x, delta.y)
             let range = clampedOffsetRange(for: camera.zoom)
 
             if panAxisLock == .undecided {
@@ -2192,21 +2276,60 @@ final class MetalInkCanvasUIView: UIView {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         switch recognizer.state {
         case .began, .changed:
-            let viewPt = recognizer.location(in: self)
-            let pagePt = screenToActivePage(viewPt)
-            hoverState.isVisible = true
-            hoverState.viewPosition = viewPt
-            hoverState.pagePosition = pagePt
-            hoverState.altitude = recognizer.altitudeAngle
-            hoverState.azimuth = recognizer.azimuthAngle(in: self)
-            hoverState.zOffset = recognizer.zOffset
+            let now = CACurrentMediaTime()
+            let rawViewPt = recognizer.location(in: self)
+            let rawZ = min(max(recognizer.zOffset, 0.0), 1.0)
+            let rawAlt = recognizer.altitudeAngle
+            let rawAz = recognizer.azimuthAngle(in: self)
+            let rawRoll: CGFloat
             if #available(iOS 17.5, *) {
-                hoverState.rollAngle = recognizer.rollAngle
+                rawRoll = recognizer.rollAngle
             } else {
-                hoverState.rollAngle = 0
+                rawRoll = 0
             }
 
-            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke {
+            // Adaptive hover EMA: eliminates raw 10-12mm electromagnetic hover jitter while keeping
+            // near-instant responsiveness as the Pencil descends toward the glass.
+            if hoverState.isVisible && recognizer.state == .changed {
+                let posAlpha: CGFloat = rawZ < 0.25 ? 0.86 : 0.54
+                let angAlpha: CGFloat = 0.42
+                hoverState.viewPosition = CGPoint(
+                    x: hoverState.viewPosition.x + (rawViewPt.x - hoverState.viewPosition.x) * posAlpha,
+                    y: hoverState.viewPosition.y + (rawViewPt.y - hoverState.viewPosition.y) * posAlpha
+                )
+                hoverState.zOffset += (rawZ - hoverState.zOffset) * 0.55
+                hoverState.altitude += (rawAlt - hoverState.altitude) * angAlpha
+                let dAz = atan2(sin(rawAz - hoverState.azimuth), cos(rawAz - hoverState.azimuth))
+                hoverState.azimuth += dAz * angAlpha
+                let dRoll = atan2(sin(rawRoll - hoverState.rollAngle), cos(rawRoll - hoverState.rollAngle))
+                hoverState.rollAngle += dRoll * angAlpha
+            } else {
+                hoverState.isVisible = true
+                hoverState.viewPosition = rawViewPt
+                hoverState.zOffset = rawZ
+                hoverState.altitude = rawAlt
+                hoverState.azimuth = rawAz
+                hoverState.rollAngle = rawRoll
+            }
+
+            // Multi-page-aware local page coordinate for accurate stroke-eraser hover highlights.
+            let docPt = camera.screenToPage(hoverState.viewPosition)
+            let hoveredLayout = hitTestPageLayout(forDocPoint: docPt) ?? activePageLayout
+            let pagePt = CGPoint(
+                x: docPt.x - hoveredLayout.docFrame.minX,
+                y: docPt.y - hoveredLayout.docFrame.minY
+            )
+            hoverState.pagePosition = pagePt
+            lastHoverMoveTime = now
+
+            // Pre-warm ProMotion 120Hz before touch-down as Apple Pencil descends within ~5mm of glass!
+            if hoverState.zOffset < 0.45 {
+                keepWarmUntil = max(keepWarmUntil, now + 0.35)
+            }
+
+            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke &&
+                hoveredLayout.page.id == currentPage.id
+            {
                 var hitCount = 0
                 let radiusPt = max(toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
                 bridge.withHoverHitVertices(x: Float(pagePt.x), y: Float(pagePt.y), radiusPt: radiusPt) { buf in
@@ -2525,8 +2648,19 @@ final class MetalInkCanvasUIView: UIView {
             return
         }
 
-        // If a Pencil stroke begins, ensure finger pan/pinch gestures don't interfere
+        let now = CACurrentMediaTime()
+
+        // If a Pencil stroke begins, cancel finger pan/pinch AND revert any tiny accidental
+        // palm-heel nudge that occurred within 180ms right before the nib touched the glass!
         if touch.type == .pencil {
+            if isPanning && !isAnyPinching &&
+                (now - panBeganTime) < 0.18 &&
+                panCumulativeDistance < 44.0
+            {
+                camera.offset = cameraOffsetBeforePan
+                rawCameraOffset = cameraOffsetBeforePan
+                resetPullToAddIndicator()
+            }
             panGesture.isEnabled = false
             panGesture.isEnabled = true
             pinchGesture.isEnabled = false
@@ -2540,6 +2674,7 @@ final class MetalInkCanvasUIView: UIView {
         if let hitLayout = hitTestPageLayout(forDocPoint: docPt),
            hitLayout.index != activePageIndexInStack || hitLayout.page.id != currentPage.id
         {
+            flushPendingFastStampToInvalidation()
             activePageIndexInStack = hitLayout.index
             currentPage = hitLayout.page
             let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
@@ -2570,7 +2705,7 @@ final class MetalInkCanvasUIView: UIView {
         activeStylusTouch = touch
         lassoDragMode = .none
         hoverState.isVisible = false
-        activeStrokeStartTime = CACurrentMediaTime()
+        activeStrokeStartTime = now
         didSnapCurrentStroke = false
         lastReportedAutoFade = false
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
@@ -2579,12 +2714,19 @@ final class MetalInkCanvasUIView: UIView {
         store?.cancelPendingPageSave()
         store?.dismissPopoverIfNeeded()
 
-        let effectiveViewPt = activeRulerSnapEdge != .none
-            ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
-            : viewPt
-        let pagePt = screenToActivePage(effectiveViewPt)
-        lastStylusPagePoint = pagePt
+        lastStylusViewPoint = viewPt
         lastStylusMoveTime = activeStrokeStartTime
+        let initPagePt = screenToActivePage(
+            activeRulerSnapEdge != .none
+                ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
+                : viewPt
+        )
+        lastTouchSamplePagePt = initPagePt
+        prevTouchSamplePagePt = initPagePt
+        prev2TouchSamplePagePt = initPagePt
+        hasLastTouchSample = true
+        touchSampleCount = 1
+        consecutiveEmptyPredictedFrames = 0
 
         setStrokeActive(true)
         syncBrushToCore()
@@ -2636,22 +2778,64 @@ final class MetalInkCanvasUIView: UIView {
             coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
         let res = bridge.strokeAppend(coalescedScratch)
+        if let lastSample = coalescedScratch.last {
+            prev2TouchSamplePagePt = prevTouchSamplePagePt
+            prevTouchSamplePagePt = hasLastTouchSample ? lastTouchSamplePagePt : CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
+            lastTouchSamplePagePt = CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
+            hasLastTouchSample = true
+            touchSampleCount += 1
+        }
 
-        // Capture ephemeral predicted touches for zero-lag tail overlay
+        // Low-latency ephemeral predicted touches ("Reduce Latency"):
+        // Uses UIKit predicted touches when enabled, plus a calm 1-frame velocity-damped bridge
+        // ONLY on steady straight/gentle runs (`dot > 0.90`) so sharp corners (`w`/`v`/`z`) never overshoot.
         predictedScratch.removeAll(keepingCapacity: true)
-        if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            for pTouch in predicted {
-                predictedScratch.append(makeInputSample(from: pTouch, isPredicted: true))
+        if toolSettings.reduceLatency {
+            if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
+                consecutiveEmptyPredictedFrames = 0
+                for pTouch in predicted {
+                    predictedScratch.append(makeInputSample(from: pTouch, isPredicted: true))
+                }
+                _ = bridge.strokeSetPredicted(predictedScratch)
+            } else if consecutiveEmptyPredictedFrames == 0,
+                      touchSampleCount >= 3,
+                      let tail = coalescedScratch.last
+            {
+                consecutiveEmptyPredictedFrames = 1
+                let dx = lastTouchSamplePagePt.x - prevTouchSamplePagePt.x
+                let dy = lastTouchSamplePagePt.y - prevTouchSamplePagePt.y
+                let step = hypot(dx, dy)
+                let pdx = prevTouchSamplePagePt.x - prev2TouchSamplePagePt.x
+                let pdy = prevTouchSamplePagePt.y - prev2TouchSamplePagePt.y
+                let prevStep = hypot(pdx, pdy)
+                let aligned = (step > 2.2 && prevStep > 1.0) &&
+                    ((dx * pdx + dy * pdy) / (step * prevStep) > 0.90)
+                if aligned {
+                    let reach = min(step * 0.25, 2.2)
+                    let scale = reach / step
+                    var synth = tail
+                    synth.x += Float(dx * scale)
+                    synth.y += Float(dy * scale)
+                    synth.timestamp += (1.0 / 240.0)
+                    synth.estimation_id = 0
+                    synth.is_predicted = 1
+                    predictedScratch.append(synth)
+                    _ = bridge.strokeSetPredicted(predictedScratch)
+                } else {
+                    _ = bridge.strokeSetPredicted([])
+                }
+            } else {
+                consecutiveEmptyPredictedFrames += 1
+                _ = bridge.strokeSetPredicted([])
             }
-            _ = bridge.strokeSetPredicted(predictedScratch)
         } else {
             _ = bridge.strokeSetPredicted([])
         }
 
-        // Track movement for 350ms Hold-to-Snap stationary detector
-        let dist = hypot(pagePt.x - lastStylusPagePoint.x, pagePt.y - lastStylusPagePoint.y)
-        if dist > 2.2 {
-            lastStylusPagePoint = pagePt
+        // Track movement in screen points for zoom-independent 350ms Hold-to-Snap stationary detector
+        let dist = hypot(viewPt.x - lastStylusViewPoint.x, viewPt.y - lastStylusViewPoint.y)
+        if dist > 3.5 {
+            lastStylusViewPoint = viewPt
             lastStylusMoveTime = CACurrentMediaTime()
             if !didSnapCurrentStroke {
                 scheduleHoldToSnapCheck()
@@ -2750,6 +2934,12 @@ final class MetalInkCanvasUIView: UIView {
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
         cancelHoldToSnapTimer()
+        let now = CACurrentMediaTime()
+        if touch.type == .pencil {
+            lastPencilLiftTime = now
+        }
+        // Keep ProMotion display link warm for 450ms between letters/words (0% GPU while `!needsRender`).
+        keepWarmUntil = now + 0.45
         activeStylusTouch = nil
         lastReportedAutoFade = false
 
@@ -2801,7 +2991,10 @@ final class MetalInkCanvasUIView: UIView {
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         if res.committed_changed != 0 {
-            invalidateDirtyRect(res.dirty_rect, pageId: currentPage.id)
+            let canFastStamp = (res.erased_by_scribble == 0) &&
+                (toolSettings.activeTool == .pen || toolSettings.activeTool == .pencil) &&
+                !bridge.lastCommittedStrokeIsHighlighter()
+            commitStrokeDirtyRect(res.dirty_rect, canFastStamp: canFastStamp, pageId: currentPage.id)
             store?.scheduleDebouncedPageSave()
         } else {
             requestRedraw()
@@ -2960,9 +3153,36 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
             return gestureRecognizer is UIHoverGestureRecognizer
         }
 
+        // Never allow finger gestures while an Apple Pencil stroke is actively drawing
+        if activeStylusTouch != nil {
+            return false
+        }
+
         if touch.type == .direct {
             // Reject resting flat palm/wrist touches so they never hijack pinch or pan touch slots.
+            // Keep pinch tolerance generous (<= 58pt) so flat thumbs/fingertips always zoom reliably,
+            // while tightening single-finger pan/tap palm rejection while writing.
             if touch.majorRadius > 58.0 {
+                return false
+            }
+
+            if gestureRecognizer !== pinchGesture && !isAnyPinching {
+                if touch.majorRadius > 38.0 {
+                    return false
+                }
+                if (gestureRecognizer === panGesture && !toolSettings.drawWithFinger) ||
+                    gestureRecognizer === singleFingerWakeTap ||
+                    gestureRecognizer === singleFingerDoubleTap
+                {
+                    let recentlyWrote = hoverState.isVisible || (CACurrentMediaTime() - lastPencilLiftTime) < 0.16
+                    if recentlyWrote && touch.majorRadius > 26.0 {
+                        return false
+                    }
+                }
+            }
+
+            // When "Draw with Finger" is ON, don't let single-finger wake tap interfere with drawing dots
+            if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger {
                 return false
             }
 
