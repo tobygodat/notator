@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// Single calm draggable floating pen dock (52pt height, 26pt radius, Bottom-Center default).
-/// Snaps smoothly to Bottom, Left, Right, or Top using Apple's exponential momentum projection
-/// (`d = 0.998`) and under-damped spring (`damping: 0.82, response: 0.35`).
+/// Single calm draggable floating pen dock (58pt height, 29pt radius, Bottom-Center default).
+/// Uses `AnyLayout` to preserve view identity and drag velocity across edge snaps,
+/// `@Namespace` `matchedGeometryEffect` liquid sliding active indicators, `44×44pt` minimum hit
+/// targets on every item, and `PopoverAnchorPreferenceKey` bounds for trigger-origin popovers.
 struct FloatingPenDock: View {
     @Bindable var store: NotatorStore
     let containerSize: CGSize
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Namespace private var dockNamespace
     @State private var dragOffset: CGSize = .zero
 
     private var isHorizontal: Bool { store.dockEdge.isHorizontal }
@@ -17,28 +19,21 @@ struct FloatingPenDock: View {
     }
 
     var body: some View {
-        dockLayout
-            .padding(isHorizontal ? .horizontal : .vertical, 8)
-            .frame(
-                width: isHorizontal ? nil : NotatorTokens.Layout.penDockHeight,
-                height: isHorizontal ? NotatorTokens.Layout.penDockHeight : nil
-            )
-            .floatingPillSurface(cornerRadius: NotatorTokens.Layout.penDockRadius)
-            .offset(dragOffset)
-            .gesture(dockRepositionGesture)
-    }
+        let layout: AnyLayout = isHorizontal
+            ? AnyLayout(HStackLayout(spacing: 4))
+            : AnyLayout(VStackLayout(spacing: 4))
 
-    @ViewBuilder
-    private var dockLayout: some View {
-        if isHorizontal {
-            HStack(spacing: 2) {
-                dockItems
-            }
-        } else {
-            VStack(spacing: 2) {
-                dockItems
-            }
+        layout {
+            dockItems
         }
+        .padding(isHorizontal ? .horizontal : .vertical, 10)
+        .frame(
+            width: isHorizontal ? nil : NotatorTokens.Layout.penDockHeight,
+            height: isHorizontal ? NotatorTokens.Layout.penDockHeight : nil
+        )
+        .floatingPillSurface(cornerRadius: NotatorTokens.Layout.penDockRadius)
+        .offset(dragOffset)
+        .gesture(dockRepositionGesture)
     }
 
     @ViewBuilder
@@ -67,8 +62,8 @@ struct FloatingPenDock: View {
         Rectangle()
             .fill(NotatorTokens.borderSubtle)
             .frame(
-                width: isHorizontal ? 1 : 20,
-                height: isHorizontal ? 20 : 1
+                width: isHorizontal ? 1 : 22,
+                height: isHorizontal ? 22 : 1
             )
             .padding(isHorizontal ? .horizontal : .vertical, 4)
     }
@@ -82,24 +77,30 @@ struct FloatingPenDock: View {
         } label: {
             ZStack {
                 if isActive {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 21, style: .continuous)
                         .fill(NotatorTokens.accentSubtle)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 42, height: 42)
                         .overlay {
                             if differentiateWithoutColor {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                RoundedRectangle(cornerRadius: 21, style: .continuous)
                                     .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
                             }
                         }
+                        .modifier(OptionalMatchedGeometry(
+                            id: "activeToolPill",
+                            namespace: dockNamespace,
+                            enabled: !reduceMotion
+                        ))
                 }
                 Image(systemName: tool.symbolName)
-                    .font(.system(size: 17, weight: isActive ? .semibold : .regular))
+                    .font(.system(size: 19, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
             }
             .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle())
+        .popoverAnchor(.tool(tool))
         .accessibilityLabel(tool.displayName)
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
@@ -143,16 +144,19 @@ struct FloatingPenDock: View {
                 if isSelected {
                     Circle()
                         .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
-                        .frame(
-                            width: NotatorTokens.Layout.quickColorDotSize + 8,
-                            height: NotatorTokens.Layout.quickColorDotSize + 8
-                        )
+                        .frame(width: 32, height: 32)
+                        .modifier(OptionalMatchedGeometry(
+                            id: "activeColorRing",
+                            namespace: dockNamespace,
+                            enabled: !reduceMotion
+                        ))
                 }
             }
-            .frame(width: 38, height: NotatorTokens.Layout.minTouchTarget)
+            .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle())
+        .popoverAnchor(.colorSlot(slot))
         .accessibilityLabel(name)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -171,21 +175,27 @@ struct FloatingPenDock: View {
                 if isSelected {
                     Circle()
                         .fill(NotatorTokens.accentSubtle)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                         .overlay {
                             if differentiateWithoutColor {
                                 Circle().strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
                             }
                         }
+                        .modifier(OptionalMatchedGeometry(
+                            id: "activeSizeCircle",
+                            namespace: dockNamespace,
+                            enabled: !reduceMotion
+                        ))
                 }
                 Circle()
                     .fill(isSelected ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
                     .frame(width: diameter, height: diameter)
             }
-            .frame(width: 36, height: NotatorTokens.Layout.minTouchTarget)
+            .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle())
+        .popoverAnchor(.sizeSlot(slot))
         .accessibilityLabel(String(format: "Stroke width %.1f millimeters", mm))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -196,7 +206,9 @@ struct FloatingPenDock: View {
         DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
                 if store.activePopover != .none {
-                    store.activePopover = .none
+                    withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
+                        store.activePopover = .none
+                    }
                 }
                 dragOffset = value.translation
             }

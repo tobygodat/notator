@@ -1,20 +1,22 @@
 import SwiftUI
 
-/// Claude-inspired calm collapsible sidebar (280pt landscape / overlay drawer portrait).
-/// Header row: Serif `Notator` wordmark + circular terracotta `+` button (zero tagline).
-/// Compact search pill, core views with tabular counts, folders with inline `+`, and `#tag` pills.
+/// Claude-inspired calm collapsible sidebar (300pt ideal width / interactive overlay drawer in portrait).
+/// Header row: Serif `Notator` wordmark + instant terracotta `+` button with `.contextMenu` presets.
+/// 42pt search pill, core views with `@Namespace` sliding selection pill, folders with 44x44pt `+`, and `#tag` pills.
 struct LibrarySidebarView: View {
     @Bindable var store: NotatorStore
     var onSelectLibraryView: () -> Void
     var onNoteCreated: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var sidebarNamespace
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
     @FocusState private var folderFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header Row: Serif wordmark + circular terracotta `+` CTA (long-press quick paper/template menu)
+            // Header Row: Serif wordmark + instant 0ms tap `+` CTA (long-press contextMenu for presets)
             HStack(spacing: 12) {
                 Text("Notator")
                     .font(NotatorTokens.Typography.wordmark)
@@ -23,7 +25,23 @@ struct LibrarySidebarView: View {
 
                 Spacer()
 
-                Menu {
+                Button {
+                    store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
+                    onNoteCreated()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(NotatorTokens.accentPrimary)
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                    }
+                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .contextMenu {
                     Button {
                         store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
                         onNoteCreated()
@@ -54,33 +72,20 @@ struct LibrarySidebarView: View {
                     } label: {
                         Label("Grid · Dark Paper", systemImage: "grid")
                     }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(NotatorTokens.accentPrimary)
-                            .frame(width: 36, height: 36)
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                    }
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
-                } primaryAction: {
-                    store.createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
-                    onNoteCreated()
                 }
                 .accessibilityLabel("New Note")
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
 
-            // Search Pill
+            // Search Pill (42pt height, 21pt corner radius)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(NotatorTokens.inkMuted)
                 TextField("Search notes", text: $store.searchQuery)
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -93,24 +98,25 @@ struct LibrarySidebarView: View {
                         store.applyCurrentFilter()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
+                            .font(.system(size: 16))
                             .foregroundStyle(NotatorTokens.inkMuted)
+                            .frame(width: 32, height: 32)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NotatorPressButtonStyle())
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .padding(.horizontal, 14)
+            .frame(height: 42)
             .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 21, style: .continuous)
                     .fill(NotatorTokens.surfaceControl)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 21, style: .continuous)
                     .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
             )
             .padding(.horizontal, 16)
-            .padding(.bottom, 14)
+            .padding(.bottom, 16)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -136,11 +142,11 @@ struct LibrarySidebarView: View {
                         )
                     }
 
-                    // Folders Section (with inline `+` on section header only)
-                    VStack(alignment: .leading, spacing: 6) {
+                    // Folders Section (with 44x44pt `+` on section header)
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text("Folders")
-                                .font(NotatorTokens.Typography.metadata)
+                                .font(NotatorTokens.Typography.sectionLabel)
                                 .textCase(.uppercase)
                                 .foregroundStyle(NotatorTokens.inkMuted)
                             Spacer()
@@ -150,14 +156,15 @@ struct LibrarySidebarView: View {
                                 folderFieldFocused = true
                             } label: {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(NotatorTokens.inkSecondary)
-                                    .frame(width: 32, height: 32)
+                                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NotatorPressButtonStyle())
                             .accessibilityLabel("New Folder")
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.leading, 10)
 
                         if isCreatingFolder {
                             HStack(spacing: 8) {
@@ -169,13 +176,14 @@ struct LibrarySidebarView: View {
                                     .submitLabel(.done)
                                     .onSubmit { commitNewFolder() }
                                 Button("Add") { commitNewFolder() }
-                                    .font(NotatorTokens.Typography.controlLabel)
+                                    .font(NotatorTokens.Typography.menuRow)
                                     .foregroundStyle(NotatorTokens.accentText)
+                                    .buttonStyle(NotatorPressButtonStyle())
                             }
-                            .padding(.horizontal, 10)
-                            .frame(height: 44)
+                            .padding(.horizontal, 12)
+                            .frame(height: 46)
                             .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(NotatorTokens.surfaceControl)
                             )
                         }
@@ -201,30 +209,32 @@ struct LibrarySidebarView: View {
                     if !store.tags.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Tags")
-                                .font(NotatorTokens.Typography.metadata)
+                                .font(NotatorTokens.Typography.sectionLabel)
                                 .textCase(.uppercase)
                                 .foregroundStyle(NotatorTokens.inkMuted)
                                 .padding(.horizontal, 10)
 
-                            FlowLayout(spacing: 6) {
+                            FlowLayout(spacing: 8) {
                                 ForEach(store.tags) { tag in
                                     let selected = store.activeFilter == .tag(tag.id)
                                     Button {
-                                        store.activeFilter = selected ? .allNotes : .tag(tag.id)
+                                        withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                                            store.activeFilter = selected ? .allNotes : .tag(tag.id)
+                                        }
                                         store.applyCurrentFilter()
                                         onSelectLibraryView()
                                     } label: {
                                         Text("#\(tag.name)")
-                                            .font(NotatorTokens.Typography.tagPill)
+                                            .font(NotatorTokens.Typography.sectionLabel)
                                             .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
                                             .background(
                                                 Capsule()
                                                     .fill(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
                                             )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(NotatorPressButtonStyle())
                                 }
                             }
                             .padding(.horizontal, 6)
@@ -241,15 +251,17 @@ struct LibrarySidebarView: View {
     private func sidebarRow(title: String, symbol: String, count: Int, filter: LibraryFilter) -> some View {
         let isSelected = store.activeFilter == filter
         return Button {
-            store.activeFilter = filter
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                store.activeFilter = filter
+            }
             store.applyCurrentFilter()
             onSelectLibraryView()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(isSelected ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
-                    .frame(width: 22)
+                    .frame(width: 24)
 
                 Text(title)
                     .font(NotatorTokens.Typography.sidebarSection)
@@ -259,18 +271,25 @@ struct LibrarySidebarView: View {
                 Spacer()
 
                 Text("\(count)")
-                    .font(NotatorTokens.Typography.metadata)
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
-            .padding(.horizontal, 10)
-            .frame(minHeight: NotatorTokens.Layout.minTouchTarget)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? NotatorTokens.accentSubtle : .clear)
-            )
+            .padding(.horizontal, 12)
+            .frame(minHeight: 46)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(NotatorTokens.accentSubtle)
+                        .modifier(OptionalMatchedGeometry(
+                            id: "activeSidebarRow",
+                            namespace: sidebarNamespace,
+                            enabled: !reduceMotion
+                        ))
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
     }
 
     private func commitNewFolder() {

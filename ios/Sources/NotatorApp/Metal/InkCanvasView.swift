@@ -5,21 +5,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// Callbacks from the low-latency UIKit/Metal canvas back to SwiftUI chrome.
-@MainActor
-struct InkCanvasCallbacks {
-    var onStrokeActivityChanged: (_ isDrawing: Bool, _ nearChrome: Bool) -> Void
-    var onUndoRedoAvailabilityChanged: () -> Void
-    var onTwoFingerUndo: () -> Void
-    var onThreeFingerRedo: () -> Void
-    var onCanvasSingleTap: () -> Void
-    var onPencilDoubleTap: () -> Void
-    var onPencilSqueeze: (_ viewLocation: CGPoint) -> Void
-    var onZoomChanged: (_ zoom: CGFloat) -> Void
-    var onLassoSelectionChanged: (_ count: UInt32, _ screenBounds: CGRect?) -> Void
-    var onEraserStrokeEnded: () -> Void
-}
-
 /// Weak-target proxy that breaks the `CADisplayLink` retain cycle.
 @MainActor
 private final class DisplayLinkProxy: NSObject {
@@ -36,9 +21,9 @@ private final class DisplayLinkProxy: NSObject {
     }
 }
 
-/// High-frequency 240Hz Apple Pencil + 120Hz ProMotion Metal canvas (`CAMetalLayer`).
-/// Strictly demand-driven: `CADisplayLink` runs at 80–120Hz ONLY while drawing, panning,
-/// zooming, hovering, or dissolving, and pauses immediately on idle (0% GPU idle).
+/// High-frequency 240Hz Apple Pencil + locked 120Hz ProMotion Metal canvas (`CAMetalLayer`).
+/// Strictly demand-driven: `CADisplayLink` locks at 120Hz ONLY while drawing, panning,
+/// zooming, hovering, dissolving, or benchmarking, and pauses immediately on idle (0% GPU idle).
 @MainActor
 final class MetalInkCanvasUIView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -52,7 +37,7 @@ final class MetalInkCanvasUIView: UIView {
 
     private let bridge: NotatorBridge
     private let renderer: MetalInkRenderer?
-    private var callbacks: InkCanvasCallbacks
+    private weak var store: NotatorStore?
 
     var currentPage: PageSummary {
         didSet {
@@ -87,6 +72,11 @@ final class MetalInkCanvasUIView: UIView {
     private var displayLink: CADisplayLink? { displayLinkProxy?.displayLink }
     private var needsRender: Bool = true
     private var isUserInteracting: Bool = false
+    private var isBenchmarkActive: Bool = false
+
+    // Optional live benchmark hooks (nil during normal writing)
+    var benchmarkFrameTick: ((_ link: CADisplayLink, _ now: CFTimeInterval) -> Int?)?
+    var benchmarkRenderMetricsSink: ((_ frameId: Int, _ metrics: MetalInkRenderer.RenderMetrics) -> Void)?
 
     // Camera & fit-width tracking
     private(set) var camera = CanvasCamera()
@@ -106,6 +96,8 @@ final class MetalInkCanvasUIView: UIView {
     private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
     private var predictedScratch: [NotatorInputSample] = []
+    private var estimatedScratch: [NotatorInputSample] = []
+    private var lastReportedAutoFade: Bool = false
 
     // Dissolve animations (140ms ease-out after Scribble-to-Erase lift)
     private var dissolvingGroups: [DissolvingVertices] = []
@@ -127,17 +119,14 @@ final class MetalInkCanvasUIView: UIView {
     private var hoverGesture: UIHoverGestureRecognizer!
 
     init(
-        bridge: NotatorBridge,
-        renderer: MetalInkRenderer?,
-        page: PageSummary,
-        toolSettings: ToolSettings,
-        callbacks: InkCanvasCallbacks
+        store: NotatorStore,
+        page: PageSummary
     ) {
-        self.bridge = bridge
-        self.renderer = renderer
+        self.bridge = store.bridge
+        self.renderer = store.renderer
+        self.store = store
         self.currentPage = page
-        self.toolSettings = toolSettings
-        self.callbacks = callbacks
+        self.toolSettings = store.toolSettings
         super.init(frame: .zero)
 
         isMultipleTouchEnabled = true
@@ -145,6 +134,7 @@ final class MetalInkCanvasUIView: UIView {
         contentMode = .redraw
         coalescedScratch.reserveCapacity(32)
         predictedScratch.reserveCapacity(16)
+        estimatedScratch.reserveCapacity(32)
         scribbleSnapshotVertices.reserveCapacity(512)
 
         configureMetalLayer()
@@ -163,10 +153,6 @@ final class MetalInkCanvasUIView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func updateCallbacks(_ newCallbacks: InkCanvasCallbacks) {
-        self.callbacks = newCallbacks
-    }
-
     // MARK: - Layer & DisplayLink Configuration
 
     private func configureMetalLayer() {
@@ -175,7 +161,7 @@ final class MetalInkCanvasUIView: UIView {
         ml.pixelFormat = .bgra8Unorm
         ml.framebufferOnly = true
         ml.presentsWithTransaction = false
-        ml.maximumDrawableCount = 2
+        ml.maximumDrawableCount = 3
         ml.contentsScale = UIScreen.main.scale
     }
 
@@ -183,7 +169,7 @@ final class MetalInkCanvasUIView: UIView {
         let proxy = DisplayLinkProxy()
         proxy.owner = self
         let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         link.isPaused = true // Start idle (0% GPU) until first render request
         link.add(to: .main, forMode: .common)
         proxy.displayLink = link
@@ -212,11 +198,19 @@ final class MetalInkCanvasUIView: UIView {
         if !hasInitializedCamera && bounds.width > 10 && bounds.height > 10 {
             fitPageToViewport()
             hasInitializedCamera = true
+            store?.triggerLaunchBenchmarkIfRequested()
         }
         requestRedraw()
     }
 
     // MARK: - Demand-Driven Rendering
+
+    func setBenchmarkActive(_ active: Bool) {
+        isBenchmarkActive = active
+        if active {
+            requestRedraw()
+        }
+    }
 
     func requestRedraw() {
         needsRender = true
@@ -242,7 +236,7 @@ final class MetalInkCanvasUIView: UIView {
 
     func resetZoomToFitWidth() {
         fitPageToViewport()
-        callbacks.onZoomChanged(camera.zoom / max(fitWidthZoom, 0.01))
+        store?.currentRelativeZoom = camera.zoom / max(fitWidthZoom, 0.01)
         requestRedraw()
     }
 
@@ -265,6 +259,15 @@ final class MetalInkCanvasUIView: UIView {
     func handleDisplayLink(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
 
+        // Drive synthetic 240Hz->120Hz benchmark workload when active
+        var benchmarkFrameId: Int = -1
+        if isBenchmarkActive, let tick = benchmarkFrameTick {
+            if let fid = tick(link, now) {
+                benchmarkFrameId = fid
+            }
+            needsRender = true
+        }
+
         // Prune finished dissolve animations
         let hadDissolves = !dissolvingGroups.isEmpty
         dissolvingGroups.removeAll { $0.progress(at: now) >= 1.0 }
@@ -272,17 +275,17 @@ final class MetalInkCanvasUIView: UIView {
 
         if needsRender || animatingDissolve || hadDissolves {
             needsRender = false
-            drawFrame(now: now)
+            drawFrame(now: now, benchmarkFrameId: benchmarkFrameId)
         }
 
         // Pause immediately when completely idle -> 0% GPU/CPU usage!
-        let shouldStayAwake = needsRender || isUserInteracting || animatingDissolve || hoverState.isVisible
+        let shouldStayAwake = needsRender || isUserInteracting || isBenchmarkActive || animatingDissolve || hoverState.isVisible
         if !shouldStayAwake {
             link.isPaused = true
         }
     }
 
-    private func drawFrame(now: CFTimeInterval) {
+    private func drawFrame(now: CFTimeInterval, benchmarkFrameId: Int = -1) {
         guard let renderer else { return }
         let isDark = traitCollection.userInterfaceStyle == .dark
         let deskHex: UInt32 = isDark ? 0x141413 : 0xF2F0E8
@@ -297,9 +300,14 @@ final class MetalInkCanvasUIView: UIView {
             dissolvingVertices: dissolvingGroups,
             hoverState: hoverState,
             toolSettings: toolSettings,
-            currentTime: now
+            currentTime: now,
+            targetPresentationInterval: 1.0 / 120.0,
+            benchmarkFrameId: benchmarkFrameId
         )
-        renderer.render(into: metalLayer, state: state)
+        let metrics = renderer.render(into: metalLayer, state: state)
+        if benchmarkFrameId >= 0 {
+            benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
+        }
     }
 
     private func syncBrushToCore() {
@@ -368,6 +376,7 @@ final class MetalInkCanvasUIView: UIView {
         switch recognizer.state {
         case .began:
             isUserInteracting = true
+            store?.dismissPopoverIfNeeded()
         case .changed:
             let delta = recognizer.translation(in: self)
             camera.offset.x += delta.x
@@ -391,6 +400,7 @@ final class MetalInkCanvasUIView: UIView {
             isUserInteracting = true
             didTriggerDetentHaptic = false
             lightImpact.prepare()
+            store?.dismissPopoverIfNeeded()
         case .changed:
             let anchor = recognizer.location(in: self)
             let pageBefore = camera.screenToPage(anchor)
@@ -417,7 +427,7 @@ final class MetalInkCanvasUIView: UIView {
             )
             clampCameraOffset()
             recognizer.scale = 1.0
-            callbacks.onZoomChanged(camera.zoom / max(fitWidthZoom, 0.01))
+            store?.currentRelativeZoom = camera.zoom / max(fitWidthZoom, 0.01)
             requestRedraw()
         case .ended, .cancelled, .failed:
             isUserInteracting = false
@@ -430,13 +440,13 @@ final class MetalInkCanvasUIView: UIView {
     @objc private func handleTwoFingerTap() {
         guard activeStylusTouch == nil else { return }
         selectionFeedback.selectionChanged()
-        callbacks.onTwoFingerUndo()
+        store?.performUndo(showWhisperIfHidden: true)
     }
 
     @objc private func handleThreeFingerTap() {
         guard activeStylusTouch == nil else { return }
         selectionFeedback.selectionChanged()
-        callbacks.onThreeFingerRedo()
+        store?.performRedo(showWhisperIfHidden: true)
     }
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
@@ -446,11 +456,12 @@ final class MetalInkCanvasUIView: UIView {
             let bounds = bridge.lassoSelectedBounds().cgRect
             if !bounds.insetBy(dx: -12, dy: -12).contains(pagePt) {
                 bridge.lassoClear()
-                callbacks.onLassoSelectionChanged(0, nil)
+                store?.lassoSelectedCount = 0
+                store?.lassoSelectionScreenRect = nil
                 requestRedraw()
             }
         }
-        callbacks.onCanvasSingleTap()
+        store?.wakeChromeFromTap()
     }
 
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
@@ -531,7 +542,12 @@ final class MetalInkCanvasUIView: UIView {
         hoverState.isVisible = false
         activeStrokeStartTime = CACurrentMediaTime()
         didSnapCurrentStroke = false
+        lastReportedAutoFade = false
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
+
+        // Zero-latency ink-on-glass: cancel pending save and dismiss open popover immediately
+        store?.cancelPendingPageSave()
+        store?.dismissPopoverIfNeeded()
 
         let viewPt = touch.location(in: self)
         let pagePt = camera.screenToPage(viewPt)
@@ -548,7 +564,8 @@ final class MetalInkCanvasUIView: UIView {
                 return
             } else {
                 bridge.lassoClear()
-                callbacks.onLassoSelectionChanged(0, nil)
+                store?.lassoSelectedCount = 0
+                store?.lassoSelectionScreenRect = nil
             }
         }
 
@@ -623,21 +640,20 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
-        // Patch delayed wireless Apple Pencil force/altitude/azimuth packets in-place!
-        var anyDirty = false
+        // Batch delayed wireless Apple Pencil force/altitude/azimuth packets into ONE FFI call.
+        // Only invalidate cached committed tiles when `committed_changed != 0`; active-stroke-only
+        // updates trigger `requestRedraw()` with ZERO mid-stroke tile invalidations!
+        estimatedScratch.removeAll(keepingCapacity: true)
         for touch in touches {
             guard touch.estimationUpdateIndex != nil else { continue }
-            let sample = makeInputSample(from: touch, isPredicted: false)
-            let dirty = bridge.updateEstimatedSample(sample)
-            if !dirty.isEmpty {
-                renderer?.tileCache.invalidate(
-                    pageId: currentPage.id,
-                    dirtyPageRect: dirty.cgRect.insetBy(dx: -8, dy: -8)
-                )
-                anyDirty = true
-            }
+            estimatedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
-        if anyDirty {
+        guard !estimatedScratch.isEmpty else { return }
+
+        let res = bridge.updateEstimatedSamples(estimatedScratch)
+        if res.committed_changed != 0 && !res.dirty_rect.isEmpty {
+            invalidateDirtyRect(res.dirty_rect)
+        } else if res.active_changed != 0 {
             requestRedraw()
         }
     }
@@ -656,14 +672,14 @@ final class MetalInkCanvasUIView: UIView {
         cancelHoldToSnapTimer()
         activeStylusTouch = nil
         isUserInteracting = false
-        callbacks.onStrokeActivityChanged(false, false)
+        lastReportedAutoFade = false
 
         if isDraggingLassoSelection {
             isDraggingLassoSelection = false
             _ = bridge.lassoCommitTransform()
-            _ = bridge.saveActivePage()
+            store?.scheduleDebouncedPageSave()
             invalidateAllTiles()
-            callbacks.onUndoRedoAvailabilityChanged()
+            store?.refreshUndoRedoState()
             notifyLassoBounds()
             return
         }
@@ -702,17 +718,17 @@ final class MetalInkCanvasUIView: UIView {
 
         if res.committed_changed != 0 {
             invalidateDirtyRect(res.dirty_rect)
-            _ = bridge.saveActivePage()
+            store?.scheduleDebouncedPageSave()
         } else {
             requestRedraw()
         }
 
-        callbacks.onUndoRedoAvailabilityChanged()
+        store?.refreshUndoRedoState()
 
         if toolSettings.activeTool == .lasso {
             notifyLassoBounds()
         } else if toolSettings.activeTool == .eraser && toolSettings.eraserAutoDeselect {
-            callbacks.onEraserStrokeEnded()
+            store?.autoDeselectEraserIfNeeded()
         }
     }
 
@@ -723,11 +739,16 @@ final class MetalInkCanvasUIView: UIView {
             requestRedraw()
         }
 
-        // Distraction-free auto-fade trigger: near top/bottom chrome (24pt) or sustained > 1.2s
-        let nearTop = viewPoint.y < (safeAreaInsets.top + 80)
-        let nearBottom = viewPoint.y > (bounds.height - safeAreaInsets.bottom - 92)
+        // Distraction-free auto-fade trigger: near top/bottom chrome or sustained > 1.2s.
+        // Only notify store on state edge transition to eliminate 240Hz @Observable churn.
+        let nearTop = viewPoint.y < (safeAreaInsets.top + 84)
+        let nearBottom = viewPoint.y > (bounds.height - safeAreaInsets.bottom - 96)
         let sustained = (CACurrentMediaTime() - activeStrokeStartTime) > 1.2
-        callbacks.onStrokeActivityChanged(true, nearTop || nearBottom || sustained)
+        let shouldFade = nearTop || nearBottom || sustained
+        if shouldFade && !lastReportedAutoFade {
+            lastReportedAutoFade = true
+            store?.setChromeAutoFaded(true)
+        }
     }
 
     // MARK: - 350ms Hold-to-Snap Shape Timer
@@ -765,18 +786,21 @@ final class MetalInkCanvasUIView: UIView {
     private func notifyLassoBounds() {
         let count = bridge.lassoSelectedCount()
         guard count > 0 else {
-            callbacks.onLassoSelectionChanged(0, nil)
+            store?.lassoSelectedCount = 0
+            store?.lassoSelectionScreenRect = nil
             return
         }
         let pageRect = bridge.lassoSelectedBounds().cgRect
         guard !pageRect.isNull else {
-            callbacks.onLassoSelectionChanged(0, nil)
+            store?.lassoSelectedCount = 0
+            store?.lassoSelectionScreenRect = nil
             return
         }
         let tl = camera.pageToScreen(pageRect.origin)
         let br = camera.pageToScreen(CGPoint(x: pageRect.maxX, y: pageRect.maxY))
         let screenRect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
-        callbacks.onLassoSelectionChanged(count, screenRect)
+        store?.lassoSelectedCount = count
+        store?.lassoSelectionScreenRect = screenRect
     }
 
     // MARK: - UITouch -> NotatorInputSample
@@ -846,7 +870,7 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
         let action = UIPencilInteraction.preferredTapAction
         guard action != .ignore else { return }
         selectionFeedback.selectionChanged()
-        callbacks.onPencilDoubleTap()
+        store?.toggleToolAndEraser()
     }
 
     @available(iOS 17.5, *)
@@ -866,7 +890,7 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
         } else {
             location = CGPoint(x: bounds.midX, y: bounds.midY)
         }
-        callbacks.onPencilSqueeze(location)
+        store?.toggleSqueezePalette(at: location)
     }
 }
 
@@ -875,25 +899,25 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
 struct InkCanvasRepresentable: UIViewRepresentable {
     let store: NotatorStore
     let page: PageSummary
+    let toolSettings: ToolSettings
+    let canvasRevision: Int
 
     func makeUIView(context: Context) -> MetalInkCanvasUIView {
-        let view = MetalInkCanvasUIView(
-            bridge: store.bridge,
-            renderer: store.renderer,
-            page: page,
-            toolSettings: store.toolSettings,
-            callbacks: makeCallbacks()
-        )
+        let view = MetalInkCanvasUIView(store: store, page: page)
         store.attachCanvasView(view)
+        context.coordinator.lastRevision = canvasRevision
         return view
     }
 
     func updateUIView(_ uiView: MetalInkCanvasUIView, context: Context) {
-        uiView.updateCallbacks(makeCallbacks())
-        uiView.currentPage = page
-        uiView.toolSettings = store.toolSettings
-        if store.canvasRevision != context.coordinator.lastRevision {
-            context.coordinator.lastRevision = store.canvasRevision
+        if uiView.currentPage != page {
+            uiView.currentPage = page
+        }
+        if uiView.toolSettings != toolSettings {
+            uiView.toolSettings = toolSettings
+        }
+        if canvasRevision != context.coordinator.lastRevision {
+            context.coordinator.lastRevision = canvasRevision
             uiView.invalidateAllTiles()
         }
     }
@@ -904,41 +928,5 @@ struct InkCanvasRepresentable: UIViewRepresentable {
 
     final class Coordinator {
         var lastRevision: Int = 0
-    }
-
-    private func makeCallbacks() -> InkCanvasCallbacks {
-        InkCanvasCallbacks(
-            onStrokeActivityChanged: { isDrawing, nearChrome in
-                store.handleCanvasStrokeActivity(isDrawing: isDrawing, nearChrome: nearChrome)
-            },
-            onUndoRedoAvailabilityChanged: {
-                store.refreshUndoRedoState()
-            },
-            onTwoFingerUndo: {
-                store.performUndo(showWhisperIfHidden: true)
-            },
-            onThreeFingerRedo: {
-                store.performRedo(showWhisperIfHidden: true)
-            },
-            onCanvasSingleTap: {
-                store.wakeChromeFromTap()
-            },
-            onPencilDoubleTap: {
-                store.toggleToolAndEraser()
-            },
-            onPencilSqueeze: { viewLocation in
-                store.toggleSqueezePalette(at: viewLocation)
-            },
-            onZoomChanged: { relativeZoom in
-                store.currentRelativeZoom = relativeZoom
-            },
-            onLassoSelectionChanged: { count, screenBounds in
-                store.lassoSelectedCount = count
-                store.lassoSelectionScreenRect = screenBounds
-            },
-            onEraserStrokeEnded: {
-                store.autoDeselectEraserIfNeeded()
-            }
-        )
     }
 }

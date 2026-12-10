@@ -1,12 +1,15 @@
 import SwiftUI
 
 /// Calm Grid / List notebook library canvas with live vector page-1 preview thumbnails,
-/// 2 lines max below cards (`Title` + `4 pages · 2h ago`), and native context actions.
+/// 2 lines max below cards (`Title` + `4 pages · 2h ago`), liquid Grid/List switcher,
+/// tactile pointer-down feedback, and native context actions.
 struct LibraryGridView: View {
     @Bindable var store: NotatorStore
     var onToggleSidebar: () -> Void
     var onOpenNotebook: (String) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var layoutModeNamespace
     @State private var renamingNotebook: NotebookItem? = nil
     @State private var renameDraft: String = ""
     @State private var taggingNotebook: NotebookItem? = nil
@@ -32,16 +35,16 @@ struct LibraryGridView: View {
     var body: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                // Single sparse header row (Sidebar button, editorial serif title, Grid/List toggle + New Note)
+                // Single sparse header row (48pt Sidebar pill, serif title, liquid Grid/List pill)
                 HStack(spacing: 12) {
                     Button(action: onToggleSidebar) {
                         Image(systemName: "sidebar.left")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(NotatorTokens.inkPrimary)
-                            .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
-                            .floatingPillSurface(cornerRadius: 22)
+                            .frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
+                            .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NotatorPressButtonStyle())
                     .accessibilityLabel("Toggle Sidebar")
 
                     Text(headerTitle)
@@ -52,17 +55,18 @@ struct LibraryGridView: View {
 
                     Spacer()
 
-                    // Grid / List segmented pill
+                    // Grid / List liquid segmented pill
                     HStack(spacing: 2) {
                         layoutToggleButton(mode: .grid, symbol: "square.grid.2x2")
                         layoutToggleButton(mode: .list, symbol: "list.bullet")
                     }
                     .padding(4)
-                    .floatingPillSurface(cornerRadius: 22)
+                    .frame(height: NotatorTokens.Layout.topPillHeight)
+                    .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 14)
+                .padding(.top, NotatorTokens.Layout.chromeInset)
+                .padding(.bottom, 16)
 
                 if store.notebooks.isEmpty {
                     emptyLibraryState
@@ -126,18 +130,30 @@ struct LibraryGridView: View {
     private func layoutToggleButton(mode: LibraryLayoutMode, symbol: String) -> some View {
         let active = store.layoutMode == mode
         return Button {
-            store.layoutMode = mode
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                store.layoutMode = mode
+            }
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(active ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
-                .frame(width: 36, height: 34)
-                .background(
-                    Capsule().fill(active ? NotatorTokens.accentSubtle : .clear)
-                )
+                .frame(width: 40, height: 40)
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(NotatorTokens.accentSubtle)
+                            .modifier(OptionalMatchedGeometry(
+                                id: "layoutModePill",
+                                namespace: layoutModeNamespace,
+                                enabled: !reduceMotion
+                            ))
+                    }
+                }
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle())
         .accessibilityLabel(mode == .grid ? "Grid View" : "List View")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     // MARK: - Grid Layout (3-4 cols landscape / 2-3 portrait, 16pt gutter)
@@ -192,10 +208,10 @@ struct LibraryGridView: View {
 
                     if notebook.isPinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(NotatorTokens.accentPrimary)
                             .padding(7)
-                            .background(Circle().fill(NotatorTokens.surfacePopover.opacity(0.92)))
+                            .background(Circle().fill(NotatorTokens.surfacePopover.opacity(0.95)))
                             .padding(8)
                     }
                 }
@@ -217,7 +233,7 @@ struct LibraryGridView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle(scale: 0.98))
         .contextMenu { notebookContextMenu(notebook) }
     }
 
@@ -254,7 +270,7 @@ struct LibraryGridView: View {
 
                             if notebook.isPinned {
                                 Image(systemName: "pin.fill")
-                                    .font(.caption2)
+                                    .font(.footnote)
                                     .foregroundStyle(NotatorTokens.accentPrimary)
                             }
 
@@ -269,7 +285,7 @@ struct LibraryGridView: View {
                         .background(NotatorTokens.surfaceSidebar)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NotatorRowPressStyle(cornerRadius: 0))
                     .contextMenu { notebookContextMenu(notebook) }
                 }
             }
@@ -294,13 +310,13 @@ struct LibraryGridView: View {
                 }
             } label: {
                 Label("New Note", systemImage: "plus")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(Color.white)
-                    .padding(.horizontal, 18)
-                    .frame(height: 44)
+                    .padding(.horizontal, 20)
+                    .frame(height: 48)
                     .background(Capsule().fill(NotatorTokens.accentPrimary))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NotatorPressButtonStyle())
             Spacer()
         }
         .frame(maxWidth: .infinity)

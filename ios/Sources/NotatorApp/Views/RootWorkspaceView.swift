@@ -1,13 +1,16 @@
 import SwiftUI
+import UIKit
 
-/// Root workspace switching smoothly between the Claude-inspired 280pt collapsible sidebar
-/// (NavigationSplitView on wide landscape / swipeable drawer with scrim on portrait) and
-/// either the Library grid/list or the full-bleed edge-to-edge Metal editor canvas.
+/// Root workspace switching smoothly between the Claude-inspired 300pt collapsible sidebar
+/// (`NavigationSplitView` on wide landscape / interactive 1:1 finger-only drawer with rubber-banding
+/// & momentum projection on portrait) and either the Library grid/list or the full-bleed Metal canvas.
 public struct RootWorkspaceView: View {
     @Bindable var store: NotatorStore
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPortraitDrawerOpen: Bool = false
+    @State private var drawerDragTranslation: CGFloat = 0
+    @State private var isDraggingDrawer: Bool = false
 
     public init(store: NotatorStore) {
         self.store = store
@@ -25,20 +28,20 @@ public struct RootWorkspaceView: View {
                             store.closeActiveNotebookToLibrary()
                         },
                         onNoteCreated: {
-                            withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                            withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                                 store.columnVisibility = .detailOnly
                             }
                         }
                     )
                     .navigationSplitViewColumnWidth(
-                        min: NotatorTokens.Layout.sidebarWidth,
+                        min: 280,
                         ideal: NotatorTokens.Layout.sidebarWidth,
-                        max: 300
+                        max: 320
                     )
                     .toolbar(.hidden, for: .navigationBar)
                 } detail: {
                     detailContent(onToggleSidebar: {
-                        withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                             store.columnVisibility = (store.columnVisibility == .detailOnly) ? .all : .detailOnly
                         }
                     })
@@ -46,52 +49,113 @@ public struct RootWorkspaceView: View {
                 }
                 .navigationSplitViewStyle(.balanced)
             } else {
-                // Portrait / Split View / Slide Over: swipeable overlay drawer with `scrim.modal`
+                // Portrait / Split View / Slide Over: 1:1 interactive finger-only edge drawer
+                let drawerWidth = min(NotatorTokens.Layout.sidebarWidth, geo.size.width * 0.82)
+                let baseX: CGFloat = isPortraitDrawerOpen ? 0 : -drawerWidth
+                let rawX = baseX + drawerDragTranslation
+                let drawerOffsetX: CGFloat = if rawX > 0 {
+                    NotatorTokens.Motion.rubberband(offset: rawX, dimension: drawerWidth)
+                } else {
+                    max(-drawerWidth, rawX)
+                }
+                let progress = min(max((drawerOffsetX + drawerWidth) / max(drawerWidth, 1), 0), 1)
+                let showDrawerLayer = isPortraitDrawerOpen || isDraggingDrawer || progress > 0.001
+
                 ZStack(alignment: .leading) {
                     detailContent(onToggleSidebar: {
-                        withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                             isPortraitDrawerOpen.toggle()
+                            drawerDragTranslation = 0
                         }
                     })
 
-                    if isPortraitDrawerOpen {
+                    // Direct-touch-only left-edge pan strip (ignores Apple Pencil touches unconditionally!)
+                    if !isPortraitDrawerOpen {
+                        DirectTouchEdgePanOverlay(
+                            isOpen: false,
+                            edgeWidth: 24,
+                            onDragChanged: { tx in
+                                isDraggingDrawer = true
+                                drawerDragTranslation = max(0, tx)
+                            },
+                            onDragEnded: { tx, vx in
+                                finishPortraitDrawerDrag(
+                                    translationX: tx,
+                                    velocityX: vx,
+                                    drawerWidth: drawerWidth
+                                )
+                            }
+                        )
+                        .ignoresSafeArea()
+                    }
+
+                    if showDrawerLayer {
                         NotatorTokens.scrimModal
+                            .opacity(Double(progress))
                             .ignoresSafeArea()
+                            .allowsHitTesting(isPortraitDrawerOpen)
                             .onTapGesture {
-                                withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                                withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                                     isPortraitDrawerOpen = false
+                                    drawerDragTranslation = 0
                                 }
                             }
-                            .transition(.opacity)
 
                         LibrarySidebarView(
                             store: store,
                             onSelectLibraryView: {
                                 store.closeActiveNotebookToLibrary()
-                                withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                                withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                                     isPortraitDrawerOpen = false
+                                    drawerDragTranslation = 0
                                 }
                             },
                             onNoteCreated: {
-                                withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                                withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                                     isPortraitDrawerOpen = false
+                                    drawerDragTranslation = 0
                                 }
                             }
                         )
-                        .frame(width: min(NotatorTokens.Layout.sidebarWidth, geo.size.width * 0.82))
+                        .frame(width: drawerWidth)
                         .overlay(alignment: .trailing) {
                             Rectangle()
                                 .fill(NotatorTokens.borderHairline)
                                 .frame(width: 1)
                                 .ignoresSafeArea()
                         }
-                        .transition(reduceMotion ? .opacity : .move(edge: .leading))
+                        .offset(x: reduceMotion ? 0 : drawerOffsetX)
+                        .opacity(reduceMotion ? Double(progress) : 1.0)
+                        .gesture(
+                            DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                                .onChanged { value in
+                                    isDraggingDrawer = true
+                                    drawerDragTranslation = value.translation.width
+                                }
+                                .onEnded { value in
+                                    finishPortraitDrawerDrag(
+                                        translationX: value.translation.width,
+                                        velocityX: value.velocity.width,
+                                        drawerWidth: drawerWidth
+                                    )
+                                }
+                        )
                     }
                 }
-                .gesture(leftEdgeSwipeGesture)
             }
         }
         .tint(NotatorTokens.accentPrimary)
+    }
+
+    private func finishPortraitDrawerDrag(translationX: CGFloat, velocityX: CGFloat, drawerWidth: CGFloat) {
+        let baseX: CGFloat = isPortraitDrawerOpen ? 0 : -drawerWidth
+        let projectedEndX = baseX + translationX + NotatorTokens.Motion.project(velocity: velocityX)
+        let shouldOpen = projectedEndX > -drawerWidth * 0.48
+        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
+            isPortraitDrawerOpen = shouldOpen
+            drawerDragTranslation = 0
+            isDraggingDrawer = false
+        }
     }
 
     @ViewBuilder
@@ -104,27 +168,92 @@ public struct RootWorkspaceView: View {
                 onToggleSidebar: onToggleSidebar,
                 onOpenNotebook: { id in
                     store.openNotebook(id: id)
-                    withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                         store.columnVisibility = .detailOnly
                         isPortraitDrawerOpen = false
+                        drawerDragTranslation = 0
                     }
                 }
             )
         }
     }
+}
 
-    private var leftEdgeSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .global)
-            .onEnded { value in
-                if !isPortraitDrawerOpen && value.startLocation.x < 28 && value.translation.width > 52 {
-                    withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
-                        isPortraitDrawerOpen = true
-                    }
-                } else if isPortraitDrawerOpen && value.translation.width < -52 {
-                    withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
-                        isPortraitDrawerOpen = false
-                    }
-                }
-            }
+// MARK: - Direct-Touch-Only Left-Edge Drawer Gesture (Never Steals Apple Pencil Touches)
+
+private struct DirectTouchEdgePanOverlay: UIViewRepresentable {
+    let isOpen: Bool
+    let edgeWidth: CGFloat
+    var onDragChanged: (_ translationX: CGFloat) -> Void
+    var onDragEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
+
+    func makeUIView(context: Context) -> EdgePanPassThroughView {
+        let view = EdgePanPassThroughView()
+        view.backgroundColor = .clear
+        view.edgeWidth = edgeWidth
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+        return view
+    }
+
+    func updateUIView(_ uiView: EdgePanPassThroughView, context: Context) {
+        uiView.edgeWidth = edgeWidth
+        uiView.onDragChanged = onDragChanged
+        uiView.onDragEnded = onDragEnded
+    }
+}
+
+@MainActor
+private final class EdgePanPassThroughView: UIView, UIGestureRecognizerDelegate {
+    var edgeWidth: CGFloat = 24
+    var onDragChanged: ((_ translationX: CGFloat) -> Void)?
+    var onDragEnded: ((_ translationX: CGFloat, _ velocityX: CGFloat) -> Void)?
+
+    private var edgePan: UIPanGestureRecognizer!
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        edgePan = UIPanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+        edgePan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        edgePan.maximumNumberOfTouches = 1
+        edgePan.delegate = self
+        addGestureRecognizer(edgePan)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        // Strictly ignore Apple Pencil touches so writing near the left edge is never intercepted!
+        if let touches = event?.allTouches, touches.contains(where: { $0.type == .pencil }) {
+            return false
+        }
+        return point.x >= 0 && point.x <= edgeWidth
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        touch.type == .direct
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === edgePan else { return true }
+        let vel = edgePan.velocity(in: self)
+        // Require intentional rightward horizontal swipe from the left edge
+        return vel.x > 0 && abs(vel.x) > abs(vel.y) * 1.1
+    }
+
+    @objc private func handleEdgePan(_ recognizer: UIPanGestureRecognizer) {
+        let tx = recognizer.translation(in: self).x
+        let vx = recognizer.velocity(in: self).x
+        switch recognizer.state {
+        case .began, .changed:
+            onDragChanged?(tx)
+        case .ended, .cancelled, .failed:
+            onDragEnded?(tx, vx)
+        default:
+            break
+        }
     }
 }

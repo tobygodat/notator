@@ -299,6 +299,14 @@ public final class NotatorBridge {
         return notator_update_estimated_sample(engine, sample)
     }
 
+    public func updateEstimatedSamples(_ samples: [NotatorInputSample]) -> NotatorEstimationUpdateResult {
+        guard let engine, !samples.isEmpty else { return Self.emptyEstimationResult }
+        return samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return Self.emptyEstimationResult }
+            return notator_update_estimated_samples(engine, base, buf.count)
+        }
+    }
+
     public func strokeHoldSnap() -> NotatorStrokeUpdateResult {
         guard let engine else { return Self.emptyUpdateResult }
         return notator_stroke_hold_snap(engine)
@@ -500,6 +508,13 @@ public final class NotatorBridge {
         committed_changed: 0,
         erased_by_scribble: 0,
         _pad: 0
+    )
+
+    private static let emptyEstimationResult = NotatorEstimationUpdateResult(
+        dirty_rect: emptyRect,
+        committed_changed: 0,
+        active_changed: 0,
+        _pad: (0, 0, 0, 0, 0, 0)
     )
 
     private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {

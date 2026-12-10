@@ -13,7 +13,13 @@ public enum ActiveCanvasPopover: Equatable, Sendable {
     case colorPalette(slotIndex: Int)
     case sizeSlider(slotIndex: Int)
     case pageSettings
-    case pageInfo
+    case overflowMenu
+    case pageInfo(fromOverflow: Bool)
+
+    public var isPageInfo: Bool {
+        if case .pageInfo = self { return true }
+        return false
+    }
 }
 
 /// Root `@MainActor @Observable` state store bridging `NotatorBridge`, `MetalInkRenderer`,
@@ -74,7 +80,16 @@ public final class NotatorStore {
     // Exported PDF share URL
     public var exportedPDFURL: URL? = nil
 
+    // Built-in 120Hz Benchmark Harness state
+    public var isBenchmarkRunning: Bool = false
+    public var benchmarkProgressText: String? = nil
+    public var latestBenchmarkReport: InkBenchmarkReport? = nil
+
     private var whisperDismissTask: Task<Void, Never>?
+    private var pendingSaveTask: Task<Void, Never>?
+    private var hasPendingPageSave: Bool = false
+    private let benchmarkRunner = InkBenchmarkRunner()
+    private var didTriggerLaunchBenchmark: Bool = false
 
     public var activePage: PageSummary? {
         guard let nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else {
@@ -162,7 +177,7 @@ public final class NotatorStore {
     }
 
     public func openNotebook(id: String) {
-        _ = bridge.saveActivePage()
+        flushPendingPageSave(force: true)
         guard let detail = bridge.getNotebookDetail(id: id) else { return }
         activeNotebook = detail
         activePageIndex = 0
@@ -180,8 +195,8 @@ public final class NotatorStore {
     }
 
     public func closeActiveNotebookToLibrary() {
-        _ = bridge.saveActivePage()
-        markThumbnailsDirty()
+        flushPendingPageSave(force: true)
+        markThumbnailsDirty(pageId: activePage?.id)
         activeNotebook = nil
         activePopover = .none
         isSqueezePaletteVisible = false
@@ -279,7 +294,7 @@ public final class NotatorStore {
         guard let nb = activeNotebook, nb.pages.indices.contains(index), index != activePageIndex else {
             return
         }
-        _ = bridge.saveActivePage()
+        flushPendingPageSave(force: true)
         activePageIndex = index
         let page = nb.pages[index]
         _ = bridge.openPage(id: page.id)
@@ -295,7 +310,7 @@ public final class NotatorStore {
         let surface = activePage?.paperSurface ?? .warmAlabaster
         let template = activePage?.template ?? .dotted
         guard bridge.addPage(notebookId: nb.id, surface: surface, template: template) != nil else { return }
-        _ = bridge.saveActivePage()
+        flushPendingPageSave(force: true)
         if let refreshed = bridge.getNotebookDetail(id: nb.id) {
             activeNotebook = refreshed
             let nextIndex = max(0, refreshed.pages.count - 1)
@@ -325,15 +340,15 @@ public final class NotatorStore {
         activeNotebook = nb
         syncBrush()
         canvasView?.invalidateAllTiles()
-        markThumbnailsDirty()
+        markThumbnailsDirty(pageId: current.id)
         reloadLibrary()
     }
 
     public func clearActivePage() {
         let dirty = bridge.clearPage()
-        _ = bridge.saveActivePage()
+        flushPendingPageSave(force: true)
         canvasView?.invalidateDirtyRect(dirty)
-        markThumbnailsDirty()
+        markThumbnailsDirty(pageId: activePage?.id)
         refreshUndoRedoState()
     }
 
@@ -431,7 +446,7 @@ public final class NotatorStore {
     public func performUndo(showWhisperIfHidden: Bool = false) {
         guard bridge.canUndo() else { return }
         let dirty = bridge.undo()
-        _ = bridge.saveActivePage()
+        scheduleDebouncedPageSave()
         canvasView?.invalidateDirtyRect(dirty)
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
@@ -442,7 +457,7 @@ public final class NotatorStore {
     public func performRedo(showWhisperIfHidden: Bool = false) {
         guard bridge.canRedo() else { return }
         let dirty = bridge.redo()
-        _ = bridge.saveActivePage()
+        scheduleDebouncedPageSave()
         canvasView?.invalidateDirtyRect(dirty)
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
@@ -452,32 +467,76 @@ public final class NotatorStore {
 
     public func deleteLassoSelection() {
         let dirty = bridge.lassoDeleteSelected()
-        _ = bridge.saveActivePage()
+        scheduleDebouncedPageSave()
         lassoSelectedCount = 0
         lassoSelectionScreenRect = nil
         canvasView?.invalidateDirtyRect(dirty)
         refreshUndoRedoState()
     }
 
-    public func refreshUndoRedoState() {
-        canUndo = bridge.canUndo()
-        canRedo = bridge.canRedo()
-        markThumbnailsDirty()
+    // MARK: - Debounced Main-Actor SQLite Persistence (Zero Between-Word Stalls)
+
+    /// Debounces SQLite WAL flash I/O by 350ms after pen lift; cancelled immediately when the next stroke starts.
+    public func scheduleDebouncedPageSave() {
+        hasPendingPageSave = true
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.hasPendingPageSave else { return }
+            self.hasPendingPageSave = false
+            _ = self.bridge.saveActivePage()
+        }
     }
 
-    public func markThumbnailsDirty() {
+    public func cancelPendingPageSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+    }
+
+    public func flushPendingPageSave(force: Bool = false) {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard force || hasPendingPageSave else { return }
+        hasPendingPageSave = false
+        _ = bridge.saveActivePage()
+    }
+
+    public func refreshUndoRedoState() {
+        let nextUndo = bridge.canUndo()
+        let nextRedo = bridge.canRedo()
+        if canUndo != nextUndo { canUndo = nextUndo }
+        if canRedo != nextRedo { canRedo = nextRedo }
+        markThumbnailsDirty(pageId: activePage?.id)
+    }
+
+    public func markThumbnailsDirty(pageId: String? = nil) {
         thumbnailRevision &+= 1
-        PageThumbnailCache.shared.invalidateAll()
+        if let pageId {
+            PageThumbnailCache.shared.invalidate(pageId: pageId)
+        } else {
+            PageThumbnailCache.shared.invalidateAll()
+        }
+    }
+
+    /// Fast no-op-guarded popover dismissal so 120Hz canvas touches never trigger redundant `@Observable` writes.
+    public func dismissPopoverIfNeeded() {
+        if isSqueezePaletteVisible {
+            isSqueezePaletteVisible = false
+        }
+        if activePopover != .none {
+            activePopover = .none
+        }
+    }
+
+    /// No-op-guarded auto-fade transition so mid-stroke moves never churn SwiftUI layout.
+    public func setChromeAutoFaded(_ faded: Bool) {
+        guard isChromeAutoFaded != faded else { return }
+        isChromeAutoFaded = faded
     }
 
     public func handleCanvasStrokeActivity(isDrawing: Bool, nearChrome: Bool) {
         if isDrawing {
-            if isSqueezePaletteVisible {
-                isSqueezePaletteVisible = false
-            }
-            if activePopover != .none {
-                activePopover = .none
-            }
+            dismissPopoverIfNeeded()
             if nearChrome && !isChromeAutoFaded {
                 isChromeAutoFaded = true
             }
@@ -513,12 +572,48 @@ public final class NotatorStore {
         canvasView?.resetZoomToFitWidth()
     }
 
+    // MARK: - 120Hz On-Device Ink Benchmark Harness
+
+    public func startBenchmark(iterations: Int = 5) {
+        guard !isBenchmarkRunning, let canvasView else { return }
+        isBenchmarkRunning = true
+        benchmarkProgressText = "Preparing 200-stroke page…"
+        benchmarkRunner.start(
+            store: self,
+            canvasView: canvasView,
+            iterations: iterations,
+            onProgress: { [weak self] _, _, status in
+                self?.benchmarkProgressText = status
+            },
+            onComplete: { [weak self] report in
+                self?.isBenchmarkRunning = false
+                self?.benchmarkProgressText = nil
+                self?.latestBenchmarkReport = report
+            }
+        )
+    }
+
+    public func cancelBenchmark() {
+        benchmarkRunner.cancel()
+        isBenchmarkRunning = false
+        benchmarkProgressText = nil
+    }
+
+    func triggerLaunchBenchmarkIfRequested() {
+        guard !didTriggerLaunchBenchmark, InkBenchmarkRunner.isLaunchBenchmarkRequested else { return }
+        didTriggerLaunchBenchmark = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            self?.startBenchmark(iterations: InkBenchmarkRunner.launchIterations)
+        }
+    }
+
     // MARK: - Vector PDF Export
 
     public func exportNotebookPDF(notebookId: String? = nil) -> URL? {
         let targetId = notebookId ?? activeNotebook?.id
         guard let targetId, let detail = bridge.getNotebookDetail(id: targetId) else { return nil }
-        _ = bridge.saveActivePage()
+        flushPendingPageSave(force: true)
 
         var exportPages: [ExportPageData] = []
         exportPages.reserveCapacity(detail.pages.count)

@@ -2,13 +2,14 @@ import CNotatorCore
 import SwiftUI
 import UIKit
 
-// MARK: - Bounded Raster Thumbnail Cache (Color-Batched CGMutablePath -> UIImage)
+// MARK: - Bounded Per-Page Raster Thumbnail Cache (Color-Batched CGMutablePath -> UIImage)
 
 @MainActor
 final class PageThumbnailCache {
     static let shared = PageThumbnailCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    private var keysByPageId: [String: Set<NSString>] = [:]
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
@@ -25,8 +26,16 @@ final class PageThumbnailCache {
         }
     }
 
+    func invalidate(pageId: String) {
+        guard let keys = keysByPageId.removeValue(forKey: pageId) else { return }
+        for key in keys {
+            cache.removeObject(forKey: key)
+        }
+    }
+
     func invalidateAll() {
         cache.removeAllObjects()
+        keysByPageId.removeAll(keepingCapacity: false)
     }
 
     func thumbnail(
@@ -46,7 +55,7 @@ final class PageThumbnailCache {
         let pixelW = Int(round(CGFloat(w) * scale))
         let pixelH = Int(round(CGFloat(h) * scale))
 
-        let key = "\(pageId ?? "empty")|\(revision)|\(surface.rawValue)|\(template.rawValue)|\(pixelW)x\(pixelH)" as NSString
+        let key = "\(pageId ?? "empty")|\(surface.rawValue)|\(template.rawValue)|\(pixelW)x\(pixelH)" as NSString
         if let cached = cache.object(forKey: key) {
             return cached
         }
@@ -108,6 +117,9 @@ final class PageThumbnailCache {
         }
 
         cache.setObject(image, forKey: key, cost: pixelW * pixelH * 4)
+        if let pageId {
+            keysByPageId[pageId, default: []].insert(key)
+        }
         return image
     }
 
@@ -217,8 +229,7 @@ final class PageThumbnailCache {
         cg.restoreGState()
     }
 
-    /// Batches contiguous same-color triangles into a single `CGMutablePath` per color run
-    /// (one CoreGraphics fill call per stroke/color instead of one per triangle).
+    /// Batches contiguous same-color triangles into a single `CGMutablePath` per color run.
     private func drawBatchedTriangles(
         _ verts: [NotatorInkVertex],
         in cg: CGContext,
@@ -286,7 +297,7 @@ final class PageThumbnailCache {
     }
 }
 
-// MARK: - Cached Raster Page Thumbnail View (Paper Surface + Template + Rust Stroke Vertices)
+// MARK: - Cached Raster Page Thumbnail View
 
 struct PageVectorThumbnailView: View {
     let bridge: NotatorBridge
@@ -323,14 +334,18 @@ struct PageVectorThumbnailView: View {
     }
 }
 
-// MARK: - Tool Settings Popover
+// MARK: - Tool Settings Popover (332pt Claude Card)
 
 struct ToolSettingsPopover: View {
     @Bindable var store: NotatorStore
     let tool: ToolKind
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(tool.displayName)
+                .font(NotatorTokens.Typography.popoverHeader)
+                .foregroundStyle(NotatorTokens.inkPrimary)
+
             switch tool {
             case .pen:
                 penControls
@@ -344,9 +359,7 @@ struct ToolSettingsPopover: View {
                 EmptyView()
             }
         }
-        .padding(16)
-        .frame(width: 268)
-        .solidPopoverSurface()
+        .padding(NotatorTokens.Layout.popoverPadding)
         .onChange(of: store.toolSettings) { _, _ in
             store.syncBrush()
         }
@@ -354,117 +367,116 @@ struct ToolSettingsPopover: View {
 
     @ViewBuilder
     private var penControls: some View {
-        Picker("Pen Tip", selection: $store.toolSettings.penTip) {
-            ForEach(PenTip.allCases) { tip in
-                Text(tip.displayName).tag(tip)
-            }
-        }
-        .pickerStyle(.segmented)
+        NotatorSegmentedControl(
+            options: PenTip.allCases,
+            selection: $store.toolSettings.penTip,
+            title: \.displayName
+        )
 
         Divider().overlay(NotatorTokens.borderSubtle)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Stabilization")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                 Spacer()
                 Text("\(Int(round(store.toolSettings.smoothing * 100)))%")
-                    .font(NotatorTokens.Typography.metadata)
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
-            Slider(value: $store.toolSettings.smoothing, in: 0...1)
-                .tint(NotatorTokens.accentPrimary)
+            NotatorFluidSlider(value: $store.toolSettings.smoothing, in: 0...1)
         }
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Pressure Dynamics")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                 Spacer()
                 Text("\(Int(round(store.toolSettings.pressureDynamics * 100)))%")
-                    .font(NotatorTokens.Typography.metadata)
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
-            Slider(value: $store.toolSettings.pressureDynamics, in: 0...1)
-                .tint(NotatorTokens.accentPrimary)
+            NotatorFluidSlider(value: $store.toolSettings.pressureDynamics, in: 0...1)
         }
 
         Toggle("Clean Ink", isOn: $store.toolSettings.cleanInk)
-            .font(NotatorTokens.Typography.controlLabel)
+            .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
             .tint(NotatorTokens.accentPrimary)
+            .frame(minHeight: 40)
     }
 
     @ViewBuilder
     private var pencilControls: some View {
         Toggle("Tilt to Shade", isOn: $store.toolSettings.pencilTiltToShade)
-            .font(NotatorTokens.Typography.controlLabel)
+            .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
             .tint(NotatorTokens.accentPrimary)
+            .frame(minHeight: 40)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Texture Softness")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                 Spacer()
                 Text("\(Int(round(store.toolSettings.pencilSoftness * 100)))%")
-                    .font(NotatorTokens.Typography.metadata)
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
-            Slider(value: $store.toolSettings.pencilSoftness, in: 0.1...1.0)
-                .tint(NotatorTokens.accentPrimary)
+            NotatorFluidSlider(value: $store.toolSettings.pencilSoftness, in: 0.1...1.0)
         }
     }
 
     @ViewBuilder
     private var highlighterControls: some View {
         Toggle("Straight-Line Snap", isOn: $store.toolSettings.highlighterStraightLineSnap)
-            .font(NotatorTokens.Typography.controlLabel)
+            .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
             .tint(NotatorTokens.accentPrimary)
+            .frame(minHeight: 40)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Opacity")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                 Spacer()
                 Text("\(Int(round(store.toolSettings.highlighterOpacity * 100)))%")
-                    .font(NotatorTokens.Typography.metadata)
+                    .font(NotatorTokens.Typography.numericReadout)
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
-            Slider(value: $store.toolSettings.highlighterOpacity, in: 0.15...0.60)
-                .tint(NotatorTokens.accentPrimary)
+            NotatorFluidSlider(value: $store.toolSettings.highlighterOpacity, in: 0.15...0.60)
         }
     }
 
     @ViewBuilder
     private var eraserControls: some View {
-        Picker("Eraser Mode", selection: $store.toolSettings.eraserMode) {
-            ForEach(EraserMode.allCases) { mode in
-                Text(mode.displayName).tag(mode)
-            }
-        }
-        .pickerStyle(.segmented)
+        NotatorSegmentedControl(
+            options: EraserMode.allCases,
+            selection: $store.toolSettings.eraserMode,
+            title: \.displayName
+        )
 
         Divider().overlay(NotatorTokens.borderSubtle)
 
         Toggle("Auto-Deselect", isOn: $store.toolSettings.eraserAutoDeselect)
-            .font(NotatorTokens.Typography.controlLabel)
+            .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
             .tint(NotatorTokens.accentPrimary)
+            .frame(minHeight: 40)
 
         Toggle("Highlighter Only", isOn: $store.toolSettings.eraserHighlighterOnly)
-            .font(NotatorTokens.Typography.controlLabel)
+            .font(NotatorTokens.Typography.menuRow)
             .foregroundStyle(NotatorTokens.inkPrimary)
             .tint(NotatorTokens.accentPrimary)
+            .frame(minHeight: 40)
     }
 }
 
-// MARK: - Color Palette Popover (4x2 Claude Ink Grid + Custom ColorPicker)
+// MARK: - Color Palette Popover (320pt Claude Card — 4×2 Swatches + Full-Width Custom Ink)
 
 struct ColorPalettePopover: View {
     @Bindable var store: NotatorStore
@@ -480,19 +492,24 @@ struct ColorPalettePopover: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isHighlighter ? "Highlighter" : "Ink Color")
+                .font(NotatorTokens.Typography.popoverHeader)
+                .foregroundStyle(NotatorTokens.inkPrimary)
+
             if isHighlighter {
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     ForEach(Array(NotatorTokens.highlighterSwatches.enumerated()), id: \.element.id) { idx, swatch in
                         let selected = store.toolSettings.selectedHighlighterIndex == idx
                         swatchButton(color: swatch.color(for: currentSurface), name: swatch.name, isSelected: selected) {
                             store.toolSettings.selectedHighlighterIndex = idx
                             store.syncBrush()
                         }
+                        .frame(maxWidth: .infinity)
                     }
                 }
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(44), spacing: 8), count: 4), spacing: 10) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
                     ForEach(Array(NotatorTokens.inkSwatches.enumerated()), id: \.element.id) { idx, swatch in
                         let selected = store.toolSettings.customInkRGBA8 == nil &&
                             store.toolSettings.selectedInkSwatchIndex == idx
@@ -511,7 +528,7 @@ struct ColorPalettePopover: View {
 
                 HStack {
                     Text("Custom Ink")
-                        .font(NotatorTokens.Typography.controlLabel)
+                        .font(NotatorTokens.Typography.menuRow)
                         .foregroundStyle(NotatorTokens.inkPrimary)
                     Spacer()
                     ColorPicker("", selection: $customColor, supportsOpacity: false)
@@ -522,10 +539,10 @@ struct ColorPalettePopover: View {
                             store.syncBrush()
                         }
                 }
+                .frame(height: 44)
             }
         }
-        .padding(14)
-        .solidPopoverSurface()
+        .padding(18)
     }
 
     private func swatchButton(color: Color, name: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -533,23 +550,24 @@ struct ColorPalettePopover: View {
             ZStack {
                 Circle()
                     .fill(color)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 34, height: 34)
                     .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 1))
                 if isSelected {
                     Circle()
-                        .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
-                        .frame(width: 36, height: 36)
+                        .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2.2)
+                        .frame(width: 42, height: 42)
                 }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: 48, height: 48)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotatorPressButtonStyle())
         .accessibilityLabel(name)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-// MARK: - Continuous Stroke Size Slider Popover (0.2mm - 6.0mm + Live Curve Preview)
+// MARK: - Continuous Stroke Size Slider Popover (324pt Claude Card + 72pt Curve Preview)
 
 struct SizeSliderPopover: View {
     @Bindable var store: NotatorStore
@@ -570,52 +588,53 @@ struct SizeSliderPopover: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Stroke Width")
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                Spacer()
+                Text(String(format: "%.1f mm", store.toolSettings.quickSizePresetsMM[slotIndex]))
+                    .font(NotatorTokens.Typography.numericReadout)
+                    .foregroundStyle(NotatorTokens.accentText)
+            }
+
             // Live rendered stroke curve preview on current paper surface
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(currentSurface.fillColor)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(NotatorTokens.borderSubtle, lineWidth: 1)
                     )
                 Canvas { ctx, size in
                     var path = Path()
                     let yMid = size.height * 0.5
-                    path.move(to: CGPoint(x: 20, y: yMid + 4))
+                    path.move(to: CGPoint(x: 24, y: yMid + 5))
                     path.addCurve(
-                        to: CGPoint(x: size.width - 20, y: yMid - 3),
-                        control1: CGPoint(x: size.width * 0.35, y: yMid - 14),
-                        control2: CGPoint(x: size.width * 0.65, y: yMid + 14)
+                        to: CGPoint(x: size.width - 24, y: yMid - 4),
+                        control1: CGPoint(x: size.width * 0.35, y: yMid - 18),
+                        control2: CGPoint(x: size.width * 0.65, y: yMid + 18)
                     )
                     let rgba = store.toolSettings.resolvedStrokeSIMD(for: currentSurface)
                     let col = Color(.sRGB, red: Double(rgba.x), green: Double(rgba.y), blue: Double(rgba.z), opacity: Double(rgba.w))
-                    let strokeWidth = max(CGFloat(store.toolSettings.quickSizePresetsMM[slotIndex]) * 2.835, 1.0)
+                    let strokeWidth = max(CGFloat(store.toolSettings.quickSizePresetsMM[slotIndex]) * 2.835, 1.2)
                     ctx.stroke(
                         path,
                         with: .color(col),
-                        style: StrokeStyle(lineWidth: min(strokeWidth, 24), lineCap: .round, lineJoin: .round)
+                        style: StrokeStyle(lineWidth: min(strokeWidth, 26), lineCap: .round, lineJoin: .round)
                     )
                 }
             }
-            .frame(height: 54)
+            .frame(height: 72)
 
-            HStack(spacing: 10) {
-                Slider(value: sizeBinding, in: 0.2...6.0)
-                    .tint(NotatorTokens.accentPrimary)
-                Text(String(format: "%.1f mm", store.toolSettings.quickSizePresetsMM[slotIndex]))
-                    .font(NotatorTokens.Typography.metadata)
-                    .foregroundStyle(NotatorTokens.inkSecondary)
-                    .frame(width: 48, alignment: .trailing)
-            }
+            NotatorFluidSlider(value: sizeBinding, in: 0.2...6.0)
         }
-        .padding(14)
-        .frame(width: 248)
-        .solidPopoverSurface()
+        .padding(NotatorTokens.Layout.popoverPadding)
     }
 }
 
-// MARK: - Page Strip, Paper Surface & Template Popover
+// MARK: - Page Strip, Paper Surface & Template Popover (360pt Claude Card)
 
 struct PageSettingsPopover: View {
     @Bindable var store: NotatorStore
@@ -629,17 +648,28 @@ struct PageSettingsPopover: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Horizontal page thumbnail strip + Add Page button
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Pages & Paper")
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                Spacer()
+                let count = max(store.activeNotebook?.pages.count ?? 1, 1)
+                Text("\(min(store.activePageIndex + 1, count)) of \(count)")
+                    .font(NotatorTokens.Typography.numericReadout)
+                    .foregroundStyle(NotatorTokens.inkSecondary)
+            }
+
+            // Horizontal page thumbnail strip + Add Page button (68×88pt)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     if let nb = store.activeNotebook {
                         ForEach(Array(nb.pages.enumerated()), id: \.element.id) { idx, page in
                             let selected = idx == store.activePageIndex
                             Button {
                                 store.selectPage(at: idx)
                             } label: {
-                                VStack(spacing: 4) {
+                                VStack(spacing: 6) {
                                     PageVectorThumbnailView(
                                         bridge: store.bridge,
                                         pageId: page.id,
@@ -649,10 +679,10 @@ struct PageSettingsPopover: View {
                                         heightPt: page.heightPoints,
                                         revision: store.thumbnailRevision
                                     )
-                                    .frame(width: 56, height: 72)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .frame(width: 68, height: 88)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .strokeBorder(
                                                 selected ? NotatorTokens.accentPrimary : NotatorTokens.borderHairline,
                                                 lineWidth: selected ? 2 : 1
@@ -663,32 +693,32 @@ struct PageSettingsPopover: View {
                                         .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NotatorPressButtonStyle())
                         }
                     }
 
                     Button {
                         store.addPageToActiveNotebook()
                     } label: {
-                        VStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        VStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(NotatorTokens.surfaceControl)
-                                .frame(width: 56, height: 72)
+                                .frame(width: 68, height: 88)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(NotatorTokens.borderHairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                                 )
                                 .overlay {
                                     Image(systemName: "plus")
-                                        .font(.system(size: 18, weight: .medium))
+                                        .font(.system(size: 20, weight: .medium))
                                         .foregroundStyle(NotatorTokens.accentPrimary)
                                 }
                             Text("Add")
-                                .font(NotatorTokens.Typography.metadata)
+                                .font(NotatorTokens.Typography.sectionLabel)
                                 .foregroundStyle(NotatorTokens.accentText)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NotatorPressButtonStyle())
                     .accessibilityLabel("Add Page")
                 }
                 .padding(.vertical, 2)
@@ -696,10 +726,10 @@ struct PageSettingsPopover: View {
 
             Divider().overlay(NotatorTokens.borderSubtle)
 
-            // 4 Paper Surface Swatches
-            VStack(alignment: .leading, spacing: 8) {
+            // 4 Paper Surface Swatches (76×44pt, 13pt labels)
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Paper Surface")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.sectionLabel)
                     .foregroundStyle(NotatorTokens.inkSecondary)
 
                 HStack(spacing: 10) {
@@ -708,34 +738,35 @@ struct PageSettingsPopover: View {
                         Button {
                             store.updateActivePageAppearance(surface: surface)
                         } label: {
-                            VStack(spacing: 4) {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            VStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .fill(surface.fillColor)
-                                    .frame(width: 60, height: 36)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .strokeBorder(
                                                 selected ? NotatorTokens.accentPrimary : NotatorTokens.borderHairline,
                                                 lineWidth: selected ? 2 : 1
                                             )
                                     )
                                 Text(surface.shortName)
-                                    .font(.caption2)
+                                    .font(NotatorTokens.Typography.sectionLabel)
                                     .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
                                     .lineLimit(1)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NotatorPressButtonStyle())
                     }
                 }
             }
 
             Divider().overlay(NotatorTokens.borderSubtle)
 
-            // 6 Paper Templates
-            VStack(alignment: .leading, spacing: 8) {
+            // 6 Paper Templates (3-col grid, 44pt tall chips)
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Template")
-                    .font(NotatorTokens.Typography.controlLabel)
+                    .font(NotatorTokens.Typography.sectionLabel)
                     .foregroundStyle(NotatorTokens.inkSecondary)
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
@@ -744,40 +775,277 @@ struct PageSettingsPopover: View {
                         Button {
                             store.updateActivePageAppearance(template: template)
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 6) {
                                 Image(systemName: template.symbolName)
-                                    .font(.caption)
+                                    .font(.system(size: 13, weight: .medium))
                                 Text(template.displayName)
-                                    .font(NotatorTokens.Typography.controlLabel)
+                                    .font(NotatorTokens.Typography.sectionLabel)
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
-                            .frame(height: 36)
+                            .frame(height: 44)
                             .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
                             .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     .fill(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(selected ? NotatorTokens.accentPrimary : .clear, lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(selected ? NotatorTokens.accentPrimary : .clear, lineWidth: 1.2)
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(NotatorPressButtonStyle())
                     }
                 }
             }
         }
-        .padding(16)
-        .frame(width: 304)
-        .solidPopoverSurface()
+        .padding(NotatorTokens.Layout.popoverPadding)
     }
 }
 
-// MARK: - Page Info Popover
+// MARK: - Custom Claude-Grade Anchored Overflow Menu Popover (320pt Card, 48pt Rows)
+
+struct OverflowMenuPopover: View {
+    @Bindable var store: NotatorStore
+    let isCompactWidth: Bool
+    var onExportPDF: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var confirmClearArmed: Bool = false
+    @State private var clearResetTask: Task<Void, Never>?
+
+    var body: some View {
+        let strokeCount = store.bridge.pageStrokeCount()
+        let zoomPct = Int(round(store.currentRelativeZoom * 100))
+
+        VStack(alignment: .leading, spacing: 2) {
+            if isCompactWidth {
+                let count = max(store.activeNotebook?.pages.count ?? 1, 1)
+                let current = min(store.activePageIndex + 1, count)
+
+                menuActionRow(
+                    title: "Pages",
+                    symbol: "doc.on.doc",
+                    trailingText: "\(current) / \(count)",
+                    showChevron: true
+                ) {
+                    withAnimation(NotatorTokens.Motion.popoverIn(reduceMotion: reduceMotion)) {
+                        store.activePopover = .pageSettings
+                    }
+                }
+
+                if store.canRedo {
+                    menuActionRow(title: "Redo", symbol: "arrow.uturn.forward") {
+                        store.performRedo()
+                        dismiss()
+                    }
+                }
+
+                sectionDivider
+            }
+
+            // Document Actions
+            menuActionRow(title: "Export PDF", symbol: "square.and.arrow.up") {
+                dismiss()
+                onExportPDF()
+            }
+
+            menuActionRow(
+                title: "Fit Width",
+                symbol: "arrow.up.left.and.arrow.down.right",
+                trailingText: "\(zoomPct)%"
+            ) {
+                store.resetZoom()
+                dismiss()
+            }
+
+            sectionDivider
+
+            // Writing & Pencil (inline switches that keep the menu open!)
+            menuToggleRow(
+                title: "Handwriting Smoothing",
+                symbol: "scribble.variable",
+                isOn: $store.toolSettings.cleanInk
+            )
+            menuToggleRow(
+                title: "Scribble to Erase",
+                symbol: "eraser.line.dashed",
+                isOn: $store.toolSettings.scribbleToEraseEnabled
+            )
+            menuToggleRow(
+                title: "Hold to Snap Shapes",
+                symbol: "pentagon",
+                isOn: $store.toolSettings.holdToSnapEnabled
+            )
+            menuToggleRow(
+                title: "Draw with Finger",
+                symbol: "hand.draw",
+                isOn: $store.toolSettings.drawWithFinger
+            )
+
+            sectionDivider
+
+            // Workspace & Diagnostics
+            menuActionRow(title: "Focus Mode", symbol: "eye.slash") {
+                withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
+                    store.activePopover = .none
+                    store.focusMode = true
+                }
+            }
+
+            menuActionRow(
+                title: "Page Info",
+                symbol: "info.circle",
+                trailingText: "\(strokeCount) strokes",
+                showChevron: true
+            ) {
+                withAnimation(NotatorTokens.Motion.popoverIn(reduceMotion: reduceMotion)) {
+                    store.activePopover = .pageInfo(fromOverflow: true)
+                }
+            }
+
+            menuActionRow(
+                title: "Run 120Hz Benchmark",
+                symbol: "gauge.with.dots.needle.67percent"
+            ) {
+                dismiss()
+                store.startBenchmark(iterations: 5)
+            }
+
+            sectionDivider
+
+            // Two-Tap Inline Destructive Clear Page Confirmation
+            Button {
+                if confirmClearArmed {
+                    clearResetTask?.cancel()
+                    confirmClearArmed = false
+                    store.clearActivePage()
+                    dismiss()
+                } else {
+                    withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                        confirmClearArmed = true
+                    }
+                    clearResetTask?.cancel()
+                    clearResetTask = Task {
+                        try? await Task.sleep(for: .milliseconds(2500))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                            confirmClearArmed = false
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: confirmClearArmed ? "exclamationmark.triangle.fill" : "trash")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(NotatorTokens.semanticDestructive)
+                        .frame(width: 22)
+                    Text(confirmClearArmed ? "Tap again to clear" : "Clear Page")
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.semanticDestructive)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .frame(height: NotatorTokens.Layout.menuRowHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(confirmClearArmed ? NotatorTokens.semanticDestructive.opacity(0.14) : .clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorRowPressStyle(isDestructive: true))
+        }
+        .padding(10)
+        .onChange(of: store.toolSettings) { _, _ in
+            store.syncBrush()
+        }
+        .onDisappear {
+            clearResetTask?.cancel()
+            confirmClearArmed = false
+        }
+    }
+
+    private var sectionDivider: some View {
+        Rectangle()
+            .fill(NotatorTokens.borderSubtle)
+            .frame(height: 1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+    }
+
+    private func menuActionRow(
+        title: String,
+        symbol: String,
+        trailingText: String? = nil,
+        showChevron: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(NotatorTokens.inkSecondary)
+                    .frame(width: 22)
+                Text(title)
+                    .font(NotatorTokens.Typography.menuRow)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                    .lineLimit(1)
+                Spacer()
+                if let trailingText {
+                    Text(trailingText)
+                        .font(NotatorTokens.Typography.numericReadout)
+                        .foregroundStyle(NotatorTokens.inkSecondary)
+                }
+                if showChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(NotatorTokens.inkMuted)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: NotatorTokens.Layout.menuRowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(NotatorRowPressStyle())
+    }
+
+    private func menuToggleRow(
+        title: String,
+        symbol: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(NotatorTokens.inkSecondary)
+                .frame(width: 22)
+            Text(title)
+                .font(NotatorTokens.Typography.menuRow)
+                .foregroundStyle(NotatorTokens.inkPrimary)
+                .lineLimit(1)
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .tint(NotatorTokens.accentPrimary)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: NotatorTokens.Layout.menuRowHeight)
+    }
+
+    private func dismiss() {
+        withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
+            store.activePopover = .none
+        }
+    }
+}
+
+// MARK: - Page Info Popover (300pt Claude Card, Morphs Back to Overflow)
 
 struct PageInfoPopover: View {
-    let store: NotatorStore
+    @Bindable var store: NotatorStore
+    let showBackButton: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let strokes = store.bridge.pageStrokeCount()
@@ -785,6 +1053,31 @@ struct PageInfoPopover: View {
         let kbString = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
 
         VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if showBackButton {
+                    Button {
+                        withAnimation(NotatorTokens.Motion.popoverIn(reduceMotion: reduceMotion)) {
+                            store.activePopover = .overflowMenu
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(NotatorTokens.accentText)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(NotatorTokens.surfaceControl))
+                    }
+                    .buttonStyle(NotatorPressButtonStyle())
+                    .accessibilityLabel("Back to More Options")
+                }
+
+                Text("Page Info")
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                Spacer()
+            }
+
+            Divider().overlay(NotatorTokens.borderSubtle)
+
             infoRow(label: "Strokes", value: "\(strokes)")
             infoRow(label: "Vector Size", value: kbString)
             if let page = store.activePage {
@@ -793,25 +1086,24 @@ struct PageInfoPopover: View {
                 infoRow(label: "Zoom", value: "\(Int(round(store.currentRelativeZoom * 100)))%")
             }
         }
-        .padding(16)
-        .frame(width: 224)
-        .solidPopoverSurface()
+        .padding(NotatorTokens.Layout.popoverPadding)
     }
 
     private func infoRow(label: String, value: String) -> some View {
         HStack {
             Text(label)
-                .font(NotatorTokens.Typography.controlLabel)
+                .font(NotatorTokens.Typography.menuRow)
                 .foregroundStyle(NotatorTokens.inkSecondary)
             Spacer()
             Text(value)
-                .font(NotatorTokens.Typography.metadata)
+                .font(NotatorTokens.Typography.numericReadout)
                 .foregroundStyle(NotatorTokens.inkPrimary)
         }
+        .frame(height: 36)
     }
 }
 
-// MARK: - Apple Pencil Pro Squeeze Compact Floating Palette (Anchored Beside Nib)
+// MARK: - Apple Pencil Pro Squeeze Compact Floating Palette (52pt Height, 26pt Radius)
 
 struct PencilSqueezePalette: View {
     @Bindable var store: NotatorStore
@@ -829,20 +1121,20 @@ struct PencilSqueezePalette: View {
                     store.isSqueezePaletteVisible = false
                 } label: {
                     Image(systemName: tool.symbolName)
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(active ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 40, height: 40)
                         .background(
                             Capsule()
                                 .fill(active ? NotatorTokens.accentSubtle : .clear)
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NotatorPressButtonStyle())
             }
 
             Rectangle()
                 .fill(NotatorTokens.borderSubtle)
-                .frame(width: 1, height: 20)
+                .frame(width: 1, height: 22)
                 .padding(.horizontal, 4)
 
             ForEach(0..<3, id: \.self) { slot in
@@ -856,21 +1148,21 @@ struct PencilSqueezePalette: View {
                     ZStack {
                         Circle()
                             .fill(swatch.color(for: currentSurface))
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 22)
                         if active {
                             Circle()
-                                .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.8)
-                                .frame(width: 26, height: 26)
+                                .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
+                                .frame(width: 28, height: 28)
                         }
                     }
-                    .frame(width: 32, height: 36)
+                    .frame(width: 36, height: 40)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NotatorPressButtonStyle())
             }
 
             Rectangle()
                 .fill(NotatorTokens.borderSubtle)
-                .frame(width: 1, height: 20)
+                .frame(width: 1, height: 22)
                 .padding(.horizontal, 4)
 
             Button {
@@ -878,15 +1170,15 @@ struct PencilSqueezePalette: View {
                 store.isSqueezePaletteVisible = false
             } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(store.canUndo ? NotatorTokens.inkPrimary : NotatorTokens.inkMuted)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 40, height: 40)
             }
             .disabled(!store.canUndo)
-            .buttonStyle(.plain)
+            .buttonStyle(NotatorPressButtonStyle())
         }
-        .padding(.horizontal, 8)
-        .frame(height: 46)
-        .solidPopoverSurface(cornerRadius: 23)
+        .padding(.horizontal, 10)
+        .frame(height: 52)
+        .solidPopoverSurface(cornerRadius: 26)
     }
 }

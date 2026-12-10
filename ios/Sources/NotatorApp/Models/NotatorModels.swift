@@ -1,6 +1,7 @@
 import CNotatorCore
 import CoreGraphics
 import Foundation
+import SwiftUI
 import simd
 
 // MARK: - Writing Tools & Settings
@@ -73,6 +74,15 @@ public enum DockEdge: String, CaseIterable, Codable, Sendable {
 
     public var isHorizontal: Bool {
         self == .bottom || self == .top
+    }
+
+    public var alignment: Alignment {
+        switch self {
+        case .bottom: .bottom
+        case .top: .top
+        case .left: .leading
+        case .right: .trailing
+        }
     }
 }
 

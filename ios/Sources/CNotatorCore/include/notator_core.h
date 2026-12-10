@@ -143,6 +143,13 @@ typedef struct NotatorStrokeUpdateResult {
     uint8_t          _pad;
 } NotatorStrokeUpdateResult;
 
+typedef struct NotatorEstimationUpdateResult {
+    NotatorRect dirty_rect;        /* empty (max_x < min_x) if no matching sample found */
+    uint8_t     committed_changed; /* 1 only if an already-committed stroke was patched */
+    uint8_t     active_changed;    /* 1 if the active in-progress stroke was patched */
+    uint8_t     _pad[6];
+} NotatorEstimationUpdateResult;
+
 /* ============================================================================
  * Lifecycle & Error Handling
  * ============================================================================ */
@@ -250,6 +257,13 @@ NotatorStrokeUpdateResult notator_stroke_set_predicted(
 
 /* Late Apple Pencil estimation patch by estimation_id; returns tight dirty rect of re-tessellated region. */
 NotatorRect notator_update_estimated_sample(NotatorEngine *engine, NotatorInputSample sample);
+
+/* Batched late Apple Pencil estimation patch; distinguishes active vs committed changes. */
+NotatorEstimationUpdateResult notator_update_estimated_samples(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
 
 /* Hold-to-Snap: fits Line/Arrow/Circle/Ellipse/Rectangle/Triangle on active stroke (<0.2ms). */
 NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);
