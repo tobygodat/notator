@@ -411,6 +411,7 @@ final class MetalInkRenderer {
                 }
             }
         }
+        #if !targetEnvironment(simulator)
         if frameId >= 0, let presentedCallback = onFramePresented {
             drawable.addPresentedHandler { presented in
                 if presented.presentedTime > 0 {
@@ -418,14 +419,19 @@ final class MetalInkRenderer {
                 }
             }
         }
+        #endif
 
         committed = true
+        #if !targetEnvironment(simulator)
         let minDuration = state.targetPresentationInterval
         if minDuration > 0 {
             commandBuffer.present(drawable, afterMinimumDuration: minDuration)
         } else {
             commandBuffer.present(drawable)
         }
+        #else
+        commandBuffer.present(drawable)
+        #endif
         commandBuffer.commit()
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics

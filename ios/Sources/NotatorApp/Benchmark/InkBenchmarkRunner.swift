@@ -909,7 +909,14 @@ struct BenchmarkResultsSheet: View {
                         statRow("nextDrawable() wait", formatUs(report.nextDrawableWaitUs))
                         statRow("Metal encode + submit", formatUs(report.encodeSubmitUs))
                         statRow("GPU execution", formatMs(report.gpuMs))
+                        #if targetEnvironment(simulator)
+                        statRow(
+                            "Touch -> Presented",
+                            report.touchToPresentedMs.count > 0 ? formatMs(report.touchToPresentedMs) : "N/A (sim)"
+                        )
+                        #else
                         statRow("Touch -> Presented", formatMs(report.touchToPresentedMs))
+                        #endif
                         statRow("Pen-lift commit", formatUs(report.strokeEndSaveUs))
                         statRow("Resident phys_footprint", String(format: "%.1f MB", report.physFootprintMB))
                     }
