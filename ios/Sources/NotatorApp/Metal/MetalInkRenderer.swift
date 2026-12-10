@@ -230,6 +230,7 @@ final class MetalInkRenderer {
             self.pdfKeepPageIdsScratch.reserveCapacity(8)
             self.mipmapPendingTexturesScratch.reserveCapacity(4)
             self.lassoPointsScratch.reserveCapacity(256)
+            self.pdfTextureCache.onTextureInstalled = { [weak self] in self?.updateTileBudget() }
             self.tileCache.onMemoryWarning = { [weak self] in
                 self?.trimIdleMemory()
             }
@@ -413,7 +414,6 @@ final class MetalInkRenderer {
         var minVisibleIdx = Int.max
         var maxVisibleIdx = -1
         let activeIsHL = state.bridge.activeStrokeIsHighlighter()
-        let separatePaperInk = activeIsHL || state.toolSettings.activeTool == .highlighter
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
         for i in 0..<layouts.count {
             if layouts[i].docFrame.intersects(visibleDocRect) {
@@ -423,9 +423,7 @@ final class MetalInkRenderer {
             }
         }
 
-        // Visible annotations can use the unused PDF texture allowance at native resolution.
-        let combinedBudget = TileCache.pdfModeMemoryBytes + PDFTextureCache.maxBaseMemoryBytes + PDFTextureCache.maxDetailMemoryBytes
-        tileCache.setMemoryBudget(min(TileCache.maxMemoryBytes, combinedBudget - pdfTextureCache.currentMemoryBytes))
+        updateTileBudget()
 
         func visibleLocalRect(for layout: PageLayoutFrame) -> CGRect {
             visibleDocRect.intersection(layout.docFrame).offsetBy(dx: -layout.docFrame.minX, dy: -layout.docFrame.minY)
@@ -455,7 +453,7 @@ final class MetalInkRenderer {
                     let local = visibleLocalRect(for: layout)
                     guard !local.isNull && !local.isEmpty else { continue }
                     let bounds = tileBounds(in: local, tileSize: tileWorldPts)
-                    let passes = layout.page.hasPDFBackground ? 2 : 1
+                    let passes = layout.page.hasPDFBackground || layout.page.id == activePage.id ? 2 : 1
                     visibleTileCount += bounds.x.count * bounds.y.count * passes
                 }
                 if visibleTileCount <= tileCache.tileBudget { break }
@@ -565,7 +563,7 @@ final class MetalInkRenderer {
                 let bounds = tileBounds(in: visibleLocal, tileSize: tileWorldPts)
 
                 let usePDF = layout.page.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: layout.page)
-                if usePDF || (separatePaperInk && layout.page.id == activePage.id) {
+                if usePDF || layout.page.id == activePage.id {
                     let pdfBase = usePDF ? pdfTextureCache.baseTexture(for: layout.page, priority: 0) : nil
                     if let pdfBase, pdfBase.needsMipmaps {
                         mipmapPendingTexturesScratch.append(pdfBase.texture)
@@ -637,7 +635,14 @@ final class MetalInkRenderer {
                                 hasRemainingDirtyTiles = true
                                 visibleUnderlayTilesScratch.append(existingHL)
                             } else if !usePDF {
-                                if let tile = tileCache.tile(for: hlKey, pageRect: tileRect) {
+                                // The underlay is opaque. Only cache pixels that land inside the page.
+                                let pixelsPerPoint = CGFloat(TileCache.tilePixelSize) / tileWorldPts
+                                let pagePixels = CGRect(
+                                    x: 0, y: 0,
+                                    width: ceil(min(tileWorldPts, layout.docFrame.width - tileRect.minX) * pixelsPerPoint),
+                                    height: ceil(min(tileWorldPts, layout.docFrame.height - tileRect.minY) * pixelsPerPoint)
+                                )
+                                if let tile = tileCache.tile(for: hlKey, pageRect: tileRect, pixelCrop: pagePixels) {
                                     let wasRendered = tile.hasRenderedContent
                                     rasterizePaperTile(tile, commandBuffer: commandBuffer, page: layout.page,
                                                       bridge: state.bridge, arena: &arena)
@@ -823,7 +828,7 @@ final class MetalInkRenderer {
 
                 prefetchPages: for idx in prefetchStart...prefetchEnd {
                     let layout = layouts[idx]
-                    guard !layout.page.hasPDFBackground, !(separatePaperInk && layout.page.id == activePage.id) else { continue }
+                    guard !layout.page.hasPDFBackground, layout.page.id != activePage.id else { continue }
                     tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
                     let pageW = layout.docFrame.width
                     let pageH = layout.docFrame.height
@@ -1370,6 +1375,11 @@ final class MetalInkRenderer {
         encoder.endEncoding()
     }
 
+    private func updateTileBudget() {
+        let total = TileCache.pdfModeMemoryBytes + PDFTextureCache.maxBaseMemoryBytes + PDFTextureCache.maxDetailMemoryBytes
+        tileCache.setMemoryBudget(min(TileCache.maxMemoryBytes, total - pdfTextureCache.currentMemoryBytes))
+    }
+
     /// Rasterizes a procedural paper page tile (paper template -> non-compounding highlighters -> pen/pencil).
     private func rasterizePaperTile(
         _ tile: CachedTile,
@@ -1379,7 +1389,7 @@ final class MetalInkRenderer {
         arena: inout FrameVertexArena
     ) {
         let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
-        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let tileProj = Self.makeTileProjection(tileRect: tile.textureRect)
         let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
 
         // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
@@ -1424,8 +1434,8 @@ final class MetalInkRenderer {
             fillColor: page.paperSurface.fillRGBA,
             ruleColor: page.paperSurface.ruleRGBA,
             marginColor: page.paperSurface.marginRGBA,
-            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
-            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
+            tileOriginPage: SIMD2<Float>(Float(tile.textureRect.minX), Float(tile.textureRect.minY)),
+            tileSizePage: SIMD2<Float>(Float(tile.textureRect.width), Float(tile.textureRect.height)),
             pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
             spacing: page.template.spacingPoints,
             templateKind: UInt32(page.template.rawValue),

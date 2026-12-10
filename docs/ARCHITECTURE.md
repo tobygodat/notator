@@ -54,7 +54,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 2. **Late estimation patch**: When Bluetooth force or tilt packets arrive 1 to 2 frames late via `touchesEstimatedPropertiesUpdated(_:)`, `NotatorBridge` passes the updated values by `estimation_id` to Rust. `filter.rs` patches the stored point in place, re-tessellates only the affected segment window, and returns a tight `NotatorRect` dirty region.
 3. **Ephemeral prediction**: `event.predictedTouches(for:)` are tessellated into a separate ephemeral buffer in Rust and discarded every frame before the next real sample arrives.
 4. **3-layer Metal compositing (120Hz ProMotion)**: `CAMetalLayer` runs with `presentsWithTransaction = false`, `framebufferOnly = true`, and two drawables in the default display loop. The optional iPadOS 18+ `UIUpdateLink` mode uses three drawables so it can prefetch while a frame awaits presentation. `CADisplayLink` requests `80` to `120 Hz` (preferred `120 Hz`) only while drawing, scrolling, or animating, and pauses (`isPaused = true`) immediately on idle for 0% GPU usage.
-   - **Layer 1 (Committed Tile Cache)**: Procedural paper and ink use `512x512` tiles. While highlighting, the active page caches paper and committed highlights together, then draws the live marker beneath cached pen and pencil ink. PDF backgrounds use a cached page texture, with extra detail requested once the camera settles. Ink edits invalidate only the affected ink and highlighter tiles.
+   - **Layer 1 (Committed Tile Cache)**: Procedural paper and ink use `512x512` tiles. The active page caches paper and committed highlights together, then draws the live marker beneath cached pen and pencil ink. PDF backgrounds use a cached page texture, with extra detail requested once the camera settles. Ink edits invalidate only the affected ink and highlighter tiles.
    - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. Highlighters render in a dedicated behind-ink pass with max-alpha or multiply blending so overlapping strokes do not darken.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
 
@@ -62,7 +62,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 
 - **Database**: Local SQLite in WAL mode stored at `Application Support/Notator/notator.sqlite`. Tables hold `notebooks`, `folders`, `tags`, `notebook_tags`, `pages`, and `page_strokes_blob`.
 - **Stroke encoding**: Positions quantize to `i16` fixed-point deltas (`0.05 pt` precision) with `u8` dynamics and compact lossless compression, averaging `5` to `15 KB` per dense handwritten page.
-- **Memory budget**: Decoded strokes are cached around the active page. Each frame the renderer gives page tiles up to 48 MiB of a shared 72 MiB allowance after accounting for resident PDF textures. PDF base and detail textures have separate 36 MiB and 12 MiB caps. Both caches evict textures on memory warnings.
+- **Memory budget**: Decoded strokes are cached around the active page. On frame start and PDF texture installation the renderer gives page tiles up to 48 MiB of a shared 72 MiB allowance after accounting for resident PDF textures. PDF base and detail textures have separate 36 MiB and 12 MiB caps. Both caches evict textures on memory warnings.
 
 ## External services
 
