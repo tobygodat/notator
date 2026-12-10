@@ -73,6 +73,12 @@ final class MetalInkRenderer {
 
     /// Lightweight per-frame telemetry returned to the optional on-device 120Hz benchmark harness.
     struct RenderMetrics: Sendable {
+        var restoredInkUploadBytes = 0
+        var restoreInkMs: Double = 0
+        var drewPDFBase = false
+        var renderWallMs: Double?
+        var inFlightWaitMs: Double?
+        var vertexUploadBytes: Int?
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
         var hasRemainingDirtyTiles: Bool = false
@@ -339,7 +345,10 @@ final class MetalInkRenderer {
     ) -> RenderMetrics {
         var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
 
+        let measureRender = state.benchmarkFrameId >= 0 && onFrameGPUCompleted != nil
+        let renderStart = measureRender ? CACurrentMediaTime() : nil
         inFlightSemaphore.wait()
+        if let renderStart { metrics.inFlightWaitMs = (CACurrentMediaTime() - renderStart) * 1000 }
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
         var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot])
@@ -984,6 +993,7 @@ final class MetalInkRenderer {
                 // 1a. PDF background (Tier 1 mipmapped base page or instant white placeholder + Tier 2 Retina detail)
                 encoder.setRenderPipelineState(shaders.tileBlitPipeline)
                 if let base = entry.pdfBase {
+                    metrics.drewPDFBase = true
                     encoder.setFragmentSamplerState(shaders.pdfTileSampler, index: 0)
                     blitQuad(texture: base.texture, docRect: docFrame)
                 } else {
@@ -1103,6 +1113,8 @@ final class MetalInkRenderer {
         // Procedural paper shares one tile with committed ink. Restore the ink under
         // the live marker so its appearance matches the committed behind-ink pass.
         if activeIsHL && !highlightBehindPDFInk {
+            let restoreStart = renderStart.map { _ in CACurrentMediaTime() }
+            let bytesBeforeRestore = arena.totalBytesWritten
             var minX = Float.infinity
             var minY = Float.infinity
             var maxX = -Float.infinity
@@ -1127,6 +1139,10 @@ final class MetalInkRenderer {
                         opacityScale: 1.0, overrideColor: .zero, arena: &arena
                     )
                 }
+            }
+            if let restoreStart {
+                metrics.restoreInkMs = (CACurrentMediaTime() - restoreStart) * 1000
+                metrics.restoredInkUploadBytes = arena.totalBytesWritten - bytesBeforeRestore
             }
         }
 
@@ -1204,7 +1220,9 @@ final class MetalInkRenderer {
             if let gpuCallback {
                 let start = cb.gpuStartTime
                 let end = cb.gpuEndTime
-                if end >= start && start > 0 {
+                if cb.status == .error {
+                    gpuCallback(frameId, -2)
+                } else if end >= start && start > 0 {
                     gpuCallback(frameId, (end - start) * 1000.0)
                 }
             }
@@ -1231,6 +1249,10 @@ final class MetalInkRenderer {
         commandBuffer.commit()
         if waitUntilCompleted {
             commandBuffer.waitUntilCompleted()
+        }
+        if let renderStart {
+            metrics.renderWallMs = (CACurrentMediaTime() - renderStart) * 1000
+            metrics.vertexUploadBytes = arena.totalBytesWritten
         }
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics

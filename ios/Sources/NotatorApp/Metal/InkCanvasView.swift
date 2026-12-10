@@ -391,6 +391,7 @@ final class MetalInkCanvasUIView: UIView {
     private var isPanFallbackPinching: Bool = false
     private var panTwoFingerStartDistance: CGFloat = 0
     private var isBenchmarkActive: Bool = false
+    private(set) var benchmarkDrawableMisses = 0
     /// Brief ProMotion warm-stay window after pen lift (0% GPU work when `!needsRender`,
     /// avoids 120Hz -> 24Hz -> 120Hz ramp-up stutter between letters of a word).
     private var keepWarmUntil: CFTimeInterval = 0
@@ -478,7 +479,7 @@ final class MetalInkCanvasUIView: UIView {
     private var zoomMotion: ZoomMotion = .idle
     private var lastPhysicsTimestamp: CFTimeInterval = 0
 
-    private var isCameraPhysicsActive: Bool {
+    var isCameraPhysicsActive: Bool {
         xMotion != .idle || yMotion != .idle || zoomMotion != .idle
     }
 
@@ -502,8 +503,8 @@ final class MetalInkCanvasUIView: UIView {
 
     // Camera, responsive screen-fit, and gesture tracking
     private(set) var camera = CanvasCamera()
-    private var fitPageZoom: CGFloat = 1.0
-    private var fitWidthZoom: CGFloat = 1.0
+    private(set) var fitPageZoom: CGFloat = 1.0
+    private(set) var fitWidthZoom: CGFloat = 1.0
     private var hasInitializedCamera: Bool = false
     private var lastLayoutSize: CGSize = .zero
     private var lastSafeAreaInsets: UIEdgeInsets = .zero
@@ -1152,6 +1153,7 @@ final class MetalInkCanvasUIView: UIView {
     func setBenchmarkActive(_ active: Bool) {
         isBenchmarkActive = active
         if active {
+            benchmarkDrawableMisses = 0
             requestRedraw()
         }
     }
@@ -1415,7 +1417,7 @@ final class MetalInkCanvasUIView: UIView {
         animateOrApplyCamera(targetZoom: zoom, targetOffset: clampedOffsetRange(for: zoom).clamp(offset), animated: false)
     }
 
-    private func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
+    func fitToWidth(animated: Bool, focusViewPoint: CGPoint?, persistPreference: Bool) {
         if persistPreference {
             store?.setPreferredFitMode(.fitWidth)
         }
@@ -1529,7 +1531,7 @@ final class MetalInkCanvasUIView: UIView {
         return clampedOffsetRange(for: zoom).clamp(raw)
     }
 
-    private func fitPageToViewport(animated: Bool = false, persistPreference: Bool = false) {
+    func fitPageToViewport(animated: Bool = false, persistPreference: Bool = false) {
         if persistPreference {
             store?.setPreferredFitMode(.fitPage)
         }
@@ -2064,6 +2066,7 @@ final class MetalInkCanvasUIView: UIView {
 
         controller.waitingForDrawable = fetch.drawable == nil
         guard let drawable = fetch.drawable else {
+            if isBenchmarkActive { benchmarkDrawableMisses += 1 }
             // Retain the Pencil batch through a missed frame so the reported latency includes the delay.
             needsRender = true
             return
@@ -2269,7 +2272,7 @@ final class MetalInkCanvasUIView: UIView {
         if recordedLatencySlotId >= 0 {
             pencilLatencyRecorder?.recordFrameSubmitted(slotId: recordedLatencySlotId, submitTime: CACurrentMediaTime())
         }
-        if benchmarkFrameId >= 0 {
+        if isBenchmarkActive {
             benchmarkRenderMetricsSink?(benchmarkFrameId, metrics)
         }
     }

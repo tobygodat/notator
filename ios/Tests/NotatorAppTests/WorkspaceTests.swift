@@ -115,6 +115,51 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testCancellingPDFBenchmarkRestoresWorkspaceAndRemovesItsFixture() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("test.sqlite3"))
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        store.selectTool(.pencil)
+        let original = try XCTUnwrap(store.activePage)
+        let settings = store.toolSettings
+        let view = canvas(for: store, page: original)
+        defer { withExtendedLifetime(view) {} }
+
+        store.startBenchmark(iterations: 1, usePDF: true)
+        let fixture = try XCTUnwrap(store.activePage)
+        let asset = try XCTUnwrap(fixture.pdfAssetId)
+        XCTAssertNotEqual(fixture.notebookId, original.notebookId)
+        XCTAssertEqual(bridge.pageStrokeCount(), 200)
+        let libraryCount = bridge.listNotebooks().count
+        store.duplicateNotebook(id: fixture.notebookId)
+        XCTAssertEqual(bridge.listNotebooks().count, libraryCount)
+        XCTAssertNotNil(PDFDocumentStore.shared.pdfPage(assetId: asset, pageIndex: 0))
+
+        store.cancelBenchmark()
+        XCTAssertFalse(store.isBenchmarkRunning)
+        XCTAssertEqual(store.activePage?.id, original.id)
+        XCTAssertEqual(store.toolSettings, settings)
+        XCTAssertNil(bridge.getNotebookDetail(id: fixture.notebookId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: PDFDocumentStore.shared.assetURL(for: asset).path))
+
+        store.startBenchmark(iterations: 1, usePDF: false)
+        let interruptedFixture = try XCTUnwrap(store.activePage)
+        store.closeActiveNotebookToLibrary()
+        XCTAssertFalse(store.isBenchmarkRunning)
+        XCTAssertNil(store.activeNotebook)
+        XCTAssertNil(bridge.getNotebookDetail(id: interruptedFixture.notebookId))
+        XCTAssertNotNil(bridge.getNotebookDetail(id: original.notebookId))
+    }
+
+    @MainActor
     private func canvas(for store: NotatorStore, page: PageSummary) -> MetalInkCanvasUIView {
         let view = MetalInkCanvasUIView(store: store, page: page)
         store.attachCanvasView(view)

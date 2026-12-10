@@ -105,6 +105,24 @@ public struct BenchmarkIterationSummary: Codable, Sendable, Identifiable {
     public let thermalState: String
 }
 
+public struct BenchmarkWorkloadSummary: Codable, Sendable {
+    public let workload: String
+    public let samplesPerStroke: Int
+    public let framesWithPDFBase: Int
+    public let drawableWaitUs: BenchmarkPercentiles
+    public let frames: Int
+    public let presentedIntervalsMs: BenchmarkPercentiles
+    public let frameStartToPresentedMs: BenchmarkPercentiles
+    public let renderWallMs: BenchmarkPercentiles
+    public let inFlightWaitMs: BenchmarkPercentiles
+    public let gpuMs: BenchmarkPercentiles
+    public let vertexUploadBytes: BenchmarkPercentiles
+    public let restoredInkUploadBytes: BenchmarkPercentiles
+    public let restoreInkMs: BenchmarkPercentiles
+    public let renderP95MsByIteration: [Double]
+    public let dirtyTiles: Int
+}
+
 public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public var id: String { timestampISO }
     public let timestampISO: String
@@ -144,6 +162,17 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public let physFootprintMB: Double
     public let thermalState: String
     public let iterations: [BenchmarkIterationSummary]
+    public let workloadVersion: Int
+    public let usesPDF: Bool
+    public let animatedZoomFrames: Int
+    public let reduceMotionEnabled: Bool
+    public let gpuExecutionFailures: Int
+    public let uiUpdateDrawableMisses: Int
+    public let framesWithPDFBase: Int
+    public let workloads: [BenchmarkWorkloadSummary]
+    public let validationFailures: Int
+    public let penLiftUs: BenchmarkPercentiles
+    public let blockingSaveUs: BenchmarkPercentiles
 
     public func encodedJSON(pretty: Bool = true) -> String {
         let encoder = JSONEncoder()
@@ -160,6 +189,17 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
 private struct BenchmarkFrameSample {
     var iteration: Int = 0
     var frameId: Int = 0
+    var restoredInkUploadBytes = 0
+    var restoreInkMs: Double = 0
+    var cameraAnimating = false
+    var drewPDFBase = false
+    var workload: ToolKind? // nil is the camera workload
+    var samplesPerStroke = 0
+    var renderWallMs: Double?
+    var inFlightWaitMs: Double?
+    var vertexUploadBytes: Int?
+    var thermalStateAtIterationEnd: String?
+    var blockingSaveUs: Double?
     var isMidStroke: Bool = false
     var displayLinkDtMs: Double = 0
     var rustAppendUs: Double = 0
@@ -176,6 +216,8 @@ private struct AsyncPresentationSnapshot {
     let gpuMs: [Double]
     let frameStartToPresentedMs: [Double]
     let gpuByFrame: [Double]
+    let presentedByFrame: [Double]
+    let frameStarts: [Double]
     let presentationSupport: LatencyMeasurementSupport
     let presentationStallsOver200Ms: Int
     let skippedPresentations: Int
@@ -186,6 +228,7 @@ private struct AsyncPresentationSnapshot {
 
 private final class AsyncGPUCollector: @unchecked Sendable {
     private let lock = NSLock()
+    private var resolvedPresentations = 0
     private var gpuDurationByFrame: [Double]
     /// Sentinel values: `-2.0` = handler never fired, `-1.0` = render aborted before commit,
     /// `0.0` = Metal skipped / simulator unsupported, `> 0` = hardware `drawable.presentedTime`.
@@ -217,9 +260,14 @@ private final class AsyncGPUCollector: @unchecked Sendable {
     func recordPresentedTime(_ ts: CFTimeInterval, frameId: Int) {
         lock.lock()
         if frameId >= 0 && frameId < presentedByFrame.count {
+            if presentedByFrame[frameId] == -2 { resolvedPresentations += 1 }
             presentedByFrame[frameId] = ts
         }
         lock.unlock()
+    }
+
+    func hasResolvedPresentations(count: Int) -> Bool {
+        lock.withLock { resolvedPresentations >= count }
     }
 
     func snapshot(count: Int) -> AsyncPresentationSnapshot {
@@ -278,6 +326,8 @@ private final class AsyncGPUCollector: @unchecked Sendable {
             gpuMs: gpu,
             frameStartToPresentedMs: latency,
             gpuByFrame: Array(gpuDurationByFrame.prefix(n)),
+            presentedByFrame: Array(presentedByFrame.prefix(n)),
+            frameStarts: Array(frameStartByFrame.prefix(n)),
             presentationSupport: support,
             presentationStallsOver200Ms: presentationStalls,
             skippedPresentations: skipped,
@@ -318,6 +368,7 @@ final class InkBenchmarkRunner {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "Benchmark")
 
     private struct ScheduledStroke {
+        var tool: ToolKind = .pen
         let sampleCount: Int
         let startX: Float
         let startY: Float
@@ -328,7 +379,9 @@ final class InkBenchmarkRunner {
     }
 
     private static let strokeLengths = [50, 200, 600, 1500]
-    private static let samplesPerFrame = 4 // ~590 frames/iter (~5s at 120Hz), 240Hz coalesced + delayed estimations
+    private static let tools: [ToolKind] = [.pen, .pencil, .highlighter]
+    private static let samplesPerFrame = 2
+    private static let maxZoomFrames = 120
     private static let warmupFrames = 12
     private static let seededStrokeCount = 200
 
@@ -340,8 +393,10 @@ final class InkBenchmarkRunner {
     // Restore state after temporary benchmark notebook finishes
     private var previousNotebookId: String?
     private var previousPageIndex: Int = 0
-    private var benchmarkNotebookId: String?
+    private var previousWritingStripVisible = false
+    private(set) var benchmarkNotebookId: String?
     private var benchmarkPageId: String?
+    private var benchmarkPDFAssetId: String?
     private var previousToolSettings: ToolSettings?
 
     // Live run state (zero-alloc hot loop)
@@ -354,6 +409,11 @@ final class InkBenchmarkRunner {
     private var frameCounter: Int = 0
     private var prevLinkTimestamp: CFTimeInterval = 0
     private var nextEstimationId: UInt64 = 1
+    private var pdfBaseReady = false
+    private var pdfWarmupStart: CFTimeInterval?
+    private var zoomFrame = 0
+    private var zoomingOut = false
+    private var validationFailures = 0
 
     private var samplesBuffer: [BenchmarkFrameSample] = []
     private var collector: AsyncGPUCollector?
@@ -370,6 +430,7 @@ final class InkBenchmarkRunner {
         case idle
         case warmup
         case running
+        case zoom
         case interIterationReset
         case finishing
     }
@@ -394,13 +455,17 @@ final class InkBenchmarkRunner {
         store: NotatorStore,
         canvasView: MetalInkCanvasUIView,
         iterations: Int = 5,
+        usePDF: Bool,
         onProgress: @escaping (_ iteration: Int, _ totalIterations: Int, _ status: String) -> Void,
         onComplete: @escaping (InkBenchmarkReport) -> Void
     ) {
         guard !isRunning else { return }
         self.store = store
         self.canvasView = canvasView
-        self.totalIterations = max(1, iterations)
+        self.totalIterations = min(20, max(1, iterations))
+        validationFailures = 0
+        pdfBaseReady = false
+        pdfWarmupStart = nil
         self.onProgress = onProgress
         self.onComplete = onComplete
         self.isRunning = true
@@ -409,6 +474,8 @@ final class InkBenchmarkRunner {
         previousNotebookId = store.activeNotebook?.id
         previousPageIndex = store.activePageIndex
         previousToolSettings = store.toolSettings
+        previousWritingStripVisible = store.isWritingStripVisible
+        store.setWritingStripVisible(false)
 
         store.flushPendingPageSave()
         store.activePopover = .none
@@ -420,31 +487,50 @@ final class InkBenchmarkRunner {
             surface: .warmAlabaster,
             template: .dotted
         ) else {
-            isRunning = false
+            failSetup()
             return
         }
         benchmarkNotebookId = benchId
-        store.toolSettings.activeTool = .pen
-        store.toolSettings.penTip = .fountain
-        store.toolSettings.smoothing = 0.30
-        store.toolSettings.pressureDynamics = 0.72
-        store.toolSettings.scribbleToEraseEnabled = true
-        store.toolSettings.holdToSnapEnabled = true
+        guard store.activeNotebook?.id == benchId, let page = store.activePage,
+              page.notebookId == benchId, store.bridge.openPage(id: page.id) else {
+            failSetup()
+            return
+        }
+        benchmarkPageId = page.id
+        if usePDF {
+            do {
+                let asset = try Self.makeBenchmarkPDF()
+                benchmarkPDFAssetId = asset
+                guard store.bridge.setPagePDFBackground(pageId: page.id, pdfAssetId: asset, pdfPageIndex: 0) else {
+                    failSetup()
+                    return
+                }
+                store.openNotebook(id: benchId)
+                guard store.activePage?.pdfAssetId == asset, store.bridge.openPage(id: page.id) else {
+                    failSetup()
+                    return
+                }
+            } catch {
+                failSetup()
+                return
+            }
+        }
+        store.toolSettings = ToolSettings()
         store.syncBrush()
 
         onProgress(0, totalIterations, "Seeding 200 dense strokes…")
-        seedDensePage(bridge: store.bridge)
-        if let benchPageId = store.activePage?.id {
-            benchmarkPageId = benchPageId
-            // Re-open the persisted 200-stroke page so seeding does not keep 200 undo entries resident.
-            _ = store.bridge.openPage(id: benchPageId)
-            store.syncBrush()
+        guard seedDensePage(bridge: store.bridge),
+              store.bridge.openPage(id: page.id),
+              Int(store.bridge.pageStrokeCount()) == Self.seededStrokeCount else {
+            failSetup()
+            return
         }
+        store.syncBrush()
         canvasView.invalidateAllTiles()
 
         // Pre-allocate zero-alloc buffers for the full run
         let estFramesPerIter = Self.strokeLengths.reduce(0) { $0 + ($1 / Self.samplesPerFrame) + 6 }
-        let maxCapacity = (estFramesPerIter + 32) * totalIterations
+        let maxCapacity = (estFramesPerIter * Self.tools.count + 2 * Self.maxZoomFrames) * self.totalIterations
         samplesBuffer.removeAll(keepingCapacity: true)
         samplesBuffer.reserveCapacity(maxCapacity)
         pendingEstimations.removeAll(keepingCapacity: true)
@@ -491,9 +577,34 @@ final class InkBenchmarkRunner {
         cleanupHarness()
     }
 
+    private func failSetup() {
+        store?.cancelBenchmark()
+        store?.showWhisper("Couldn’t prepare the benchmark page")
+    }
+
+    private static func makeBenchmarkPDF() throws -> String {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("notator-\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 612, height: 792))
+        try renderer.writePDF(to: url) { context in
+            context.beginPage()
+            let cg = context.cgContext
+            cg.setLineWidth(0.6)
+            for line in 0..<42 {
+                let y = 45 + CGFloat(line) * 16
+                cg.move(to: CGPoint(x: 32, y: y))
+                cg.addLine(to: CGPoint(x: 580, y: y))
+                cg.strokePath()
+                ("Field observation \(line + 1)" as NSString).draw(at: CGPoint(x: 42, y: y - 13),
+                    withAttributes: [.font: UIFont.systemFont(ofSize: 10)])
+            }
+        }
+        return try PDFDocumentStore.shared.importPDF(from: url).assetId
+    }
+
     // MARK: - Seed 200 Dense Strokes (180 FountainPen + 20 Highlighter, ~12k pts)
 
-    private func seedDensePage(bridge: NotatorBridge) {
+    private func seedDensePage(bridge: NotatorBridge) -> Bool {
         var rng = SplitMix64(seed: 0x5EED_120B_E4C4_0001)
         var scratch: [NotatorInputSample] = []
         scratch.reserveCapacity(64)
@@ -552,12 +663,12 @@ final class InkBenchmarkRunner {
             _ = bridge.strokeEnd()
             t += 0.05
         }
-        _ = bridge.saveActivePage()
+        return bridge.saveActivePage()
     }
 
     private func buildIterationPlan(iteration: Int) {
         var rng = SplitMix64(seed: 0xBEEF_0000_0000_0001 ^ UInt64(iteration &* 7919))
-        activeStrokePlan = Self.strokeLengths.enumerated().map { idx, count in
+        let paths = Self.strokeLengths.enumerated().map { idx, count in
             ScheduledStroke(
                 sampleCount: count,
                 startX: 52.0 + Float(idx) * 26.0,
@@ -568,12 +679,24 @@ final class InkBenchmarkRunner {
                 phase: rng.nextFloat(in: 0...6.28)
             )
         }
+        activeStrokePlan = Self.tools.indices.flatMap { index in
+            let tool = Self.tools[(index + iteration) % Self.tools.count]
+            return paths.map { path in
+                var stroke = path
+                stroke.tool = tool
+                return stroke
+            }
+        }
     }
 
     // MARK: - Live 120Hz CAMetalDisplayLink / CADisplayLink Frame Step
 
     private func stepFrame(frameTimestamp: CFTimeInterval, now: CFTimeInterval) -> Int? {
         guard let store, let canvasView else { return nil }
+        guard store.activeNotebook?.id == benchmarkNotebookId, store.activePage?.id == benchmarkPageId else {
+            store.cancelBenchmark()
+            return nil
+        }
         let bridge = store.bridge
 
         switch phase {
@@ -583,15 +706,54 @@ final class InkBenchmarkRunner {
         case .warmup:
             warmupRemaining -= 1
             if warmupRemaining <= 0 {
-                phase = .running
+                if benchmarkPDFAssetId != nil && !pdfBaseReady {
+                    let start = pdfWarmupStart ?? now
+                    pdfWarmupStart = start
+                    if now - start > 5 { failSetup() }
+                    return nil
+                }
+                pdfWarmupStart = nil
+                canvasView.fitPageToViewport(animated: false)
+                zoomingOut = false
+                zoomFrame = 0
+                phase = .zoom
                 prevLinkTimestamp = frameTimestamp
                 onProgress?(
                     currentIteration + 1,
                     totalIterations,
-                    "Iteration \(currentIteration + 1) / \(totalIterations) · Drawing"
+                    "Iteration \(currentIteration + 1) / \(totalIterations) · Zoom and ink"
                 )
             }
             return nil
+
+        case .zoom:
+            let frameId = frameCounter
+            frameCounter += 1
+            collector?.recordFrameStartTimestamp(now, frameId: frameId)
+            samplesBuffer.append(BenchmarkFrameSample(
+                iteration: currentIteration + 1, frameId: frameId,
+                displayLinkDtMs: (frameTimestamp - prevLinkTimestamp) * 1000
+            ))
+            prevLinkTimestamp = frameTimestamp
+            if zoomFrame == 0 {
+                if zoomingOut {
+                    canvasView.fitPageToViewport(animated: true)
+                } else {
+                    canvasView.fitToWidth(animated: true, focusViewPoint: nil, persistPreference: false)
+                }
+            }
+            samplesBuffer[frameId].cameraAnimating = canvasView.isCameraPhysicsActive
+            zoomFrame += 1
+            if !canvasView.isCameraPhysicsActive || zoomFrame == Self.maxZoomFrames {
+                let target = zoomingOut ? canvasView.fitPageZoom : canvasView.fitWidthZoom
+                if canvasView.isCameraPhysicsActive || abs(canvasView.camera.zoom - target) > 0.002 {
+                    validationFailures += 1
+                }
+                if zoomingOut { phase = .running }
+                zoomingOut = true
+                zoomFrame = 0
+            }
+            return frameId
 
         case .interIterationReset:
             // Reset page back to the clean 200-stroke baseline between iterations so strokes and
@@ -612,15 +774,16 @@ final class InkBenchmarkRunner {
                     }
                 }
             }
-            _ = bridge.saveActivePage()
-            if let benchPageId = benchmarkPageId {
-                _ = bridge.openPage(id: benchPageId)
-                store.syncBrush()
+            guard bridge.saveActivePage(), let benchPageId = benchmarkPageId, bridge.openPage(id: benchPageId) else {
+                failSetup()
+                return nil
             }
+            store.syncBrush()
             pendingEstimations.removeAll(keepingCapacity: true)
             if !resetDirty.isEmpty {
                 canvasView.invalidateDirtyRect(resetDirty)
             }
+            if Int(bridge.pageStrokeCount()) != Self.seededStrokeCount { validationFailures += 1 }
             buildIterationPlan(iteration: currentIteration)
             phase = .warmup
             warmupRemaining = 4
@@ -633,21 +796,26 @@ final class InkBenchmarkRunner {
             let frameId = frameCounter
             frameCounter += 1
 
+            let strokeSpec = activeStrokePlan[currentStrokeIdx]
             var sample = BenchmarkFrameSample(
                 iteration: currentIteration + 1,
                 frameId: frameId,
+                workload: strokeSpec.tool, samplesPerStroke: strokeSpec.sampleCount,
                 isMidStroke: true,
                 displayLinkDtMs: dtMs
             )
 
-            let strokeSpec = activeStrokePlan[currentStrokeIdx]
             let syntheticFrameStart = now
             collector?.recordFrameStartTimestamp(syntheticFrameStart, frameId: frameId)
 
             // 1. Begin stroke if needed
             if !strokeActive {
                 canvasView.setStrokeActive(true)
-                let firstPt = evalStrokePoint(strokeSpec, index: 0, timestamp: syntheticFrameStart)
+                if store.toolSettings.activeTool != strokeSpec.tool {
+                    store.toolSettings.activeTool = strokeSpec.tool
+                    store.syncBrush()
+                }
+                let firstPt = evalStrokePoint(strokeSpec, index: 0, timestamp: syntheticFrameStart - Double(Self.samplesPerFrame) / 240)
                 let t0 = CACurrentMediaTime()
                 let res = bridge.strokeBegin(firstPt)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
@@ -741,6 +909,7 @@ final class InkBenchmarkRunner {
                 }
                 sample.strokeEndSaveUs = (CACurrentMediaTime() - t0) * 1_000_000.0
 
+                if endRes.committed_changed == 0 { validationFailures += 1 }
                 strokeActive = false
                 currentSampleIdx = 0
                 currentStrokeIdx += 1
@@ -748,18 +917,29 @@ final class InkBenchmarkRunner {
                 if currentStrokeIdx >= activeStrokePlan.count {
                     // End of iteration: persist once cleanly like debounced idle save
                     let saveT0 = CACurrentMediaTime()
-                    _ = bridge.saveActivePage()
-                    sample.strokeEndSaveUs += (CACurrentMediaTime() - saveT0) * 1_000_000.0
+                    let saved = bridge.saveActivePage()
+                    sample.blockingSaveUs = (CACurrentMediaTime() - saveT0) * 1_000_000.0
+                    if !saved || Int(bridge.pageStrokeCount()) != Self.seededStrokeCount + activeStrokePlan.count {
+                        validationFailures += 1
+                    }
 
+                    sample.thermalStateAtIterationEnd = Self.thermalStateName(ProcessInfo.processInfo.thermalState)
                     currentIteration += 1
                     currentStrokeIdx = 0
                     if currentIteration >= totalIterations {
                         samplesBuffer.append(sample)
                         phase = .finishing
+                        let notebookId = benchmarkNotebookId
                         Task { @MainActor [weak self] in
-                            // Allow final in-flight GPU completion + presented handlers to settle
-                            try? await Task.sleep(for: .milliseconds(160))
-                            self?.finalizeBenchmark()
+                            guard let self, self.benchmarkNotebookId == notebookId else { return }
+                            self.canvasView?.setBenchmarkActive(false)
+                            let deadline = CACurrentMediaTime() + 1
+                            repeat {
+                                try? await Task.sleep(for: .milliseconds(16))
+                                guard self.benchmarkNotebookId == notebookId else { return }
+                            } while self.collector?.hasResolvedPresentations(count: self.frameCounter) == false
+                                && CACurrentMediaTime() < deadline
+                            self.finalizeBenchmark()
                         }
                         return frameId
                     } else {
@@ -776,7 +956,14 @@ final class InkBenchmarkRunner {
     }
 
     private func recordRenderMetrics(frameId: Int, metrics: MetalInkRenderer.RenderMetrics) {
+        pdfBaseReady = metrics.drewPDFBase
         guard frameId >= 0 && frameId < samplesBuffer.count else { return }
+        samplesBuffer[frameId].restoredInkUploadBytes = metrics.restoredInkUploadBytes
+        samplesBuffer[frameId].restoreInkMs = metrics.restoreInkMs
+        samplesBuffer[frameId].drewPDFBase = metrics.drewPDFBase
+        samplesBuffer[frameId].renderWallMs = metrics.renderWallMs
+        samplesBuffer[frameId].inFlightWaitMs = metrics.inFlightWaitMs
+        samplesBuffer[frameId].vertexUploadBytes = metrics.vertexUploadBytes
         samplesBuffer[frameId].tileRasterCpuUs = metrics.tileRasterCpuUs
         samplesBuffer[frameId].dirtyTileCount = metrics.dirtyTileCount
         samplesBuffer[frameId].nextDrawableWaitUs = metrics.nextDrawableWaitUs
@@ -787,7 +974,7 @@ final class InkBenchmarkRunner {
         let gpuSnapshot = collector?.snapshot(count: samplesBuffer.count) ?? AsyncPresentationSnapshot(
             gpuMs: [],
             frameStartToPresentedMs: [],
-            gpuByFrame: [],
+            gpuByFrame: [], presentedByFrame: [], frameStarts: [],
             presentationSupport: CanvasInputLoopMode.isPhysicalHardware ? .presentationCallbackUnavailable : .simulatorUnsupported,
             presentationStallsOver200Ms: 0,
             skippedPresentations: 0,
@@ -816,7 +1003,8 @@ final class InkBenchmarkRunner {
         let tileCpuStats = Self.percentiles(samplesBuffer.map(\.tileRasterCpuUs))
         let drawableStats = Self.percentiles(samplesBuffer.map(\.nextDrawableWaitUs))
         let encodeStats = Self.percentiles(samplesBuffer.map(\.encodeSubmitUs))
-        let saveStats = Self.percentiles(samplesBuffer.map(\.strokeEndSaveUs).filter { $0 > 0 })
+        let lifts = samplesBuffer.filter { $0.workload != nil && !$0.isMidStroke }
+        let saveStats = Self.percentiles(lifts.map { $0.strokeEndSaveUs + ($0.blockingSaveUs ?? 0) })
         let gpuStats = Self.percentiles(gpuSnapshot.gpuMs)
         let latencyStats = Self.percentiles(gpuSnapshot.frameStartToPresentedMs)
 
@@ -850,10 +1038,15 @@ final class InkBenchmarkRunner {
                 rustEstPatchUs: Self.percentiles(slice.map(\.rustEstPatchUs).filter { $0 > 0 }),
                 nextDrawableWaitUs: Self.percentiles(slice.map(\.nextDrawableWaitUs)),
                 gpuMs: Self.percentiles(iterGpu),
-                thermalState: thermal
+                thermalState: slice.last?.thermalStateAtIterationEnd ?? thermal
             ))
         }
 
+        let pdfFrames = samplesBuffer.filter(\.drewPDFBase).count
+        if benchmarkPDFAssetId != nil { validationFailures += samplesBuffer.count - pdfFrames }
+        let animatedFrames = samplesBuffer.filter(\.cameraAnimating).count
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        if !reduceMotion && animatedFrames == 0 { validationFailures += 1 }
         let formatter = ISO8601DateFormatter()
         let report = InkBenchmarkReport(
             timestampISO: formatter.string(from: Date()),
@@ -890,13 +1083,74 @@ final class InkBenchmarkRunner {
             invalidPresentationTimestamps: gpuSnapshot.invalidTimestamps,
             physFootprintMB: Self.residentPhysFootprintMB(),
             thermalState: thermal,
-            iterations: iterSummaries
+            iterations: iterSummaries,
+            workloadVersion: 2, usesPDF: benchmarkPDFAssetId != nil,
+            animatedZoomFrames: animatedFrames, reduceMotionEnabled: reduceMotion,
+            gpuExecutionFailures: gpuSnapshot.gpuByFrame.filter { $0 == -2 }.count,
+            uiUpdateDrawableMisses: canvasView?.benchmarkDrawableMisses ?? 0,
+            framesWithPDFBase: pdfFrames,
+            workloads: workloadSummaries(gpuSnapshot),
+            validationFailures: validationFailures + samplesBuffer.filter { $0.renderWallMs == nil }.count
+                + gpuSnapshot.gpuByFrame.filter { $0 == -2 }.count,
+            penLiftUs: Self.percentiles(lifts.map(\.strokeEndSaveUs)),
+            blockingSaveUs: Self.percentiles(lifts.compactMap(\.blockingSaveUs))
         )
 
         emitReport(report)
         let callback = onComplete
         cleanupHarness()
         callback?(report)
+    }
+
+    private func workloadSummaries(_ snapshot: AsyncPresentationSnapshot) -> [BenchmarkWorkloadSummary] {
+        func summarize(_ tool: ToolKind?, length: Int) -> BenchmarkWorkloadSummary {
+            let frames = samplesBuffer.filter { $0.workload == tool && $0.samplesPerStroke == length }
+            var intervals: [Double] = []
+            var latency: [Double] = []
+            var gpu: [Double] = []
+            var previousPresentation: Double?
+            var previousIteration = 0
+            for frame in frames {
+                if frame.iteration != previousIteration {
+                    previousPresentation = nil
+                    previousIteration = frame.iteration
+                }
+                let i = frame.frameId
+                guard i < snapshot.gpuByFrame.count else { continue }
+                if snapshot.gpuByFrame[i] >= 0 { gpu.append(snapshot.gpuByFrame[i]) }
+                let presented = snapshot.presentedByFrame[i]
+                let start = snapshot.frameStarts[i]
+                guard start > 0, presented >= start else { continue }
+                latency.append((presented - start) * 1000)
+                if let previousPresentation, presented > previousPresentation {
+                    intervals.append((presented - previousPresentation) * 1000)
+                }
+                previousPresentation = presented
+            }
+            return BenchmarkWorkloadSummary(
+                workload: tool?.rawValue ?? "zoom", samplesPerStroke: length,
+                framesWithPDFBase: frames.filter(\.drewPDFBase).count,
+                drawableWaitUs: Self.percentiles(frames.compactMap { $0.renderWallMs != nil ? $0.nextDrawableWaitUs : nil }),
+                frames: frames.count,
+                presentedIntervalsMs: Self.percentiles(intervals),
+                frameStartToPresentedMs: Self.percentiles(latency),
+                renderWallMs: Self.percentiles(frames.compactMap(\.renderWallMs)),
+                inFlightWaitMs: Self.percentiles(frames.compactMap(\.inFlightWaitMs)),
+                gpuMs: Self.percentiles(gpu),
+                vertexUploadBytes: Self.percentiles(frames.compactMap { $0.vertexUploadBytes.map(Double.init) }),
+                restoredInkUploadBytes: Self.percentiles(frames.compactMap {
+                    $0.renderWallMs != nil ? Double($0.restoredInkUploadBytes) : nil
+                }),
+                restoreInkMs: Self.percentiles(frames.compactMap { $0.renderWallMs != nil ? $0.restoreInkMs : nil }),
+                renderP95MsByIteration: (1...totalIterations).map { iteration in
+                    Self.percentiles(frames.filter { $0.iteration == iteration }.compactMap(\.renderWallMs)).p95
+                },
+                dirtyTiles: frames.reduce(0) { $0 + $1.dirtyTileCount }
+            )
+        }
+        return [summarize(nil, length: 0)] + Self.tools.flatMap { tool in
+            Self.strokeLengths.map { summarize(tool, length: $0) }
+        }
     }
 
     private func emitReport(_ report: InkBenchmarkReport) {
@@ -954,7 +1208,12 @@ final class InkBenchmarkRunner {
                     store.selectPage(at: previousPageIndex)
                 }
             }
+            store.setWritingStripVisible(previousWritingStripVisible)
             store.renderer?.trimIdleMemory()
+        }
+        if let asset = benchmarkPDFAssetId {
+            PDFDocumentStore.shared.deleteAsset(assetId: asset)
+            benchmarkPDFAssetId = nil
         }
         benchmarkNotebookId = nil
         benchmarkPageId = nil
@@ -1238,6 +1497,8 @@ public struct PencilLatencyReport: Codable, Sendable, Identifiable {
     public let firstContactAfterSaveToPresentedMs: BenchmarkPercentiles
     public let continuousLatestTouchToPresentedMs: BenchmarkPercentiles
     public let continuousOldestTouchToPresentedMs: BenchmarkPercentiles
+    public let continuousNormalPhaseLatestMs: BenchmarkPercentiles
+    public let continuousLowLatencyPhaseLatestMs: BenchmarkPercentiles
 
     /// Pipeline decomposition from physical `UITouch.timestamp`.
     public let touchToRenderStartMs: BenchmarkPercentiles
@@ -1486,6 +1747,8 @@ final class PencilLatencyRecorder {
             firstContactAfterSaveToPresentedMs: emptyPct,
             continuousLatestTouchToPresentedMs: emptyPct,
             continuousOldestTouchToPresentedMs: emptyPct,
+            continuousNormalPhaseLatestMs: emptyPct,
+            continuousLowLatencyPhaseLatestMs: emptyPct,
             touchToRenderStartMs: emptyPct,
             touchToRenderSubmitMs: emptyPct,
             renderSubmitToPresentedMs: emptyPct,
@@ -1508,6 +1771,8 @@ final class PencilLatencyRecorder {
         var firstContactAfterSave: [Double] = []
         var continuousLatest: [Double] = []
         var continuousOldest: [Double] = []
+        var normalLatest: [Double] = []
+        var lowLatencyLatest: [Double] = []
         var touchToStart: [Double] = []
         var touchToSubmit: [Double] = []
         var submitToPresent: [Double] = []
@@ -1561,6 +1826,11 @@ final class PencilLatencyRecorder {
                     firstContactAfterSave.append(oldestMs)
                 }
             } else {
+                if rec.usedLowLatencyPhase {
+                    lowLatencyLatest.append(latestMs)
+                } else {
+                    normalLatest.append(latestMs)
+                }
                 continuousLatest.append(latestMs)
                 continuousOldest.append(oldestMs)
             }
@@ -1649,6 +1919,8 @@ final class PencilLatencyRecorder {
             firstContactAfterSaveToPresentedMs: InkBenchmarkRunner.percentiles(firstContactAfterSave),
             continuousLatestTouchToPresentedMs: InkBenchmarkRunner.percentiles(continuousLatest),
             continuousOldestTouchToPresentedMs: InkBenchmarkRunner.percentiles(continuousOldest),
+            continuousNormalPhaseLatestMs: InkBenchmarkRunner.percentiles(normalLatest),
+            continuousLowLatencyPhaseLatestMs: InkBenchmarkRunner.percentiles(lowLatencyLatest),
             touchToRenderStartMs: InkBenchmarkRunner.percentiles(touchToStart),
             touchToRenderSubmitMs: InkBenchmarkRunner.percentiles(touchToSubmit),
             renderSubmitToPresentedMs: InkBenchmarkRunner.percentiles(submitToPresent),
@@ -1675,7 +1947,7 @@ final class PencilLatencyRecorder {
 
 struct BenchmarkResultsSheet: View {
     let report: InkBenchmarkReport
-    var onRerun: () -> Void
+    var onRerun: (Bool) -> Void
     var onDismiss: () -> Void
 
     @State private var copiedJSON: Bool = false
@@ -1736,6 +2008,7 @@ struct BenchmarkResultsSheet: View {
                         Divider().overlay(NotatorTokens.borderSubtle)
 
                         let screenBudgetMs = (1000.0 / Double(max(report.screenMaxFps, 1))) * 1.15
+                        statRow("Page", report.usesPDF ? "Annotated PDF" : "Dotted paper")
                         statRow("Frame loop", report.activeFrameLoopLabel)
                         statRow(
                             String(format: "Dropped (%dHz, > %.1f ms)", report.screenMaxFps, screenBudgetMs),
@@ -1771,7 +2044,15 @@ struct BenchmarkResultsSheet: View {
                                 ? NotatorTokens.semanticDestructive
                                 : nil
                         )
-                        statRow("Pen-lift commit", formatUs(report.strokeEndSaveUs))
+                        statRow("Pen-lift commit", formatUs(report.penLiftUs))
+                        statRow("Blocking page save", formatUs(report.blockingSaveUs))
+                        statRow("Workload validation failures", "\(report.validationFailures)")
+                        Divider().overlay(NotatorTokens.borderSubtle)
+                        Text("Render time by workload · p95").font(NotatorTokens.Typography.popoverHeader)
+                        ForEach(report.workloads.filter { $0.samplesPerStroke == 1500 || $0.workload == "zoom" }, id: \.workload) { row in
+                            statRow(row.workload == "zoom" ? (report.reduceMotionEnabled ? "Zoom · Reduce Motion" : "Zoom to width and back") : "\(row.workload.capitalized) · 1,500 samples",
+                                    String(format: "%.2f ms", row.renderWallMs.p95))
+                        }
                         statRow("Resident phys_footprint", String(format: "%.1f MB", report.physFootprintMB))
                     }
                     .padding(18)
@@ -1806,7 +2087,10 @@ struct BenchmarkResultsSheet: View {
                         }
                         .buttonStyle(NotatorPressButtonStyle())
 
-                        Button(action: onRerun) {
+                        Menu {
+                            Button("Run on paper") { onRerun(false) }
+                            Button("Run on PDF") { onRerun(true) }
+                        } label: {
                             Label("Run Again", systemImage: "arrow.clockwise")
                                 .font(NotatorTokens.Typography.menuRow)
                                 .foregroundStyle(NotatorTokens.inkPrimary)
@@ -2003,6 +2287,10 @@ struct PencilLatencyResultsSheet: View {
                                 "Continuous (oldest queued)",
                                 formatP50P95P99(report.continuousOldestTouchToPresentedMs)
                             )
+                            if report.continuousLowLatencyPhaseLatestMs.count > 0 {
+                                statRow("Continuous · low-latency phase", formatP50P95(report.continuousLowLatencyPhaseLatestMs))
+                                statRow("Continuous · normal phase", formatP50P95(report.continuousNormalPhaseLatestMs))
+                            }
                             statRow("Touch -> render start", formatP50P95(report.touchToRenderStartMs))
                             statRow("Touch -> commit", formatP50P95(report.touchToRenderSubmitMs))
                             statRow("Commit -> presented", formatP50P95(report.renderSubmitToPresentedMs))
