@@ -1,0 +1,447 @@
+import CoreGraphics
+import Foundation
+import Metal
+import UIKit
+
+/// Metadata extracted from a newly imported PDF document.
+public struct ImportedPDFInfo: Sendable {
+    public let assetId: String
+    public let title: String
+    public let pageSizes: [CGSize]
+
+    public init(assetId: String, title: String, pageSizes: [CGSize]) {
+        self.assetId = assetId
+        self.title = title
+        self.pageSizes = pageSizes
+    }
+}
+
+/// Errors thrown while importing or validating PDF assets.
+public enum PDFDocumentStoreError: LocalizedError, Sendable {
+    case unreadableDocument(URL)
+    case encryptedDocument(URL)
+    case emptyDocument(URL)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableDocument(let url):
+            "Could not open PDF document \"\(url.lastPathComponent)\"."
+        case .encryptedDocument(let url):
+            "PDF document \"\(url.lastPathComponent)\" is password-protected and cannot be imported."
+        case .emptyDocument(let url):
+            "PDF document \"\(url.lastPathComponent)\" contains no pages."
+        }
+    }
+}
+
+/// Unregisters a NotificationCenter observer automatically on deallocation.
+private final class PDFStoreNotificationToken {
+    private let observer: NSObjectProtocol
+
+    init(_ observer: NSObjectProtocol) {
+        self.observer = observer
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(observer)
+    }
+}
+
+/// Manages imported PDF assets under `Application Support/Notator/PDFs/<assetId>.pdf`,
+/// maintains a bounded 4-document LRU cache of open `CGPDFDocument` handles, and renders
+/// crisp supersampled tiles for Metal as well as vector PDF pages for export and previews.
+@MainActor
+public final class PDFDocumentStore {
+    public typealias ImportedPDFInfo = NotatorApp.ImportedPDFInfo
+
+    public static let shared = PDFDocumentStore()
+
+    private static let maxCachedDocuments: Int = 4
+    private static let defaultPageSize = CGSize(width: 612, height: 792)
+    private static let maxValidPageDimension: CGFloat = 14400
+
+    private let storageDirectory: URL
+    private let colorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private var docCache: [String: (doc: CGPDFDocument, lastUse: UInt64)] = [:]
+    private var useCounter: UInt64 = 0
+    private var scratchBuffer: [UInt8] = []
+    private var memoryWarningToken: PDFStoreNotificationToken?
+
+    public init(storageDirectory: URL? = nil) {
+        self.storageDirectory = storageDirectory ?? Self.defaultStorageDirectory()
+        let observer = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.purgeCache()
+            }
+        }
+        self.memoryWarningToken = PDFStoreNotificationToken(observer)
+    }
+
+    /// Copies a user-selected PDF into `Application Support/Notator/PDFs/<assetId>.pdf`,
+    /// validates it, and returns its asset ID, display title, and rotated page sizes in points.
+    public func importPDF(from sourceURL: URL) throws -> ImportedPDFInfo {
+        let didAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        try FileManager.default.createDirectory(
+            at: storageDirectory,
+            withIntermediateDirectories: true
+        )
+
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let assetId = "pdf_\(hex)"
+        let destURL = assetURL(for: assetId)
+
+        try FileManager.default.copyItem(at: sourceURL, to: destURL)
+
+        guard let doc = CGPDFDocument(destURL as CFURL) else {
+            try? FileManager.default.removeItem(at: destURL)
+            throw PDFDocumentStoreError.unreadableDocument(sourceURL)
+        }
+
+        if doc.isEncrypted && !doc.isUnlocked {
+            try? FileManager.default.removeItem(at: destURL)
+            throw PDFDocumentStoreError.encryptedDocument(sourceURL)
+        }
+
+        let pageCount = doc.numberOfPages
+        guard pageCount > 0 else {
+            try? FileManager.default.removeItem(at: destURL)
+            throw PDFDocumentStoreError.emptyDocument(sourceURL)
+        }
+
+        var pageSizes: [CGSize] = []
+        pageSizes.reserveCapacity(pageCount)
+        for index in 1...pageCount {
+            if let page = doc.page(at: index) {
+                pageSizes.append(Self.effectivePageSize(for: page))
+            } else {
+                pageSizes.append(Self.defaultPageSize)
+            }
+        }
+
+        cacheDocument(doc, for: assetId)
+
+        let rawTitle = sourceURL
+            .deletingPathExtension()
+            .lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? "Imported PDF" : rawTitle
+
+        return ImportedPDFInfo(assetId: assetId, title: title, pageSizes: pageSizes)
+    }
+
+    /// Returns the 0-based `CGPDFPage` for `assetId` from the bounded LRU document cache.
+    public func pdfPage(assetId: String, pageIndex: Int) -> CGPDFPage? {
+        guard pageIndex >= 0, let doc = document(for: assetId) else {
+            return nil
+        }
+        let oneBased = pageIndex + 1
+        guard oneBased >= 1 && oneBased <= doc.numberOfPages else {
+            return nil
+        }
+        return doc.page(at: oneBased)
+    }
+
+    /// Renders `tileRectInPage` (in top-left Y-down Notator page coordinates) into a
+    /// `pixelSize x pixelSize` BGRA8 pixel buffer matching `MTLPixelFormat.bgra8Unorm`.
+    public func renderTile(
+        assetId: String,
+        pageIndex: Int,
+        tileRectInPage: CGRect,
+        pageSize: CGSize,
+        pixelSize: Int
+    ) -> Data? {
+        guard renderTileIntoScratch(
+            assetId: assetId,
+            pageIndex: pageIndex,
+            tileRectInPage: tileRectInPage,
+            pageSize: pageSize,
+            pixelWidth: pixelSize,
+            pixelHeight: pixelSize
+        ) else {
+            return nil
+        }
+
+        let byteCount = pixelSize * pixelSize * 4
+        return scratchBuffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            return Data(bytes: base, count: byteCount)
+        }
+    }
+
+    /// Renders `tileRectInPage` (in top-left Y-down Notator page coordinates) using the
+    /// reusable BGRA8 scratch buffer and uploads it directly into `texture`.
+    public func uploadTile(
+        assetId: String,
+        pageIndex: Int,
+        tileRectInPage: CGRect,
+        pageSize: CGSize,
+        into texture: MTLTexture
+    ) -> Bool {
+        let width = texture.width
+        let height = texture.height
+        guard renderTileIntoScratch(
+            assetId: assetId,
+            pageIndex: pageIndex,
+            tileRectInPage: tileRectInPage,
+            pageSize: pageSize,
+            pixelWidth: width,
+            pixelHeight: height
+        ) else {
+            return false
+        }
+
+        var uploaded = false
+        scratchBuffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: width * 4
+            )
+            uploaded = true
+        }
+        return uploaded
+    }
+
+    /// Draws the PDF page right-side-up inside `targetRect` in a UIKit Y-down `CGContext`
+    /// (such as `UIGraphicsPDFRenderer` or `UIGraphicsImageRenderer`), preserving vector fidelity.
+    public func drawPDFPage(
+        assetId: String,
+        pageIndex: Int,
+        in cg: CGContext,
+        targetRect: CGRect
+    ) {
+        guard targetRect.width > 0, targetRect.height > 0 else { return }
+
+        cg.saveGState()
+        cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        cg.fill(targetRect)
+
+        guard let page = pdfPage(assetId: assetId, pageIndex: pageIndex) else {
+            cg.restoreGState()
+            return
+        }
+
+        cg.clip(to: targetRect)
+        cg.interpolationQuality = .high
+        cg.setShouldAntialias(true)
+        cg.setShouldSmoothFonts(true)
+
+        // Flip UIKit Y-down coordinates locally inside targetRect so (0, 0) is
+        // the visual bottom-left and (targetRect.width, targetRect.height) is top-right.
+        cg.translateBy(x: targetRect.minX, y: targetRect.maxY)
+        cg.scaleBy(x: 1.0, y: -1.0)
+
+        Self.drawPDFPageYUp(page, in: cg, targetYUpRect: CGRect(origin: .zero, size: targetRect.size))
+        cg.restoreGState()
+    }
+
+    /// Evicts `assetId` from the open-document cache and removes its backing PDF file if present.
+    public func deleteAsset(assetId: String) {
+        docCache.removeValue(forKey: assetId)
+        let url = assetURL(for: assetId)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Purges cached `CGPDFDocument` handles and releases the reusable tile scratch buffer.
+    public func purgeCache() {
+        docCache.removeAll(keepingCapacity: false)
+        scratchBuffer.removeAll(keepingCapacity: false)
+    }
+
+    /// File URL for a stored PDF asset.
+    public func assetURL(for assetId: String) -> URL {
+        let safeId = URL(fileURLWithPath: assetId).lastPathComponent
+        return storageDirectory.appendingPathComponent("\(safeId).pdf", isDirectory: false)
+    }
+
+    // MARK: - Private Helpers
+
+    private func document(for assetId: String) -> CGPDFDocument? {
+        if let entry = docCache[assetId] {
+            useCounter &+= 1
+            docCache[assetId] = (doc: entry.doc, lastUse: useCounter)
+            return entry.doc
+        }
+
+        let url = assetURL(for: assetId)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let doc = CGPDFDocument(url as CFURL),
+              !(doc.isEncrypted && !doc.isUnlocked) else {
+            return nil
+        }
+
+        cacheDocument(doc, for: assetId)
+        return doc
+    }
+
+    private func cacheDocument(_ doc: CGPDFDocument, for assetId: String) {
+        if docCache[assetId] == nil && docCache.count >= Self.maxCachedDocuments {
+            if let victimKey = docCache.min(by: { $0.value.lastUse < $1.value.lastUse })?.key {
+                docCache.removeValue(forKey: victimKey)
+            }
+        }
+        useCounter &+= 1
+        docCache[assetId] = (doc: doc, lastUse: useCounter)
+    }
+
+    private func renderTileIntoScratch(
+        assetId: String,
+        pageIndex: Int,
+        tileRectInPage: CGRect,
+        pageSize: CGSize,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> Bool {
+        guard pixelWidth > 0,
+              pixelHeight > 0,
+              tileRectInPage.width > 0,
+              tileRectInPage.height > 0,
+              pageSize.width > 0,
+              pageSize.height > 0,
+              let page = pdfPage(assetId: assetId, pageIndex: pageIndex) else {
+            return false
+        }
+
+        let byteCount = pixelWidth * pixelHeight * 4
+        if scratchBuffer.count < byteCount {
+            scratchBuffer = [UInt8](repeating: 0, count: byteCount)
+        }
+
+        let bytesPerRow = pixelWidth * 4
+        let bitmapInfo =
+            CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let colorSpace = self.colorSpace
+
+        return scratchBuffer.withUnsafeMutableBytes { raw in
+            guard let baseAddress = raw.baseAddress,
+                  let cg = CGContext(
+                      data: baseAddress,
+                      width: pixelWidth,
+                      height: pixelHeight,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+
+            cg.interpolationQuality = .high
+            cg.setShouldAntialias(true)
+            cg.setShouldSmoothFonts(true)
+
+            cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            cg.fill(CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
+
+            // CGBitmapContext row 0 (Metal UV v = 0, top of tile) corresponds to cg y = pixelHeight.
+            // Map upright Y-up page coordinates [0, pageSize] so tileRectInPage.minY lands at
+            // y = pixelHeight and tileRectInPage.maxY lands at y = 0.
+            let scaleX = CGFloat(pixelWidth) / tileRectInPage.width
+            let scaleY = CGFloat(pixelHeight) / tileRectInPage.height
+
+            cg.saveGState()
+            cg.scaleBy(x: scaleX, y: scaleY)
+            cg.translateBy(x: -tileRectInPage.minX, y: tileRectInPage.maxY - pageSize.height)
+            Self.drawPDFPageYUp(page, in: cg, targetYUpRect: CGRect(origin: .zero, size: pageSize))
+            cg.restoreGState()
+            return true
+        }
+    }
+
+    /// Draws `page` upright into `targetYUpRect` within a standard CoreGraphics Y-up context.
+    /// Explicitly computes cropBox normalization, `/Rotate` clockwise rotation, and uniform
+    /// scale so zoomed tiles scale up cleanly (`CGPDFPage.getDrawingTransform` never scales > 1x).
+    private static func drawPDFPageYUp(
+        _ page: CGPDFPage,
+        in cg: CGContext,
+        targetYUpRect: CGRect
+    ) {
+        var box = page.getBoxRect(.cropBox)
+        if box.isNull || box.isEmpty {
+            box = page.getBoxRect(.mediaBox)
+        }
+        guard !box.isNull,
+              box.width > 0,
+              box.height > 0,
+              targetYUpRect.width > 0,
+              targetYUpRect.height > 0 else {
+            return
+        }
+
+        let rot = ((page.rotationAngle % 360) + 360) % 360
+        let rotW = (rot == 90 || rot == 270) ? box.height : box.width
+        let rotH = (rot == 90 || rot == 270) ? box.width : box.height
+        guard rotW > 0, rotH > 0 else { return }
+
+        let scale = min(targetYUpRect.width / rotW, targetYUpRect.height / rotH)
+        let fitW = rotW * scale
+        let fitH = rotH * scale
+        let offsetX = targetYUpRect.minX + (targetYUpRect.width - fitW) * 0.5
+        let offsetY = targetYUpRect.minY + (targetYUpRect.height - fitH) * 0.5
+
+        cg.saveGState()
+        cg.translateBy(x: offsetX, y: offsetY)
+        cg.scaleBy(x: scale, y: scale)
+
+        switch rot {
+        case 90:
+            cg.translateBy(x: 0, y: box.width)
+            cg.rotate(by: -.pi / 2)
+        case 180:
+            cg.translateBy(x: box.width, y: box.height)
+            cg.rotate(by: .pi)
+        case 270:
+            cg.translateBy(x: box.height, y: 0)
+            cg.rotate(by: .pi / 2)
+        default:
+            break
+        }
+
+        cg.translateBy(x: -box.minX, y: -box.minY)
+        cg.clip(to: box)
+        cg.drawPDFPage(page)
+        cg.restoreGState()
+    }
+
+    private static func effectivePageSize(for page: CGPDFPage) -> CGSize {
+        var box = page.getBoxRect(.cropBox)
+        if box.isNull || box.isEmpty {
+            box = page.getBoxRect(.mediaBox)
+        }
+        let rot = ((page.rotationAngle % 360) + 360) % 360
+        let rawW = (rot == 90 || rot == 270) ? box.height : box.width
+        let rawH = (rot == 90 || rot == 270) ? box.width : box.height
+
+        guard rawW.isFinite, rawH.isFinite, rawW >= 1, rawH >= 1 else {
+            return defaultPageSize
+        }
+        return CGSize(
+            width: min(rawW, maxValidPageDimension),
+            height: min(rawH, maxValidPageDimension)
+        )
+    }
+
+    private static func defaultStorageDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("Notator", isDirectory: true)
+            .appendingPathComponent("PDFs", isDirectory: true)
+    }
+}

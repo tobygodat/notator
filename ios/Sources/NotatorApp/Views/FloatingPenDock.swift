@@ -70,6 +70,7 @@ struct FloatingPenDock: View {
 
     private func toolButton(_ tool: ToolKind) -> some View {
         let isActive = store.toolSettings.activeTool == tool
+        let showRulerDot = isActive && store.toolSettings.isRulerVisible && (tool == .pen || tool == .pencil || tool == .highlighter)
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
                 store.selectTool(tool)
@@ -95,6 +96,13 @@ struct FloatingPenDock: View {
                 Image(systemName: tool.symbolName)
                     .font(.system(size: 19, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+
+                if showRulerDot {
+                    Circle()
+                        .fill(NotatorTokens.accentPrimary)
+                        .frame(width: 5, height: 5)
+                        .offset(y: 15)
+                }
             }
             .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
             .contentShape(Rectangle())
@@ -102,6 +110,7 @@ struct FloatingPenDock: View {
         .buttonStyle(NotatorPressButtonStyle())
         .popoverAnchor(.tool(tool))
         .accessibilityLabel(tool.displayName)
+        .accessibilityValue(showRulerDot ? "Straightedge active" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
@@ -117,8 +126,9 @@ struct FloatingPenDock: View {
             dotColor = swatch.color(for: currentSurface)
             name = swatch.name
         } else {
-            let swatchIdx = store.toolSettings.quickInkIndices[slot]
-            let swatch = NotatorTokens.inkSwatches[min(swatchIdx, NotatorTokens.inkSwatches.count - 1)]
+            let quickIndices = store.toolSettings.quickInkIndices
+            let swatchIdx = quickIndices.indices.contains(slot) ? quickIndices[slot] : 0
+            let swatch = NotatorTokens.inkSwatches[min(max(swatchIdx, 0), NotatorTokens.inkSwatches.count - 1)]
             let isCustomSlot = store.toolSettings.customInkRGBA8 != nil && store.toolSettings.selectedQuickColorSlot == slot
             isSelected = store.toolSettings.selectedQuickColorSlot == slot && store.toolSettings.activeTool != .eraser
             dotColor = isCustomSlot
@@ -164,7 +174,8 @@ struct FloatingPenDock: View {
     private func quickSizeDot(slot: Int) -> some View {
         let isSelected = store.toolSettings.selectedQuickSizeSlot == slot
         let diameter = NotatorTokens.Layout.quickSizeDots[min(slot, NotatorTokens.Layout.quickSizeDots.count - 1)]
-        let mm = store.toolSettings.quickSizePresetsMM[slot]
+        let presets = store.toolSettings.quickSizePresetsMM
+        let mm = presets.indices.contains(slot) ? presets[slot] : store.toolSettings.activeStrokeWidthMM
 
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {

@@ -28,6 +28,7 @@ public enum ActiveCanvasPopover: Equatable, Sendable {
 @Observable
 public final class NotatorStore {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "NotatorStore")
+    private static let preferredFitModeDefaultsKey = "notator.preferredFitMode"
 
     public let bridge: NotatorBridge
     let renderer: MetalInkRenderer?
@@ -57,13 +58,28 @@ public final class NotatorStore {
 
     public var canUndo: Bool = false
     public var canRedo: Bool = false
+    public var preferredFitMode: PreferredFitMode = .fitPage
     public var currentRelativeZoom: CGFloat = 1.0
+    public var isZoomInteracting: Bool = false
     public var canvasRevision: Int = 0
     public var thumbnailRevision: Int = 0
+
+    // Default quick-create preset + root-anchored New Note setup popover state
+    public var defaultNewNotePreset: NewNotePreset = NewNotePreset()
+    public var isNewNoteSetupPresented: Bool = false
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
     public var lassoSelectionScreenRect: CGRect? = nil
+    public var lassoHasClipboard: Bool = false
+
+    // Pull-to-add page gesture state
+    public var pullToAddProgress: CGFloat = 0
+    public var isPullToAddArmed: Bool = false
+
+    // PDF import state
+    public var isImportingPDF: Bool = false
+    public var pdfImportError: String? = nil
 
     // MARK: - Chrome Visibility & Popovers
 
@@ -101,6 +117,10 @@ public final class NotatorStore {
     public init(bridge: NotatorBridge = NotatorBridge()) {
         self.bridge = bridge
         self.renderer = MetalInkRenderer()
+        if let rawMode = UserDefaults.standard.string(forKey: Self.preferredFitModeDefaultsKey),
+           let savedMode = PreferredFitMode(rawValue: rawMode) {
+            self.preferredFitMode = savedMode
+        }
         reloadLibrary()
 
         // Open the most recent notebook on cold launch, or create a clean first note
@@ -154,7 +174,9 @@ public final class NotatorStore {
         title: String = "Untitled Note",
         folderId: String? = nil,
         surface: NotatorTokens.PaperSurface = .warmAlabaster,
-        template: NotatorTokens.PaperTemplate = .dotted
+        template: NotatorTokens.PaperTemplate = .dotted,
+        widthPt: Float = 612,
+        heightPt: Float = 792
     ) -> String? {
         let targetFolder: String? = if let folderId {
             folderId
@@ -164,16 +186,34 @@ public final class NotatorStore {
             nil
         }
 
-        guard let newId = bridge.createNotebook(
+        guard let newId = bridge.createNotebookWithSize(
             title: title,
             folderId: targetFolder,
             surface: surface,
-            template: template
+            template: template,
+            widthPt: widthPt,
+            heightPt: heightPt
         ) else { return nil }
 
         reloadLibrary()
         openNotebook(id: newId)
         return newId
+    }
+
+    @discardableResult
+    public func createNotebook(
+        preset: NewNotePreset,
+        title: String = "Untitled Note",
+        folderId: String? = nil
+    ) -> String? {
+        createNotebook(
+            title: title,
+            folderId: folderId,
+            surface: preset.surface,
+            template: preset.template,
+            widthPt: preset.widthPoints,
+            heightPt: preset.heightPoints
+        )
     }
 
     public func openNotebook(id: String) {
@@ -290,26 +330,114 @@ public final class NotatorStore {
 
     // MARK: - Page Management
 
-    public func selectPage(at index: Int) {
+    public func syncActivePageFromScroll(index: Int) {
         guard let nb = activeNotebook, nb.pages.indices.contains(index), index != activePageIndex else {
             return
         }
-        flushPendingPageSave(force: true)
+        flushPendingPageSave(force: false)
         activePageIndex = index
         let page = nb.pages[index]
         _ = bridge.openPage(id: page.id)
         syncBrush()
         refreshUndoRedoState()
-        lassoSelectedCount = 0
-        lassoSelectionScreenRect = nil
-        canvasRevision &+= 1
+        if lassoSelectedCount != 0 {
+            lassoSelectedCount = 0
+        }
+        if lassoSelectionScreenRect != nil {
+            lassoSelectionScreenRect = nil
+        }
     }
 
-    public func addPageToActiveNotebook() {
+    public func selectPage(at index: Int) {
+        guard let nb = activeNotebook, nb.pages.indices.contains(index) else {
+            return
+        }
+        if index != activePageIndex {
+            flushPendingPageSave(force: true)
+            activePageIndex = index
+            let page = nb.pages[index]
+            _ = bridge.openPage(id: page.id)
+            syncBrush()
+            refreshUndoRedoState()
+            lassoSelectedCount = 0
+            lassoSelectionScreenRect = nil
+        }
+        canvasView?.scrollToPage(at: index, animated: true)
+    }
+
+    public func addPageFromPullGesture() {
         guard let nb = activeNotebook else { return }
-        let surface = activePage?.paperSurface ?? .warmAlabaster
-        let template = activePage?.template ?? .dotted
-        guard bridge.addPage(notebookId: nb.id, surface: surface, template: template) != nil else { return }
+        let lastPage = nb.pages.last
+        let resolvedSurface: NotatorTokens.PaperSurface
+        let resolvedTemplate: NotatorTokens.PaperTemplate
+        if let lastPage, !lastPage.hasPDFBackground {
+            resolvedSurface = lastPage.paperSurface
+            resolvedTemplate = lastPage.template
+        } else {
+            resolvedSurface = .warmAlabaster
+            resolvedTemplate = .dotted
+        }
+        let resolvedWidth = lastPage?.widthPoints ?? 612
+        let resolvedHeight = lastPage?.heightPoints ?? 792
+
+        guard bridge.addPage(
+            notebookId: nb.id,
+            surface: resolvedSurface,
+            template: resolvedTemplate,
+            widthPt: resolvedWidth,
+            heightPt: resolvedHeight
+        ) != nil else { return }
+
+        flushPendingPageSave(force: true)
+        pullToAddProgress = 0
+        isPullToAddArmed = false
+
+        if let refreshed = bridge.getNotebookDetail(id: nb.id) {
+            activeNotebook = refreshed
+            let nextIndex = max(0, refreshed.pages.count - 1)
+            activePageIndex = nextIndex
+            if refreshed.pages.indices.contains(nextIndex) {
+                _ = bridge.openPage(id: refreshed.pages[nextIndex].id)
+                syncBrush()
+                refreshUndoRedoState()
+                lassoSelectedCount = 0
+                lassoSelectionScreenRect = nil
+                canvasView?.scrollToPage(at: nextIndex, animated: true)
+                showWhisper("Page \(nextIndex + 1)")
+            }
+        }
+        reloadLibrary()
+    }
+
+    public func addPageToActiveNotebook(
+        surface: NotatorTokens.PaperSurface? = nil,
+        template: NotatorTokens.PaperTemplate? = nil,
+        widthPt: Float? = nil,
+        heightPt: Float? = nil
+    ) {
+        guard let nb = activeNotebook else { return }
+        let fallbackPage = activePage ?? nb.pages.last
+        let defaultSurface: NotatorTokens.PaperSurface = if let fallbackPage, !fallbackPage.hasPDFBackground {
+            fallbackPage.paperSurface
+        } else {
+            .warmAlabaster
+        }
+        let defaultTemplate: NotatorTokens.PaperTemplate = if let fallbackPage, !fallbackPage.hasPDFBackground {
+            fallbackPage.template
+        } else {
+            .dotted
+        }
+        let resolvedSurface = surface ?? defaultSurface
+        let resolvedTemplate = template ?? defaultTemplate
+        let resolvedWidth = widthPt ?? fallbackPage?.widthPoints ?? 612
+        let resolvedHeight = heightPt ?? fallbackPage?.heightPoints ?? 792
+        guard bridge.addPage(
+            notebookId: nb.id,
+            surface: resolvedSurface,
+            template: resolvedTemplate,
+            widthPt: resolvedWidth,
+            heightPt: resolvedHeight
+        ) != nil else { return }
         flushPendingPageSave(force: true)
         if let refreshed = bridge.getNotebookDetail(id: nb.id) {
             activeNotebook = refreshed
@@ -319,7 +447,9 @@ public final class NotatorStore {
                 _ = bridge.openPage(id: refreshed.pages[nextIndex].id)
                 syncBrush()
                 refreshUndoRedoState()
-                canvasRevision &+= 1
+                lassoSelectedCount = 0
+                lassoSelectionScreenRect = nil
+                canvasView?.scrollToPage(at: nextIndex, animated: true)
             }
         }
         reloadLibrary()
@@ -339,7 +469,7 @@ public final class NotatorStore {
         nb.pages[activePageIndex].template = newTemplate
         activeNotebook = nb
         syncBrush()
-        canvasView?.invalidateAllTiles()
+        canvasView?.invalidateAllTiles(pageId: current.id)
         markThumbnailsDirty(pageId: current.id)
         reloadLibrary()
     }
@@ -347,9 +477,129 @@ public final class NotatorStore {
     public func clearActivePage() {
         let dirty = bridge.clearPage()
         flushPendingPageSave(force: true)
-        canvasView?.invalidateDirtyRect(dirty)
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         markThumbnailsDirty(pageId: activePage?.id)
         refreshUndoRedoState()
+    }
+
+    // MARK: - PDF Import
+
+    public func importPDFAsNewNotebook(from url: URL) {
+        isImportingPDF = true
+        pdfImportError = nil
+        defer { isImportingPDF = false }
+
+        do {
+            let info = try PDFDocumentStore.shared.importPDF(from: url)
+            guard let firstSize = info.pageSizes.first else {
+                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
+                showWhisper("PDF import failed")
+                return
+            }
+
+            let targetFolder: String? = if case .folder(let fid) = activeFilter {
+                fid
+            } else {
+                nil
+            }
+
+            guard let newId = bridge.createNotebookWithSize(
+                title: info.title,
+                folderId: targetFolder,
+                surface: .purePaper,
+                template: .blank,
+                widthPt: Float(firstSize.width),
+                heightPt: Float(firstSize.height)
+            ),
+            let firstPageId = bridge.getNotebookDetail(id: newId)?.pages.first?.id else {
+                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                pdfImportError = bridge.lastError() ?? "Could not create notebook for PDF."
+                showWhisper("PDF import failed")
+                return
+            }
+
+            _ = bridge.setPagePDFBackground(
+                pageId: firstPageId,
+                pdfAssetId: info.assetId,
+                pdfPageIndex: 0
+            )
+
+            for pageIdx in 1..<info.pageSizes.count {
+                let size = info.pageSizes[pageIdx]
+                _ = bridge.addPageWithPDF(
+                    notebookId: newId,
+                    surface: .purePaper,
+                    template: .blank,
+                    widthPt: Float(size.width),
+                    heightPt: Float(size.height),
+                    pdfAssetId: info.assetId,
+                    pdfPageIndex: Int32(pageIdx)
+                )
+            }
+
+            reloadLibrary()
+            openNotebook(id: newId)
+            let count = info.pageSizes.count
+            showWhisper(count == 1 ? "Imported 1 page" : "Imported \(count) pages")
+        } catch {
+            pdfImportError = error.localizedDescription
+            Self.logger.error("PDF import failed: \(error.localizedDescription, privacy: .public)")
+            showWhisper("PDF import failed")
+        }
+    }
+
+    public func appendPDFPagesToActiveNotebook(from url: URL) {
+        guard let nb = activeNotebook else { return }
+        isImportingPDF = true
+        pdfImportError = nil
+        defer { isImportingPDF = false }
+
+        do {
+            let info = try PDFDocumentStore.shared.importPDF(from: url)
+            guard !info.pageSizes.isEmpty else {
+                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
+                showWhisper("PDF import failed")
+                return
+            }
+
+            let firstAppendedIndex = nb.pages.count
+            flushPendingPageSave(force: true)
+
+            for (pageIdx, size) in info.pageSizes.enumerated() {
+                _ = bridge.addPageWithPDF(
+                    notebookId: nb.id,
+                    surface: .purePaper,
+                    template: .blank,
+                    widthPt: Float(size.width),
+                    heightPt: Float(size.height),
+                    pdfAssetId: info.assetId,
+                    pdfPageIndex: Int32(pageIdx)
+                )
+            }
+
+            if let refreshed = bridge.getNotebookDetail(id: nb.id) {
+                activeNotebook = refreshed
+                let targetIndex = min(firstAppendedIndex, max(0, refreshed.pages.count - 1))
+                activePageIndex = targetIndex
+                if refreshed.pages.indices.contains(targetIndex) {
+                    _ = bridge.openPage(id: refreshed.pages[targetIndex].id)
+                    syncBrush()
+                    refreshUndoRedoState()
+                    lassoSelectedCount = 0
+                    lassoSelectionScreenRect = nil
+                    canvasView?.scrollToPage(at: targetIndex, animated: true)
+                }
+            }
+            reloadLibrary()
+            let count = info.pageSizes.count
+            showWhisper(count == 1 ? "Added 1 PDF page" : "Added \(count) PDF pages")
+        } catch {
+            pdfImportError = error.localizedDescription
+            Self.logger.error("PDF append failed: \(error.localizedDescription, privacy: .public)")
+            showWhisper("PDF import failed")
+        }
     }
 
     // MARK: - Tool Selection, Undo / Redo & Gestures
@@ -398,12 +648,8 @@ public final class NotatorStore {
 
     public func selectQuickColorSlot(_ slot: Int) {
         guard (0..<3).contains(slot) else { return }
-        let isAlreadySelected: Bool = if toolSettings.activeTool == .highlighter {
-            toolSettings.selectedHighlighterIndex == slot
-        } else {
-            toolSettings.selectedQuickColorSlot == slot
-        }
-        if isAlreadySelected && toolSettings.activeTool != .eraser {
+        let isAlreadySelected = toolSettings.selectedQuickColorSlot == slot
+        if isAlreadySelected && toolSettings.activeTool != .eraser && toolSettings.activeTool != .lasso {
             if case .colorPalette(let openSlot) = activePopover, openSlot == slot {
                 activePopover = .none
             } else {
@@ -412,12 +658,26 @@ public final class NotatorStore {
             return
         }
 
+        if toolSettings.activeTool == .eraser || toolSettings.activeTool == .lasso {
+            if toolSettings.activeTool == .lasso {
+                bridge.lassoClear()
+                lassoSelectedCount = 0
+                lassoSelectionScreenRect = nil
+            }
+            toolSettings.activeTool = toolSettings.previousDrawingTool == .pencil ? .pencil : .pen
+        }
+
         toolSettings.selectedQuickColorSlot = slot
-        toolSettings.customInkRGBA8 = nil
         if toolSettings.activeTool == .highlighter {
             toolSettings.selectedHighlighterIndex = min(slot, NotatorTokens.highlighterSwatches.count - 1)
         } else {
-            toolSettings.selectedInkSwatchIndex = toolSettings.quickInkIndices[slot]
+            toolSettings.customInkRGBA8 = nil
+            if toolSettings.quickInkIndices.indices.contains(slot) {
+                toolSettings.selectedInkSwatchIndex = toolSettings.quickInkIndices[slot]
+            }
+            if toolSettings.activeTool == .pen {
+                toolSettings.activePenPresetIndex = nil
+            }
         }
         activePopover = .none
         syncBrush()
@@ -434,8 +694,36 @@ public final class NotatorStore {
             return
         }
         toolSettings.selectedQuickSizeSlot = slot
+        if toolSettings.activeTool == .pen {
+            toolSettings.activePenPresetIndex = nil
+        }
         activePopover = .none
         syncBrush()
+    }
+
+    // MARK: - Ruler & Per-Tool Presets
+
+    public func toggleRuler() {
+        toolSettings.isRulerVisible.toggle()
+        canvasView?.updateRulerVisibility(toolSettings.isRulerVisible)
+    }
+
+    public func applyPenPreset(at index: Int) {
+        guard toolSettings.penPresets.indices.contains(index) else { return }
+        if toolSettings.activeTool == .lasso {
+            bridge.lassoClear()
+            lassoSelectedCount = 0
+            lassoSelectionScreenRect = nil
+        }
+        toolSettings.applyPenPreset(at: index)
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func saveCurrentAsPenPreset(at index: Int) {
+        guard toolSettings.penPresets.indices.contains(index) else { return }
+        toolSettings.saveCurrentAsPenPreset(at: index)
+        showWhisper("Saved preset")
     }
 
     public func syncBrush() {
@@ -447,7 +735,12 @@ public final class NotatorStore {
         guard bridge.canUndo() else { return }
         let dirty = bridge.undo()
         scheduleDebouncedPageSave()
-        canvasView?.invalidateDirtyRect(dirty)
+        if lassoSelectedCount != 0 || lassoSelectionScreenRect != nil {
+            lassoSelectedCount = 0
+            lassoSelectionScreenRect = nil
+            canvasView?.refreshLassoBoundsOverlay()
+        }
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
             showWhisper("Undo")
@@ -458,7 +751,12 @@ public final class NotatorStore {
         guard bridge.canRedo() else { return }
         let dirty = bridge.redo()
         scheduleDebouncedPageSave()
-        canvasView?.invalidateDirtyRect(dirty)
+        if lassoSelectedCount != 0 || lassoSelectionScreenRect != nil {
+            lassoSelectedCount = 0
+            lassoSelectionScreenRect = nil
+            canvasView?.refreshLassoBoundsOverlay()
+        }
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         refreshUndoRedoState()
         if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
             showWhisper("Redo")
@@ -470,7 +768,56 @@ public final class NotatorStore {
         scheduleDebouncedPageSave()
         lassoSelectedCount = 0
         lassoSelectionScreenRect = nil
-        canvasView?.invalidateDirtyRect(dirty)
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        canvasView?.refreshLassoBoundsOverlay()
+        refreshUndoRedoState()
+    }
+
+    public func recolorLassoSelection(swatchIndex: Int) {
+        guard NotatorTokens.inkSwatches.indices.contains(swatchIndex) else { return }
+        let surface = activePage?.paperSurface ?? .warmAlabaster
+        let rgba = NotatorTokens.inkSwatches[swatchIndex].rgbaFloat(for: surface, alpha: -1.0)
+        // Pass a = -1.0 so Rust lasso_recolor preserves each stroke's existing alpha (e.g. highlighter translucency).
+        let dirty = bridge.lassoRecolor(r: rgba.x, g: rgba.y, b: rgba.z, a: -1.0)
+        scheduleDebouncedPageSave()
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        refreshUndoRedoState()
+    }
+
+    public func copyLassoSelection() {
+        let count = bridge.lassoCopy()
+        lassoHasClipboard = bridge.lassoHasClipboard()
+        guard count > 0 else { return }
+        showWhisper(count == 1 ? "Copied 1 stroke" : "Copied \(count) strokes")
+    }
+
+    public func duplicateLassoSelection() {
+        let dirty = bridge.lassoDuplicate(offsetX: 22, offsetY: 22)
+        scheduleDebouncedPageSave()
+        lassoSelectedCount = bridge.lassoSelectedCount()
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        canvasView?.refreshLassoBoundsOverlay()
+        refreshUndoRedoState()
+    }
+
+    public func pasteLassoAtViewportCenter() {
+        guard bridge.lassoHasClipboard() else {
+            lassoHasClipboard = false
+            return
+        }
+        if toolSettings.activeTool != .lasso {
+            if toolSettings.activeTool != .eraser {
+                toolSettings.previousDrawingTool = toolSettings.activeTool
+            }
+            toolSettings.activeTool = .lasso
+            syncBrush()
+        }
+        let pt = canvasView?.viewportCenterInActivePage() ?? CGPoint(x: 306, y: 396)
+        let dirty = bridge.lassoPaste(centerX: Float(pt.x), centerY: Float(pt.y))
+        scheduleDebouncedPageSave()
+        lassoSelectedCount = bridge.lassoSelectedCount()
+        canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
+        canvasView?.refreshLassoBoundsOverlay()
         refreshUndoRedoState()
     }
 
@@ -568,8 +915,21 @@ public final class NotatorStore {
         }
     }
 
-    public func resetZoom() {
-        canvasView?.resetZoomToFitWidth()
+    public func setPreferredFitMode(_ mode: PreferredFitMode) {
+        if preferredFitMode != mode {
+            preferredFitMode = mode
+        }
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.preferredFitModeDefaultsKey)
+    }
+
+    public func resetZoom(animated: Bool = true) {
+        setPreferredFitMode(.fitPage)
+        canvasView?.resetZoomToFit(animated: animated)
+    }
+
+    public func fitPageWidth(animated: Bool = true) {
+        setPreferredFitMode(.fitWidth)
+        canvasView?.fitToWidth(animated: animated)
     }
 
     // MARK: - 120Hz On-Device Ink Benchmark Harness

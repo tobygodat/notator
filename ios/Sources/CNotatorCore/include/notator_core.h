@@ -190,13 +190,25 @@ bool  notator_notebook_remove_tag(NotatorEngine *engine, const char *notebook_id
 /* NotebookSummary JSON:
  * {"id":"...","title":"...","folder_id":null|"...", "is_pinned":false,
  *  "created_at":0,"updated_at":0,"page_count":1,"first_page_id":"...",
- *  "first_page_surface":0,"first_page_template":1,"tags":[{"id":"...","name":"..."}]} */
+ *  "first_page_surface":0,"first_page_template":1,
+ *  "first_page_width_pt":612.0,"first_page_height_pt":792.0,
+ *  "tags":[{"id":"...","name":"..."}]} */
 char *notator_notebook_create(
     NotatorEngine       *engine,
     const char          *title,
     const char          *folder_id_nullable,
     NotatorPaperSurface  surface,
     NotatorPaperTemplate template_kind
+);
+
+char *notator_notebook_create_with_size(
+    NotatorEngine       *engine,
+    const char          *title,
+    const char          *folder_id_nullable,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind,
+    float                width_pt,
+    float                height_pt
 );
 
 /* Lists notebooks filtered by optional folder_id, tag_id, pinned_only, and case-insensitive search_query. */
@@ -218,7 +230,8 @@ bool  notator_notebook_delete(NotatorEngine *engine, const char *notebook_id);
 
 /* PageInfo JSON:
  * {"id":"...","notebook_id":"...","page_index":0,"surface":0,"template":1,
- *  "width_pt":612.0,"height_pt":792.0,"updated_at":0} */
+ *  "width_pt":612.0,"height_pt":792.0,"updated_at":0,
+ *  "pdf_asset_id":null|"...","pdf_page_index":null|0} */
 char *notator_page_add(
     NotatorEngine       *engine,
     const char          *notebook_id,
@@ -226,6 +239,22 @@ char *notator_page_add(
     NotatorPaperTemplate template_kind,
     float                width_pt,
     float                height_pt
+);
+char *notator_page_add_with_pdf(
+    NotatorEngine       *engine,
+    const char          *notebook_id,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind,
+    float                width_pt,
+    float                height_pt,
+    const char          *pdf_asset_id_nullable,
+    int32_t              pdf_page_index
+);
+bool  notator_page_set_pdf_background(
+    NotatorEngine *engine,
+    const char    *page_id,
+    const char    *pdf_asset_id_nullable,
+    int32_t        pdf_page_index
 );
 bool  notator_page_delete(NotatorEngine *engine, const char *page_id);
 bool  notator_page_set_appearance(
@@ -275,6 +304,14 @@ NotatorEstimationUpdateResult notator_update_estimated_samples(
 /* Hold-to-Snap: fits Line/Arrow/Circle/Ellipse/Rectangle/Triangle on active stroke (<0.2ms). */
 NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);
 
+/* Hold-to-Snap with explicit 0/45/90 deg angle-snapping and grid-snapping options. */
+NotatorStrokeUpdateResult notator_stroke_hold_snap_ex(
+    NotatorEngine *engine,
+    bool           snap_angles,
+    bool           snap_to_grid,
+    float          grid_spacing_pt
+);
+
 /* Ends active stroke/eraser/scribble/lasso gesture, commits atomic undo entry, updates spatial index. */
 NotatorStrokeUpdateResult notator_stroke_end(NotatorEngine *engine);
 
@@ -293,6 +330,15 @@ const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine 
 /* Queries all committed strokes intersecting `rect` in z-order for the requested render pass. */
 const NotatorInkVertex *notator_query_rect_vertices(
     NotatorEngine    *engine,
+    NotatorRect       rect,
+    NotatorRenderPass pass_kind,
+    size_t           *out_count
+);
+
+/* Queries committed strokes intersecting `rect` for any page (active or neighbor LRU cache). */
+const NotatorInkVertex *notator_query_page_rect_vertices(
+    NotatorEngine    *engine,
+    const char       *page_id,
     NotatorRect       rect,
     NotatorRenderPass pass_kind,
     size_t           *out_count
@@ -323,6 +369,21 @@ const NotatorPoint2D *notator_lasso_outline_points(const NotatorEngine *engine, 
 uint32_t              notator_lasso_selected_count(const NotatorEngine *engine);
 NotatorRect           notator_lasso_selected_bounds(const NotatorEngine *engine);
 NotatorRect           notator_lasso_translate(NotatorEngine *engine, float dx, float dy);
+NotatorRect           notator_lasso_transform(
+    NotatorEngine *engine,
+    float          pivot_x,
+    float          pivot_y,
+    float          scale_x,
+    float          scale_y,
+    float          rotation_rad,
+    float          dx,
+    float          dy
+);
+NotatorRect           notator_lasso_recolor(NotatorEngine *engine, float r, float g, float b, float a);
+uint32_t              notator_lasso_copy(NotatorEngine *engine);
+bool                  notator_lasso_has_clipboard(const NotatorEngine *engine);
+NotatorRect           notator_lasso_duplicate(NotatorEngine *engine, float offset_x, float offset_y);
+NotatorRect           notator_lasso_paste(NotatorEngine *engine, float center_x, float center_y);
 bool                  notator_lasso_commit_transform(NotatorEngine *engine);
 NotatorRect           notator_lasso_delete_selected(NotatorEngine *engine);
 void                  notator_lasso_clear(NotatorEngine *engine);
@@ -342,6 +403,7 @@ uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
 
 /* Exports vector stroke paths for crisp PDF rendering (caller frees via notator_string_free).
  * JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
+ *        "pdf_asset_id":null|"...","pdf_page_index":null|0,
  *        "strokes":[{"tool":0,"r":0.1,"g":0.1,"b":0.1,"a":1.0,"width_pt":2.0,
  *                    "is_highlighter":false,"points":[{"x":10.0,"y":20.0,"w":2.1},...]}]} */
 char *notator_page_export_strokes_json(NotatorEngine *engine, const char *page_id);

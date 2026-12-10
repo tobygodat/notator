@@ -65,12 +65,15 @@ case "$(uname -s)" in
             if [ "$TARGET_MODE" = "simulator" ]; then
                 DERIVED_DIR="$IOS_DIR/build/DerivedData"
                 APP_BUNDLE="$IOS_DIR/build/NotatorApp.app"
-                echo "==> Building NotatorApp via xcodebuild (generic/platform=iOS Simulator, $CONFIG_CAP)..."
+                HOST_ARCH="$(uname -m)"
+                echo "==> Building NotatorApp via xcodebuild (generic/platform=iOS Simulator, $CONFIG_CAP, $HOST_ARCH)..."
                 xcodebuild \
                     -scheme NotatorApp \
                     -destination "generic/platform=iOS Simulator" \
                     -configuration "$CONFIG_CAP" \
                     -derivedDataPath "$DERIVED_DIR" \
+                    ARCHS="$HOST_ARCH" \
+                    ONLY_ACTIVE_ARCH=YES \
                     build
 
                 PRODUCTS_DIR="$DERIVED_DIR/Build/Products/$CONFIG_CAP-iphonesimulator"
@@ -85,7 +88,6 @@ case "$(uname -s)" in
                     exit 1
                 fi
 
-                HOST_ARCH="$(uname -m)"
                 SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
                 rm -rf "$APP_BUNDLE"
                 mkdir -p "$APP_BUNDLE"

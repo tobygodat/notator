@@ -41,21 +41,23 @@ private final class NotificationToken {
     }
 }
 
-/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (64 MB max).
-/// Evicts least-recently-used tiles automatically and purges cleanly on
-/// `UIApplication.didReceiveMemoryWarningNotification` so RAM stays < 80 MB
-/// even in 200-page notebooks.
+/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (48 MB max; ~48 tiles = ~12.6M px,
+/// holds a full supersampled Fit-Width page without thrashing during pan). Evicts stale
+/// zoom-bucket tiles immediately on LOD change, evicts LRU tiles at budget, and purges cleanly
+/// on `UIApplication.didReceiveMemoryWarningNotification`.
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 64 * 1024 * 1024 // 64 MB cap
+    static let maxMemoryBytes: Int = 48 * 1024 * 1024 // 48 MB cap
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
     private let device: MTLDevice
     private var tiles: [TileKey: CachedTile] = [:]
+    private var activeLodByPage: [String: Int] = [:]
     private var totalBytes: Int = 0
     private var frameCounter: UInt64 = 0
     private var memoryWarningToken: NotificationToken?
+    var onMemoryWarning: (() -> Void)?
 
     init(device: MTLDevice) {
         self.device = device
@@ -66,24 +68,30 @@ final class TileCache {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.evictAll()
+                self?.onMemoryWarning?()
             }
         }
         self.memoryWarningToken = NotificationToken(observer)
     }
 
-    /// Quantize zoom into logarithmic LOD buckets (changes whenever zoom shifts by ~1.5x).
+    /// Quantize zoom into logarithmic LOD buckets using `ceil` at 1.25x steps so tile density
+    /// is ALWAYS 1.00x..1.25x native Retina pixels (zero blurry upscaling of committed ink!).
     /// Returns `(bucketIndex, tileWorldSizeInPagePoints)`.
     static func lodBucket(for zoom: CGFloat, screenScale: CGFloat) -> (bucket: Int, tileWorldPoints: CGFloat) {
-        let effectiveScale = max(zoom * screenScale, 0.5)
-        // Step every ~1.5x zoom so zooming stays sharp without thrashing tile re-renders
-        let bucket = Int(floor(log(Double(effectiveScale)) / log(1.5)))
-        let bucketScale = pow(1.5, Double(bucket))
+        let effectiveScale = max(zoom * screenScale, 1.0)
+        let bucket = Int(ceil(log(Double(effectiveScale)) / log(1.25)))
+        let bucketScale = pow(1.25, Double(bucket))
         let tileWorldPoints = CGFloat(tilePixelSize) / CGFloat(bucketScale)
         return (bucket, tileWorldPoints)
     }
 
     func beginFrame() {
         frameCounter &+= 1
+    }
+
+    func isCachedAndClean(for key: TileKey) -> Bool {
+        guard let existing = tiles[key] else { return false }
+        return !existing.isDirty
     }
 
     func tile(for key: TileKey, pageRect: CGRect) -> CachedTile? {
@@ -136,8 +144,24 @@ final class TileCache {
         }
     }
 
+    /// Immediately evicts old zoom-bucket tiles for `pageId` when zoom crosses an LOD boundary.
+    /// O(1) zero-alloc no-op on steady-state frames where `lodBucket` is unchanged.
+    func pruneOtherLodBuckets(for pageId: String, keeping lodBucket: Int) {
+        if activeLodByPage[pageId] == lodBucket {
+            return
+        }
+        activeLodByPage[pageId] = lodBucket
+        let dropKeys = tiles.keys.filter { $0.pageId == pageId && $0.lodBucket != lodBucket }
+        for key in dropKeys {
+            if let removed = tiles.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - removed.byteCost)
+            }
+        }
+    }
+
     /// Drops tiles belonging to pages other than `keepPageIds` to keep RAM minimal.
     func prunePages(keeping keepPageIds: Set<String>) {
+        activeLodByPage = activeLodByPage.filter { keepPageIds.contains($0.key) }
         let dropKeys = tiles.keys.filter { !keepPageIds.contains($0.pageId) }
         for key in dropKeys {
             if let removed = tiles.removeValue(forKey: key) {
@@ -148,6 +172,7 @@ final class TileCache {
 
     func evictAll() {
         tiles.removeAll(keepingCapacity: false)
+        activeLodByPage.removeAll(keepingCapacity: false)
         totalBytes = 0
     }
 

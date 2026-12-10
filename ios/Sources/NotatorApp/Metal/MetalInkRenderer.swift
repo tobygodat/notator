@@ -3,9 +3,17 @@ import CoreGraphics
 import Foundation
 import Metal
 import QuartzCore
+import SwiftUI
 import UIKit
 import os
 import simd
+
+/// Layout frame of a single page inside the continuous vertical multi-page document stack.
+struct PageLayoutFrame: Equatable, Sendable {
+    let page: PageSummary
+    let docFrame: CGRect
+    let index: Int
+}
 
 /// Demand-driven 3-layer Metal Ink Renderer streaming zero-copy `NotatorInkVertex` buffers
 /// straight from Rust `notator-core`:
@@ -17,21 +25,33 @@ import simd
 final class MetalInkRenderer {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "MetalInkRenderer")
 
-    private static let maxFramesInFlight = 3
+    private static let maxFramesInFlight = 2
+    nonisolated private static let defaultArenaBytes = 256 * 1024
+    nonisolated private static let maxRetainedArenaBytes = 1024 * 1024
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let shaders: InkShaderLibrary
     let tileCache: TileCache
 
-    // Triple-buffered per-frame linear bump arena so every draw call in flight reads an
-    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races).
+    // Double-buffered per-frame linear bump arena so every draw call in flight reads an
+    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races)
+    // while keeping queue depth <= 2 frames (eliminating 3-frame CAMetalLayer FIFO stall).
     private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
     private var frameRingIndex: Int = 0
     private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
 
+    private struct VisiblePageTiles {
+        let layout: PageLayoutFrame
+        let tileStart: Int
+        let tileCount: Int
+    }
+
     // Pre-allocated per-frame scratch buffers to keep the 120Hz render loop allocation-free.
+    private var visiblePageTilesScratch: [VisiblePageTiles] = []
     private var visibleTilesScratch: [CachedTile] = []
+    private var keepPageIdsScratch: Set<String> = []
+    private var lastKeptPageIds: Set<String> = []
     private var lassoPointsScratch: [SIMD2<Float>] = []
 
     // Dedicated 512x512 private scratch texture for non-compounding max-alpha highlighter tiles.
@@ -50,10 +70,21 @@ final class MetalInkRenderer {
     var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
     var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
-    /// Per-frame linear bump allocator over a single shared MTLBuffer slot.
+    /// Per-frame linear bump allocator over a bounded reusable MTLBuffer slot (`<= 1 MB`).
+    /// Burst frames (e.g. full-page dirty tile rasterization) spill into transient overflow chunks
+    /// freed automatically on GPU completion instead of pinning multi-MB buffers forever.
     private struct FrameVertexArena {
-        var buffer: MTLBuffer?
+        var reusableBuffer: MTLBuffer?
+        private var activeBuffer: MTLBuffer?
+        private var usingReusableBuffer: Bool = true
         var offset: Int = 0
+        var totalBytesWritten: Int = 0
+
+        init(reusableBuffer: MTLBuffer?) {
+            self.reusableBuffer = reusableBuffer
+            self.activeBuffer = reusableBuffer
+            self.usingReusableBuffer = true
+        }
 
         mutating func write(
             bytes: UnsafeRawPointer,
@@ -62,22 +93,56 @@ final class MetalInkRenderer {
         ) -> (MTLBuffer, Int)? {
             guard count > 0 else { return nil }
             let alignedOffset = (offset + 15) & ~15
-            if let existing = buffer, alignedOffset + count <= existing.length {
+            if let existing = activeBuffer, alignedOffset + count <= existing.length {
                 existing.contents().advanced(by: alignedOffset).copyMemory(from: bytes, byteCount: count)
                 offset = alignedOffset + count
+                totalBytesWritten += count
                 return (existing, alignedOffset)
             }
-            // Grow into a new MTLBuffer; earlier draw calls in this command buffer remain
-            // backed by the previous MTLBuffer (retained by MTLRenderCommandEncoder until commit).
-            let currentLen = buffer?.length ?? 0
-            let nextLen = max(count, max(currentLen * 2, 256 * 1024))
-            guard let newBuf = device.makeBuffer(length: nextLen, options: .storageModeShared) else {
+
+            // Earlier draw calls in this command buffer remain backed by the previous
+            // MTLBuffer (retained by MTLRenderCommandEncoder until commandBuffer finishes).
+            let reusableLen = reusableBuffer?.length ?? 0
+            if usingReusableBuffer &&
+                reusableLen < MetalInkRenderer.maxRetainedArenaBytes &&
+                count <= MetalInkRenderer.maxRetainedArenaBytes
+            {
+                let grownLen = min(
+                    max(count, max(reusableLen * 2, MetalInkRenderer.defaultArenaBytes)),
+                    MetalInkRenderer.maxRetainedArenaBytes
+                )
+                guard let newBuf = device.makeBuffer(length: grownLen, options: .storageModeShared) else {
+                    return nil
+                }
+                newBuf.contents().copyMemory(from: bytes, byteCount: count)
+                reusableBuffer = newBuf
+                activeBuffer = newBuf
+                offset = count
+                totalBytesWritten += count
+                return (newBuf, 0)
+            }
+
+            // Transient burst overflow chunk: never doubles exponentially and never replaces `reusableBuffer`.
+            let overflowLen = max(count, MetalInkRenderer.maxRetainedArenaBytes)
+            guard let overflowBuf = device.makeBuffer(length: overflowLen, options: .storageModeShared) else {
                 return nil
             }
-            newBuf.contents().copyMemory(from: bytes, byteCount: count)
-            buffer = newBuf
+            overflowBuf.contents().copyMemory(from: bytes, byteCount: count)
+            activeBuffer = overflowBuf
+            usingReusableBuffer = false
             offset = count
-            return (newBuf, 0)
+            totalBytesWritten += count
+            return (overflowBuf, 0)
+        }
+
+        func nextReusableBuffer(device: MTLDevice) -> MTLBuffer? {
+            guard let buf = reusableBuffer else { return nil }
+            if buf.length > MetalInkRenderer.maxRetainedArenaBytes {
+                return totalBytesWritten <= MetalInkRenderer.defaultArenaBytes
+                    ? device.makeBuffer(length: MetalInkRenderer.defaultArenaBytes, options: .storageModeShared)
+                    : nil
+            }
+            return buf
         }
     }
 
@@ -109,16 +174,34 @@ final class MetalInkRenderer {
             self.shaders = shaders
             self.tileCache = TileCache(device: device)
             self.highlighterAccumTexture = hlTex
-            self.visibleTilesScratch.reserveCapacity(32)
-            self.lassoPointsScratch.reserveCapacity(128)
+            self.visiblePageTilesScratch.reserveCapacity(8)
+            self.visibleTilesScratch.reserveCapacity(48)
+            self.keepPageIdsScratch.reserveCapacity(8)
+            self.lassoPointsScratch.reserveCapacity(256)
+            self.tileCache.onMemoryWarning = { [weak self] in
+                self?.trimIdleMemory()
+            }
         } catch {
             Self.logger.error("Failed to compile Notator Metal shaders: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
+    /// Shrinks any retained arena buffer larger than `defaultArenaBytes` (256 KB) when idle
+    /// or under memory pressure. Safe while GPU work finishes because command buffers retain
+    /// their bound `MTLBuffer`s independently until completion.
+    func trimIdleMemory() {
+        for i in 0..<frameArenas.count {
+            if let buf = frameArenas[i], buf.length > Self.defaultArenaBytes {
+                frameArenas[i] = nil
+            }
+        }
+    }
+
     struct FrameState {
         var page: PageSummary
+        var pageLayouts: [PageLayoutFrame]
+        var activePageIndex: Int
         var camera: CanvasCamera
         var viewSize: CGSize
         var contentScale: CGFloat
@@ -126,9 +209,12 @@ final class MetalInkRenderer {
         var bridge: NotatorBridge
         var dissolvingVertices: [DissolvingVertices]
         var hoverState: PencilHoverState
+        var straightedge: StraightedgeState
+        var isDarkAppearance: Bool
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
-        var targetPresentationInterval: CFTimeInterval = 1.0 / 120.0
+        var lockedTileZoom: CGFloat? = nil
+        var allowTilePrefetch: Bool = false
         var benchmarkFrameId: Int = -1
     }
 
@@ -137,17 +223,21 @@ final class MetalInkRenderer {
     /// acquires `metalLayer.nextDrawable()` AFTER dirty tile rasterization so the drawable
     /// is held for <1 ms during the final composite pass.
     @discardableResult
-    func render(into metalLayer: CAMetalLayer, state: FrameState) -> RenderMetrics {
+    func render(
+        into metalLayer: CAMetalLayer,
+        preacquiredDrawable: CAMetalDrawable? = nil,
+        state: FrameState
+    ) -> RenderMetrics {
         var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
         guard state.viewSize.width > 1, state.viewSize.height > 1 else { return metrics }
 
         inFlightSemaphore.wait()
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
-        var arena = FrameVertexArena(buffer: frameArenas[ringSlot])
+        var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot])
         var committed = false
         defer {
-            frameArenas[ringSlot] = arena.buffer
+            frameArenas[ringSlot] = arena.nextReusableBuffer(device: device)
             if !committed {
                 inFlightSemaphore.signal()
             }
@@ -158,68 +248,208 @@ final class MetalInkRenderer {
 
         tileCache.beginFrame()
 
-        let pageBounds = CGRect(
-            x: 0,
-            y: 0,
-            width: CGFloat(state.page.widthPoints),
-            height: CGFloat(state.page.heightPoints)
-        )
-        let visiblePage = state.camera.visiblePageRect(viewSize: state.viewSize)
-        let visibleClipped = visiblePage.intersection(pageBounds)
+        let layouts: [PageLayoutFrame] = if !state.pageLayouts.isEmpty {
+            state.pageLayouts
+        } else {
+            [
+                PageLayoutFrame(
+                    page: state.page,
+                    docFrame: CGRect(
+                        x: 0,
+                        y: 0,
+                        width: CGFloat(max(state.page.widthPoints, 100)),
+                        height: CGFloat(max(state.page.heightPoints, 100))
+                    ),
+                    index: 0
+                ),
+            ]
+        }
 
+        let activeLayout: PageLayoutFrame = if layouts.indices.contains(state.activePageIndex) {
+            layouts[state.activePageIndex]
+        } else {
+            layouts[0]
+        }
+        let activePage = activeLayout.page
+        let activePageOrigin = activeLayout.docFrame.origin
+
+        let visibleDocRect = state.camera.visiblePageRect(viewSize: state.viewSize)
         let (lodBucket, tileWorldPts) = TileCache.lodBucket(
-            for: state.camera.zoom,
+            for: state.lockedTileZoom ?? state.camera.zoom,
             screenScale: state.contentScale
         )
 
+        // Identify visible pages & prune TileCache keeping visible ± 1 neighbor (strictly <96 MB across 200+ pages).
+        var minVisibleIdx = Int.max
+        var maxVisibleIdx = -1
+        for i in 0..<layouts.count {
+            if layouts[i].docFrame.intersects(visibleDocRect) {
+                if i < minVisibleIdx { minVisibleIdx = i }
+                if i > maxVisibleIdx { maxVisibleIdx = i }
+            }
+        }
+
+        keepPageIdsScratch.removeAll(keepingCapacity: true)
+        keepPageIdsScratch.insert(activePage.id)
+        if maxVisibleIdx >= minVisibleIdx {
+            let keepStart = max(0, minVisibleIdx - 1)
+            let keepEnd = min(layouts.count - 1, maxVisibleIdx + 1)
+            for idx in keepStart...keepEnd {
+                keepPageIdsScratch.insert(layouts[idx].page.id)
+            }
+        }
+        if keepPageIdsScratch != lastKeptPageIds {
+            tileCache.prunePages(keeping: keepPageIdsScratch)
+            lastKeptPageIds = keepPageIdsScratch
+        }
+
         let tileStart = CACurrentMediaTime()
+        visiblePageTilesScratch.removeAll(keepingCapacity: true)
         visibleTilesScratch.removeAll(keepingCapacity: true)
         var dirtyCount = 0
-        if !visibleClipped.isNull && !visibleClipped.isEmpty {
-            let minTX = max(0, Int(floor(visibleClipped.minX / tileWorldPts)))
-            let maxTX = Int(floor(max(visibleClipped.maxX - 0.001, 0) / tileWorldPts))
-            let minTY = max(0, Int(floor(visibleClipped.minY / tileWorldPts)))
-            let maxTY = Int(floor(max(visibleClipped.maxY - 0.001, 0) / tileWorldPts))
 
-            // 1. Update dirty tiles intersecting the visible viewport BEFORE acquiring nextDrawable()
-            for ty in minTY...maxTY {
-                for tx in minTX...maxTX {
-                    let tileRect = CGRect(
-                        x: CGFloat(tx) * tileWorldPts,
-                        y: CGFloat(ty) * tileWorldPts,
-                        width: tileWorldPts,
-                        height: tileWorldPts
-                    )
-                    let key = TileKey(
-                        pageId: state.page.id,
-                        tileX: tx,
-                        tileY: ty,
-                        lodBucket: lodBucket
-                    )
-                    guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
-                    if tile.isDirty {
-                        rasterizeTile(
-                            tile,
-                            commandBuffer: commandBuffer,
-                            page: state.page,
-                            bridge: state.bridge,
-                            arena: &arena
+        if maxVisibleIdx >= minVisibleIdx {
+            // 1. Update dirty tiles for all visible pages BEFORE acquiring nextDrawable()
+            for idx in minVisibleIdx...maxVisibleIdx {
+                let layout = layouts[idx]
+                let visibleDocClipped = visibleDocRect.intersection(layout.docFrame)
+                guard !visibleDocClipped.isNull && !visibleDocClipped.isEmpty else { continue }
+
+                tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
+
+                let visibleLocal = CGRect(
+                    x: visibleDocClipped.minX - layout.docFrame.minX,
+                    y: visibleDocClipped.minY - layout.docFrame.minY,
+                    width: visibleDocClipped.width,
+                    height: visibleDocClipped.height
+                )
+                let minTX = max(0, Int(floor(visibleLocal.minX / tileWorldPts)))
+                let maxTX = Int(floor(max(visibleLocal.maxX - 0.001, 0) / tileWorldPts))
+                let minTY = max(0, Int(floor(visibleLocal.minY / tileWorldPts)))
+                let maxTY = Int(floor(max(visibleLocal.maxY - 0.001, 0) / tileWorldPts))
+
+                let tileStartIdx = visibleTilesScratch.count
+                for ty in minTY...maxTY {
+                    for tx in minTX...maxTX {
+                        let tileRect = CGRect(
+                            x: CGFloat(tx) * tileWorldPts,
+                            y: CGFloat(ty) * tileWorldPts,
+                            width: tileWorldPts,
+                            height: tileWorldPts
                         )
-                        tile.isDirty = false
-                        dirtyCount += 1
+                        let key = TileKey(
+                            pageId: layout.page.id,
+                            tileX: tx,
+                            tileY: ty,
+                            lodBucket: lodBucket
+                        )
+                        guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
+                        if tile.isDirty {
+                            rasterizeTile(
+                                tile,
+                                commandBuffer: commandBuffer,
+                                page: layout.page,
+                                bridge: state.bridge,
+                                arena: &arena
+                            )
+                            tile.isDirty = false
+                            dirtyCount += 1
+                        }
+                        visibleTilesScratch.append(tile)
                     }
-                    visibleTilesScratch.append(tile)
+                }
+                let count = visibleTilesScratch.count - tileStartIdx
+                if count > 0 {
+                    visiblePageTilesScratch.append(
+                        VisiblePageTiles(layout: layout, tileStart: tileStartIdx, tileCount: count)
+                    )
+                }
+            }
+
+            // On clean frames (0 visible dirty tiles) outside active strokes/pinches, opportunistically
+            // pre-warm up to 2 adjacent offscreen tiles so incoming scroll rows never hitch at 120Hz.
+            if dirtyCount == 0 && state.allowTilePrefetch {
+                var prefetched = 0
+                let prefetchStart = max(0, minVisibleIdx - 1)
+                let prefetchEnd = min(layouts.count - 1, maxVisibleIdx + 1)
+
+                prefetchPages: for idx in prefetchStart...prefetchEnd {
+                    let layout = layouts[idx]
+                    tileCache.pruneOtherLodBuckets(for: layout.page.id, keeping: lodBucket)
+                    let pageW = layout.docFrame.width
+                    let pageH = layout.docFrame.height
+                    let pageMaxTX = Int(floor(max(pageW - 0.001, 0) / tileWorldPts))
+                    let pageMaxTY = Int(floor(max(pageH - 0.001, 0) / tileWorldPts))
+
+                    let expandedDoc = visibleDocRect.insetBy(dx: -tileWorldPts, dy: -tileWorldPts)
+                    let clipped = expandedDoc.intersection(layout.docFrame)
+                    guard !clipped.isNull && !clipped.isEmpty else { continue }
+
+                    let localClip = CGRect(
+                        x: clipped.minX - layout.docFrame.minX,
+                        y: clipped.minY - layout.docFrame.minY,
+                        width: clipped.width,
+                        height: clipped.height
+                    )
+                    let prefMinTX = max(0, Int(floor(localClip.minX / tileWorldPts)))
+                    let prefMaxTX = min(pageMaxTX, Int(floor(max(localClip.maxX - 0.001, 0) / tileWorldPts)))
+                    let prefMinTY = max(0, Int(floor(localClip.minY / tileWorldPts)))
+                    let prefMaxTY = min(pageMaxTY, Int(floor(max(localClip.maxY - 0.001, 0) / tileWorldPts)))
+
+                    guard prefMinTX <= prefMaxTX && prefMinTY <= prefMaxTY else { continue }
+                    for ty in prefMinTY...prefMaxTY {
+                        for tx in prefMinTX...prefMaxTX {
+                            let key = TileKey(
+                                pageId: layout.page.id,
+                                tileX: tx,
+                                tileY: ty,
+                                lodBucket: lodBucket
+                            )
+                            if tileCache.isCachedAndClean(for: key) {
+                                continue
+                            }
+                            let tileRect = CGRect(
+                                x: CGFloat(tx) * tileWorldPts,
+                                y: CGFloat(ty) * tileWorldPts,
+                                width: tileWorldPts,
+                                height: tileWorldPts
+                            )
+                            if let tile = tileCache.tile(for: key, pageRect: tileRect), tile.isDirty {
+                                rasterizeTile(
+                                    tile,
+                                    commandBuffer: commandBuffer,
+                                    page: layout.page,
+                                    bridge: state.bridge,
+                                    arena: &arena
+                                )
+                                tile.isDirty = false
+                                prefetched += 1
+                                if prefetched >= 2 {
+                                    break prefetchPages
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
         metrics.dirtyTileCount = dirtyCount
 
-        // 2. Acquire drawable RIGHT BEFORE the final composite pass (<1 ms hold time)
-        let drawableWaitStart = CACurrentMediaTime()
-        guard let drawable = metalLayer.nextDrawable() else { return metrics }
-        let encodeStart = CACurrentMediaTime()
-        metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+        // 2. Use CAMetalDisplayLink's pre-acquired drawable (0 ms wait!) or acquire on fallback path.
+        let drawable: CAMetalDrawable
+        let encodeStart: CFTimeInterval
+        if let preacquiredDrawable {
+            drawable = preacquiredDrawable
+            encodeStart = CACurrentMediaTime()
+            metrics.nextDrawableWaitUs = 0.0
+        } else {
+            let drawableWaitStart = CACurrentMediaTime()
+            guard let acquired = metalLayer.nextDrawable() else { return metrics }
+            drawable = acquired
+            encodeStart = CACurrentMediaTime()
+            metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+        }
 
         // 3. Main drawable composite pass
         let rpd = MTLRenderPassDescriptor()
@@ -238,24 +468,34 @@ final class MetalInkRenderer {
         }
         encoder.label = "Notator.CompositePass"
 
-        // Layer 1: Blit cached tiles clipped cleanly to paper page bounds
+        // Layer 1: Blit cached tiles for every visible page clipped cleanly to each page's exact scissor rect
         encoder.setRenderPipelineState(shaders.tileBlitPipeline)
         encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
 
         let vw = Float(state.viewSize.width)
         let vh = Float(state.viewSize.height)
-        let pageTL = state.camera.pageToScreen(pageBounds.origin)
-        let pageBR = state.camera.pageToScreen(CGPoint(x: pageBounds.maxX, y: pageBounds.maxY))
         let scale = state.contentScale
-        let sx = max(0, Int(floor(pageTL.x * scale)))
-        let sy = max(0, Int(floor(pageTL.y * scale)))
-        let ex = min(drawable.texture.width, Int(ceil(pageBR.x * scale)))
-        let ey = min(drawable.texture.height, Int(ceil(pageBR.y * scale)))
 
-        if ex > sx && ey > sy {
+        for entry in visiblePageTilesScratch {
+            let docFrame = entry.layout.docFrame
+            let pageTL = state.camera.pageToScreen(docFrame.origin)
+            let pageBR = state.camera.pageToScreen(CGPoint(x: docFrame.maxX, y: docFrame.maxY))
+            let sx = max(0, Int(floor(pageTL.x * scale)))
+            let sy = max(0, Int(floor(pageTL.y * scale)))
+            let ex = min(drawable.texture.width, Int(ceil(pageBR.x * scale)))
+            let ey = min(drawable.texture.height, Int(ceil(pageBR.y * scale)))
+
+            guard ex > sx && ey > sy else { continue }
             encoder.setScissorRect(MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy))
-            for tile in visibleTilesScratch {
-                let screenTL = state.camera.pageToScreen(tile.pageRect.origin)
+
+            let tileEnd = entry.tileStart + entry.tileCount
+            for i in entry.tileStart..<tileEnd {
+                let tile = visibleTilesScratch[i]
+                let tileDocOrigin = CGPoint(
+                    x: docFrame.minX + tile.pageRect.minX,
+                    y: docFrame.minY + tile.pageRect.minY
+                )
+                let screenTL = state.camera.pageToScreen(tileDocOrigin)
                 let screenW = tile.pageRect.width * state.camera.zoom
                 let screenH = tile.pageRect.height * state.camera.zoom
 
@@ -279,7 +519,11 @@ final class MetalInkRenderer {
         // Reset scissor to full viewport for live overlays
         encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height))
 
-        let viewProj = Self.makeViewportProjection(camera: state.camera, viewSize: state.viewSize)
+        let viewProj = Self.makeViewportProjection(
+            camera: state.camera,
+            viewSize: state.viewSize,
+            pageOrigin: activePageOrigin
+        )
         let zoomF = Float(state.camera.zoom)
 
         // Dissolving Scribble-to-Erase strokes (140ms ease-out after lift)
@@ -293,7 +537,7 @@ final class MetalInkRenderer {
                     pipeline: shaders.inkPipeline,
                     encoder: encoder,
                     viewProj: viewProj,
-                    page: state.page,
+                    page: activePage,
                     zoom: zoomF,
                     opacityScale: opacity,
                     overrideColor: SIMD4<Float>(
@@ -317,7 +561,7 @@ final class MetalInkRenderer {
                 pipeline: activePipeline,
                 encoder: encoder,
                 viewProj: viewProj,
-                page: state.page,
+                page: activePage,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: .zero,
@@ -333,7 +577,7 @@ final class MetalInkRenderer {
                 pipeline: activePipeline,
                 encoder: encoder,
                 viewProj: viewProj,
-                page: state.page,
+                page: activePage,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: .zero,
@@ -349,7 +593,7 @@ final class MetalInkRenderer {
                 pipeline: shaders.inkPipeline,
                 encoder: encoder,
                 viewProj: viewProj,
-                page: state.page,
+                page: activePage,
                 zoom: zoomF,
                 opacityScale: 1.0,
                 overrideColor: NotatorTokens.scribbleWashRGBA,
@@ -374,7 +618,7 @@ final class MetalInkRenderer {
                     pipeline: shaders.inkPipeline,
                     encoder: encoder,
                     viewProj: viewProj,
-                    page: state.page,
+                    page: activePage,
                     zoom: zoomF,
                     opacityScale: 1.0,
                     overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
@@ -383,18 +627,27 @@ final class MetalInkRenderer {
             }
         }
 
-        // Layer 3D: Lasso outline / selected bounds marquee
+        // Layer 3D: Lasso outline / selected bounds marquee + scale/rotate handles
         encodeLassoOverlay(
             encoder: encoder,
             viewProj: viewProj,
+            camera: state.camera,
+            pageOrigin: activePageOrigin,
+            viewSize: state.viewSize,
+            isDarkAppearance: state.isDarkAppearance,
             bridge: state.bridge,
             time: state.currentTime,
             arena: &arena
         )
 
-        // Layer 3E: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
+        // Layer 3E: 120Hz Translucent Architectural Straightedge / Ruler
+        if state.straightedge.isVisible {
+            encodeStraightedge(encoder: encoder, state: state)
+        }
+
+        // Layer 3F: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
         if state.hoverState.isVisible {
-            encodeHoverCursor(encoder: encoder, state: state)
+            encodeHoverCursor(encoder: encoder, state: state, activePage: activePage)
         }
 
         encoder.endEncoding()
@@ -411,6 +664,7 @@ final class MetalInkRenderer {
                 }
             }
         }
+        #if !targetEnvironment(simulator)
         if frameId >= 0, let presentedCallback = onFramePresented {
             drawable.addPresentedHandler { presented in
                 if presented.presentedTime > 0 {
@@ -418,14 +672,12 @@ final class MetalInkRenderer {
                 }
             }
         }
+        #endif
 
         committed = true
-        let minDuration = state.targetPresentationInterval
-        if minDuration > 0 {
-            commandBuffer.present(drawable, afterMinimumDuration: minDuration)
-        } else {
-            commandBuffer.present(drawable)
-        }
+        // Present immediately on the very next VSync instead of queueing drawables behind
+        // `afterMinimumDuration`, eliminating the 3-frame CAMetalLayer FIFO stall.
+        commandBuffer.present(drawable)
         commandBuffer.commit()
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics
@@ -447,7 +699,7 @@ final class MetalInkRenderer {
         // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
         //    so overlapping highlighter strokes never self-darken before compositing onto paper.
         var hasHighlighters = false
-        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
+        bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
             guard hlBuf.count >= 3 else { return }
             let hlRpd = MTLRenderPassDescriptor()
             hlRpd.colorAttachments[0].texture = highlighterAccumTexture
@@ -472,34 +724,86 @@ final class MetalInkRenderer {
             hasHighlighters = true
         }
 
-        // 2. Main tile render pass: Paper -> Accumulated Highlighter (behind ink) -> Pen & Pencil
+        // 2a. If this page has a PDF background, upload crisp supersampled Retina PDF tile into tile.texture.
+        var pdfUploaded = false
+        if let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex {
+            let pageSize = CGSize(width: CGFloat(page.widthPoints), height: CGFloat(page.heightPoints))
+            if tile.texture.storageMode == .shared {
+                pdfUploaded = PDFDocumentStore.shared.uploadTile(
+                    assetId: assetId,
+                    pageIndex: pdfIdx,
+                    tileRectInPage: tile.pageRect,
+                    pageSize: pageSize,
+                    into: tile.texture
+                )
+            } else {
+                // TileCache textures use `.private` storage for optimal GPU compression; stage via `.shared` + GPU blit.
+                let stagingDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: tile.texture.pixelFormat,
+                    width: tile.texture.width,
+                    height: tile.texture.height,
+                    mipmapped: false
+                )
+                stagingDesc.usage = .shaderRead
+                stagingDesc.storageMode = .shared
+                if let stagingTex = device.makeTexture(descriptor: stagingDesc),
+                   PDFDocumentStore.shared.uploadTile(
+                       assetId: assetId,
+                       pageIndex: pdfIdx,
+                       tileRectInPage: tile.pageRect,
+                       pageSize: pageSize,
+                       into: stagingTex
+                   ),
+                   let blit = commandBuffer.makeBlitCommandEncoder()
+                {
+                    blit.label = "Notator.PDFTileBlit.\(tile.key.tileX)_\(tile.key.tileY)"
+                    blit.copy(
+                        from: stagingTex,
+                        sourceSlice: 0,
+                        sourceLevel: 0,
+                        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                        sourceSize: MTLSize(width: tile.texture.width, height: tile.texture.height, depth: 1),
+                        to: tile.texture,
+                        destinationSlice: 0,
+                        destinationLevel: 0,
+                        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+                    )
+                    blit.endEncoding()
+                    pdfUploaded = true
+                }
+            }
+        }
+
+        // 2b. Main tile render pass: (PDF or Procedural Paper) -> Accumulated Highlighter -> Pen & Pencil
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tile.texture
-        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].loadAction = pdfUploaded ? .load : .dontCare
         rpd.colorAttachments[0].storeAction = .store
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
         encoder.label = "Notator.TileRaster.\(tile.key.tileX)_\(tile.key.tileY)"
 
-        // 2a. Procedural vector paper template
-        encoder.setRenderPipelineState(shaders.paperPipeline)
-        var paperU = PaperUniforms(
-            fillColor: page.paperSurface.fillRGBA,
-            ruleColor: page.paperSurface.ruleRGBA,
-            marginColor: page.paperSurface.marginRGBA,
-            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
-            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
-            pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
-            spacing: page.template.spacingPoints,
-            templateKind: UInt32(page.template.rawValue),
-            pixelsPerPoint: pixelsPerPoint
-        )
-        encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        if !pdfUploaded {
+            // Procedural vector paper template
+            encoder.setRenderPipelineState(shaders.paperPipeline)
+            var paperU = PaperUniforms(
+                fillColor: page.paperSurface.fillRGBA,
+                ruleColor: page.paperSurface.ruleRGBA,
+                marginColor: page.paperSurface.marginRGBA,
+                tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
+                tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
+                pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+                spacing: page.template.spacingPoints,
+                templateKind: UInt32(page.template.rawValue),
+                pixelsPerPoint: pixelsPerPoint
+            )
+            encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
 
-        // 2b. Composite accumulated highlighters ONCE onto paper (behind ink, zero self-darkening)
+        // Composite accumulated highlighters ONCE onto paper/PDF (optical multiply on white PDF preserves black text)
         if hasHighlighters {
-            encoder.setRenderPipelineState(shaders.premulBlitPipeline)
+            encoder.setRenderPipelineState(pdfUploaded ? shaders.pdfHighlighterBlitPipeline : shaders.premulBlitPipeline)
             encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
             var blitU = TileBlitUniforms(
                 clipOrigin: SIMD2<Float>(-1.0, 1.0),
@@ -512,8 +816,8 @@ final class MetalInkRenderer {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        // 2c. Pen & Graphite Pencil ON TOP of highlighters
-        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
+        // Pen & Graphite Pencil ON TOP of highlighters
+        bridge.withPageRectVertices(pageId: page.id, rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
             guard !inkBuf.isEmpty else { return }
             encodeVertices(
                 inkBuf,
@@ -554,7 +858,7 @@ final class MetalInkRenderer {
             zoomScale: zoom,
             opacityScale: opacityScale,
             overrideColor: overrideColor,
-            paperIsDark: page.paperSurface.isDark ? 1 : 0
+            paperIsDark: (!page.hasPDFBackground && page.paperSurface.isDark) ? 1 : 0
         )
         encoder.setVertexBuffer(vb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
@@ -562,30 +866,143 @@ final class MetalInkRenderer {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffer.count)
     }
 
+    private func encodeLassoHandle(
+        encoder: MTLRenderCommandEncoder,
+        viewport: SIMD2<Float>,
+        center: CGPoint,
+        radius: Float,
+        isRotationKnob: Bool,
+        fill: SIMD4<Float>,
+        ring: SIMD4<Float>
+    ) {
+        var uniforms = LassoHandleUniforms(
+            viewportSize: viewport,
+            centerScreen: SIMD2<Float>(Float(center.x), Float(center.y)),
+            radiusScreen: radius,
+            isRotationKnob: isRotationKnob ? 1 : 0,
+            fillColor: fill,
+            ringColor: ring
+        )
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoHandleUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LassoHandleUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func appendSubdividedEdge(from a: SIMD2<Float>, to b: SIMD2<Float>, step: Float) {
+        let dist = simd_length(b - a)
+        let segs = max(1, Int(ceil(dist / max(step, 2.0))))
+        for i in 0..<segs {
+            let t = Float(i) / Float(segs)
+            lassoPointsScratch.append(simd_mix(a, b, SIMD2<Float>(repeating: t)))
+        }
+    }
+
     private func encodeLassoOverlay(
         encoder: MTLRenderCommandEncoder,
         viewProj: simd_float4x4,
+        camera: CanvasCamera,
+        pageOrigin: CGPoint,
+        viewSize: CGSize,
+        isDarkAppearance: Bool,
         bridge: NotatorBridge,
         time: CFTimeInterval,
         arena: inout FrameVertexArena
     ) {
+        let selectedCount = bridge.lassoSelectedCount()
+        let terracotta = SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.94)
+
+        if selectedCount > 0 {
+            let bounds = bridge.lassoSelectedBounds()
+            guard !bounds.isEmpty else { return }
+            let boxPage = bounds.cgRect.insetBy(dx: -8, dy: -8)
+
+            // Subdivide perimeter in screen-proportional page steps so marching-ants dashes look crisp at any zoom.
+            let stepPage = Float(6.0 / max(camera.zoom, 0.25))
+            let pTL = SIMD2<Float>(Float(boxPage.minX), Float(boxPage.minY))
+            let pTR = SIMD2<Float>(Float(boxPage.maxX), Float(boxPage.minY))
+            let pBR = SIMD2<Float>(Float(boxPage.maxX), Float(boxPage.maxY))
+            let pBL = SIMD2<Float>(Float(boxPage.minX), Float(boxPage.maxY))
+
+            lassoPointsScratch.removeAll(keepingCapacity: true)
+            appendSubdividedEdge(from: pTL, to: pTR, step: stepPage)
+            appendSubdividedEdge(from: pTR, to: pBR, step: stepPage)
+            appendSubdividedEdge(from: pBR, to: pBL, step: stepPage)
+            appendSubdividedEdge(from: pBL, to: pTL, step: stepPage)
+            lassoPointsScratch.append(pTL)
+
+            let boxByteCount = lassoPointsScratch.count * MemoryLayout<SIMD2<Float>>.stride
+            var boxSlice: (MTLBuffer, Int)?
+            lassoPointsScratch.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    boxSlice = arena.write(bytes: base, count: boxByteCount, device: device)
+                }
+            }
+            if let (pb, offset) = boxSlice {
+                encoder.setRenderPipelineState(shaders.lassoLinePipeline)
+                var uniforms = LassoUniforms(
+                    viewProj: viewProj,
+                    color: terracotta,
+                    phase: Float(time * 6.0),
+                    dashFreq: 1.55
+                )
+                encoder.setVertexBuffer(pb, offset: offset, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: lassoPointsScratch.count)
+            }
+
+            // Solid 22pt vertical stem from top-center of box to rotation knob
+            let stemHeightPage = Float(22.0 / max(camera.zoom, 0.1))
+            let midX = Float(boxPage.midX)
+            let topY = Float(boxPage.minY)
+            var stemPts = (
+                SIMD2<Float>(midX, topY),
+                SIMD2<Float>(midX, topY - stemHeightPage)
+            )
+            let stemSlice = withUnsafeBytes(of: &stemPts) { raw -> (MTLBuffer, Int)? in
+                guard let base = raw.baseAddress else { return nil }
+                return arena.write(bytes: base, count: raw.count, device: device)
+            }
+            if let (sb, sOffset) = stemSlice {
+                encoder.setRenderPipelineState(shaders.lassoLinePipeline)
+                var stemU = LassoUniforms(
+                    viewProj: viewProj,
+                    color: terracotta,
+                    phase: 0,
+                    dashFreq: 0
+                )
+                encoder.setVertexBuffer(sb, offset: sOffset, index: 0)
+                encoder.setVertexBytes(&stemU, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&stemU, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: 2)
+            }
+
+            // 4 circular corner scale handles (6pt radius) + 1 top-center rotation handle
+            let vp = SIMD2<Float>(Float(viewSize.width), Float(viewSize.height))
+            let handleFill = isDarkAppearance
+                ? SIMD4<Float>(0x2B / 255.0, 0x2A / 255.0, 0x27 / 255.0, 1.0)
+                : SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
+
+            let tlScreen = camera.pageToScreen(CGPoint(x: boxPage.minX + pageOrigin.x, y: boxPage.minY + pageOrigin.y))
+            let trScreen = camera.pageToScreen(CGPoint(x: boxPage.maxX + pageOrigin.x, y: boxPage.minY + pageOrigin.y))
+            let brScreen = camera.pageToScreen(CGPoint(x: boxPage.maxX + pageOrigin.x, y: boxPage.maxY + pageOrigin.y))
+            let blScreen = camera.pageToScreen(CGPoint(x: boxPage.minX + pageOrigin.x, y: boxPage.maxY + pageOrigin.y))
+            let rotScreen = CGPoint(x: (tlScreen.x + trScreen.x) * 0.5, y: tlScreen.y - 22.0)
+
+            encoder.setRenderPipelineState(shaders.lassoHandlePipeline)
+            encodeLassoHandle(encoder: encoder, viewport: vp, center: tlScreen, radius: 6.0, isRotationKnob: false, fill: handleFill, ring: terracotta)
+            encodeLassoHandle(encoder: encoder, viewport: vp, center: trScreen, radius: 6.0, isRotationKnob: false, fill: handleFill, ring: terracotta)
+            encodeLassoHandle(encoder: encoder, viewport: vp, center: brScreen, radius: 6.0, isRotationKnob: false, fill: handleFill, ring: terracotta)
+            encodeLassoHandle(encoder: encoder, viewport: vp, center: blScreen, radius: 6.0, isRotationKnob: false, fill: handleFill, ring: terracotta)
+            encodeLassoHandle(encoder: encoder, viewport: vp, center: rotScreen, radius: 6.5, isRotationKnob: true, fill: handleFill, ring: terracotta)
+            return
+        }
+
+        // Freehand live lasso loop while drawing selection
         lassoPointsScratch.removeAll(keepingCapacity: true)
         bridge.withLassoOutlinePoints { buf in
             for pt in buf {
                 lassoPointsScratch.append(SIMD2<Float>(pt.x, pt.y))
-            }
-        }
-        if lassoPointsScratch.isEmpty, bridge.lassoSelectedCount() > 0 {
-            let bounds = bridge.lassoSelectedBounds()
-            if !bounds.isEmpty {
-                let r = bounds.cgRect.insetBy(dx: -6, dy: -6)
-                let minX = Float(r.minX), maxX = Float(r.maxX)
-                let minY = Float(r.minY), maxY = Float(r.maxY)
-                lassoPointsScratch.append(SIMD2(minX, minY))
-                lassoPointsScratch.append(SIMD2(maxX, minY))
-                lassoPointsScratch.append(SIMD2(maxX, maxY))
-                lassoPointsScratch.append(SIMD2(minX, maxY))
-                lassoPointsScratch.append(SIMD2(minX, minY))
             }
         }
         guard lassoPointsScratch.count >= 2 else { return }
@@ -602,7 +1019,8 @@ final class MetalInkRenderer {
         var uniforms = LassoUniforms(
             viewProj: viewProj,
             color: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.90),
-            phase: Float(time * 8.0)
+            phase: Float(time * 8.0),
+            dashFreq: 0.9
         )
         encoder.setVertexBuffer(pb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
@@ -610,10 +1028,44 @@ final class MetalInkRenderer {
         encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: lassoPointsScratch.count)
     }
 
-    private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState) {
+    private func encodeStraightedge(encoder: MTLRenderCommandEncoder, state: FrameState) {
+        let ruler = state.straightedge
+        let isDark = state.isDarkAppearance
+        let fillColor = isDark
+            ? Color.rgbaFloat(hex: 0x2B2A27, alpha: 0.90)
+            : Color.rgbaFloat(hex: 0xFAF9F5, alpha: 0.88)
+        let borderColor = isDark
+            ? Color.rgbaFloat(hex: 0x52504A, alpha: 0.92)
+            : Color.rgbaFloat(hex: 0xC9C6B9, alpha: 0.95)
+        let tickColor = isDark
+            ? Color.rgbaFloat(hex: 0xB8B5AA, alpha: 0.88)
+            : Color.rgbaFloat(hex: 0x5E5D59, alpha: 0.85)
+        let accentColor = Color.rgbaFloat(hex: 0xD97757, alpha: 0.95)
+
+        encoder.setRenderPipelineState(shaders.rulerPipeline)
+        var uniforms = RulerUniforms(
+            viewportSize: SIMD2<Float>(Float(state.viewSize.width), Float(state.viewSize.height)),
+            centerScreen: SIMD2<Float>(Float(ruler.center.x), Float(ruler.center.y)),
+            sizeScreen: SIMD2<Float>(Float(ruler.length), Float(ruler.thickness)),
+            angleRad: Float(ruler.angle),
+            pixelsPerPoint: Float(state.contentScale),
+            isDark: isDark ? 1 : 0,
+            isSnapped: ruler.isSnappedToDetent ? 1 : 0,
+            fillColor: fillColor,
+            borderColor: borderColor,
+            tickColor: tickColor,
+            accentColor: accentColor
+        )
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RulerUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RulerUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState, activePage: PageSummary) {
         let hover = state.hoverState
         let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 3.0)
         let tiltFactor = max(0.28, sin(hover.altitude))
+        let effectiveSurface: NotatorTokens.PaperSurface = activePage.hasPDFBackground ? .purePaper : activePage.paperSurface
 
         let rx: Float
         let ry: Float
@@ -626,7 +1078,7 @@ final class MetalInkRenderer {
             rx = Float(max(baseRadius, 8.0))
             ry = rx
             isEraser = 1
-            ringColor = state.page.paperSurface.isDark
+            ringColor = effectiveSurface.isDark
                 ? SIMD4<Float>(0.95, 0.94, 0.91, 0.85)
                 : SIMD4<Float>(0.25, 0.24, 0.22, 0.80)
             fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.22 : 0.06)
@@ -634,14 +1086,14 @@ final class MetalInkRenderer {
             rx = Float(baseRadius * 1.15)
             ry = Float(max(baseRadius * 0.32, 2.5))
             isEraser = 0
-            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
             ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.9)
             fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.28)
         case .pen where state.toolSettings.penTip == .fountain:
             rx = Float(max(baseRadius * 1.25, 3.5))
             ry = Float(max(baseRadius * 0.45 * tiltFactor, 2.0))
             isEraser = 0
-            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
             ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.88)
             fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.18)
         case .pencil:
@@ -649,14 +1101,14 @@ final class MetalInkRenderer {
             rx = Float(max(baseRadius * shadingStretch, 3.0))
             ry = Float(max(baseRadius, 3.0))
             isEraser = 0
-            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
             ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
             fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.14)
         default:
             rx = Float(baseRadius)
             ry = Float(baseRadius)
             isEraser = 0
-            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
             ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
             fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.16)
         }
@@ -679,12 +1131,16 @@ final class MetalInkRenderer {
 
     // MARK: - Orthographic Projections (Top-Left Page Origin -> Metal NDC)
 
-    private static func makeViewportProjection(camera: CanvasCamera, viewSize: CGSize) -> simd_float4x4 {
+    private static func makeViewportProjection(
+        camera: CanvasCamera,
+        viewSize: CGSize,
+        pageOrigin: CGPoint = .zero
+    ) -> simd_float4x4 {
         let w = Float(max(viewSize.width, 1))
         let h = Float(max(viewSize.height, 1))
         let z = Float(camera.zoom)
-        let ox = Float(camera.offset.x)
-        let oy = Float(camera.offset.y)
+        let ox = Float(camera.offset.x + pageOrigin.x * camera.zoom)
+        let oy = Float(camera.offset.y + pageOrigin.y * camera.zoom)
 
         let sx = (2.0 * z) / w
         let sy = (-2.0 * z) / h

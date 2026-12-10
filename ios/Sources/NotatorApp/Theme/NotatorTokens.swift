@@ -430,6 +430,7 @@ public enum PopoverAnchorID: Hashable, Sendable {
     case sizeSlot(Int)
     case pagePill
     case overflowMenu
+    case newNoteButton
 }
 
 public struct PopoverAnchorPreferenceKey: PreferenceKey {

@@ -2,10 +2,12 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// Crisp vector PDF exporter driven directly by Rust `notator_page_export_strokes_json`
-/// and procedural paper templates via `UIGraphicsPDFRenderer`.
+/// Crisp vector PDF exporter driven directly by Rust `notator_page_export_strokes_json`,
+/// imported vector PDF backgrounds via `PDFDocumentStore`, and procedural paper templates
+/// via `UIGraphicsPDFRenderer`.
 public enum VectorPDFExporter {
     /// Exports a multi-page notebook to a temporary PDF file ready for `ShareLink` / `UIActivityViewController`.
+    @MainActor
     public static func exportNotebook(
         title: String,
         pages: [ExportPageData]
@@ -41,20 +43,33 @@ public enum VectorPDFExporter {
                 context.beginPage(withBounds: pageRect, pageInfo: [:])
                 let cg = context.cgContext
 
-                // 1. Paper surface + vector template
-                drawPaper(in: cg, rect: pageRect, surface: page.paperSurface, template: page.template)
+                // 1. Background: original vector PDF page OR procedural paper surface + template
+                let isPDFPage: Bool
+                if let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex {
+                    isPDFPage = true
+                    PDFDocumentStore.shared.drawPDFPage(
+                        assetId: assetId,
+                        pageIndex: pdfIdx,
+                        in: cg,
+                        targetRect: pageRect
+                    )
+                } else {
+                    isPDFPage = false
+                    drawPaper(in: cg, rect: pageRect, surface: page.paperSurface, template: page.template)
+                }
 
                 // 2. Highlighters first (behind ink)
+                let effectivePaperIsDark = isPDFPage ? false : page.paperSurface.isDark
                 cg.saveGState()
-                cg.setBlendMode(page.paperSurface.isDark ? .screen : .multiply)
+                cg.setBlendMode(effectivePaperIsDark ? .screen : .multiply)
                 for stroke in page.strokes where stroke.isHighlighter {
-                    drawExportStroke(stroke, in: cg, paperIsDark: page.paperSurface.isDark)
+                    drawExportStroke(stroke, in: cg, paperIsDark: effectivePaperIsDark)
                 }
                 cg.restoreGState()
 
                 // 3. Pen & pencil strokes on top (adapting neutral Obsidian <-> Warm Ivory to paper surface)
                 for stroke in page.strokes where !stroke.isHighlighter {
-                    drawExportStroke(stroke, in: cg, paperIsDark: page.paperSurface.isDark)
+                    drawExportStroke(stroke, in: cg, paperIsDark: effectivePaperIsDark)
                 }
             }
         }

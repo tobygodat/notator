@@ -7,6 +7,7 @@ use std::ptr;
 use serde::Serialize;
 
 use crate::document::NotatorEngine;
+use crate::shape::ShapeSnapOptions;
 use crate::types::{
     NotatorBrushConfig, NotatorEstimationUpdateResult, NotatorInkVertex, NotatorInputSample,
     NotatorPaperSurface, NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
@@ -343,6 +344,36 @@ pub unsafe extern "C" fn notator_notebook_create(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_create_with_size(
+    engine: *mut NotatorEngine,
+    title: *const c_char,
+    folder_id_nullable: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+    width_pt: f32,
+    height_pt: f32,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let title = unsafe { cstr_to_str(title) }.unwrap_or("Untitled Note");
+        let folder_id = unsafe { cstr_to_str(folder_id_nullable) };
+        let res = engine.create_notebook_with_size(
+            title,
+            folder_id,
+            surface,
+            template_kind,
+            width_pt,
+            height_pt,
+        );
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_notebook_list_json(
     engine: *mut NotatorEngine,
     folder_id_nullable: *const c_char,
@@ -539,6 +570,81 @@ pub unsafe extern "C" fn notator_page_add(
         };
         let res = engine.add_page(nid, surface, template_kind, width_pt, height_pt);
         to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_add_with_pdf(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    surface: NotatorPaperSurface,
+    template_kind: NotatorPaperTemplate,
+    width_pt: f32,
+    height_pt: f32,
+    pdf_asset_id_nullable: *const c_char,
+    pdf_page_index: i32,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return ptr::null_mut();
+        };
+        let (pdf_asset_id, pdf_idx) = match (
+            unsafe { cstr_to_str(pdf_asset_id_nullable) }.filter(|s| !s.is_empty()),
+            pdf_page_index,
+        ) {
+            (Some(asset), idx) if idx >= 0 => (Some(asset), Some(idx)),
+            _ => (None, None),
+        };
+        let res = engine.add_page_with_pdf(
+            nid,
+            surface,
+            template_kind,
+            width_pt,
+            height_pt,
+            pdf_asset_id,
+            pdf_idx,
+        );
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_set_pdf_background(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    pdf_asset_id_nullable: *const c_char,
+    pdf_page_index: i32,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        let (pdf_asset_id, pdf_idx) = match (
+            unsafe { cstr_to_str(pdf_asset_id_nullable) }.filter(|s| !s.is_empty()),
+            pdf_page_index,
+        ) {
+            (Some(asset), idx) if idx >= 0 => (Some(asset), Some(idx)),
+            _ => (None, None),
+        };
+        match engine.set_page_pdf_background(pid, pdf_asset_id, pdf_idx) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
     })
 }
 
@@ -789,6 +895,27 @@ pub unsafe extern "C" fn notator_stroke_hold_snap(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_hold_snap_ex(
+    engine: *mut NotatorEngine,
+    snap_angles: bool,
+    snap_to_grid: bool,
+    grid_spacing_pt: f32,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        engine.stroke_hold_snap_ex(ShapeSnapOptions {
+            snap_angles,
+            snap_to_grid,
+            grid_spacing_pt,
+        })
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_stroke_end(
     engine: *mut NotatorEngine,
 ) -> NotatorStrokeUpdateResult {
@@ -907,6 +1034,28 @@ pub unsafe extern "C" fn notator_query_rect_vertices(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_query_page_rect_vertices(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    rect: NotatorRect,
+    pass_kind: NotatorRenderPass,
+    out_count: *mut usize,
+) -> *const NotatorInkVertex {
+    guarded(ptr::null(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            return write_slice_ptr(&[], out_count);
+        };
+        let verts = engine.query_page_rect_vertices(pid, rect, pass_kind);
+        write_slice_ptr(verts, out_count)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_hover_hit_vertices(
     engine: *mut NotatorEngine,
     x: f32,
@@ -1002,6 +1151,101 @@ pub unsafe extern "C" fn notator_lasso_translate(
             return NotatorRect::EMPTY;
         };
         engine.lasso_translate(dx, dy)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_transform(
+    engine: *mut NotatorEngine,
+    pivot_x: f32,
+    pivot_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotation_rad: f32,
+    dx: f32,
+    dy: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_transform(pivot_x, pivot_y, scale_x, scale_y, rotation_rad, dx, dy)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_recolor(
+    engine: *mut NotatorEngine,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_recolor(r, g, b, a)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_copy(engine: *mut NotatorEngine) -> u32 {
+    guarded(0, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        engine.lasso_copy()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_has_clipboard(engine: *const NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return false;
+        };
+        engine.lasso_has_clipboard()
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_duplicate(
+    engine: *mut NotatorEngine,
+    offset_x: f32,
+    offset_y: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_duplicate(offset_x, offset_y)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_lasso_paste(
+    engine: *mut NotatorEngine,
+    center_x: f32,
+    center_y: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        engine.lasso_paste(center_x, center_y)
     })
 }
 
@@ -1304,6 +1548,258 @@ mod tests {
             let exp_str = CStr::from_ptr(exp_ptr).to_str().unwrap();
             assert!(exp_str.contains("\"strokes\":[{"));
             notator_string_free(exp_ptr);
+
+            notator_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn c_ffi_notebook_create_with_size_preserves_dimensions() {
+        unsafe {
+            let mem = CString::new(":memory:").unwrap();
+            let engine = notator_engine_new(mem.as_ptr());
+            assert!(!engine.is_null());
+
+            let title = CString::new("A4 Landscape").unwrap();
+            let nb_ptr = notator_notebook_create_with_size(
+                engine,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::Sepia,
+                NotatorPaperTemplate::Grid5mm,
+                841.89,
+                595.28,
+            );
+            assert!(!nb_ptr.is_null());
+            let nb_json = CStr::from_ptr(nb_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_ptr);
+
+            let parsed: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            assert!((parsed["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((parsed["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
+
+            // Verify list_notebooks returns matching first_page_width_pt / first_page_height_pt
+            let list_ptr = notator_notebook_list_json(
+                engine,
+                ptr::null(),
+                ptr::null(),
+                false,
+                ptr::null(),
+            );
+            assert!(!list_ptr.is_null());
+            let list_json = CStr::from_ptr(list_ptr).to_str().unwrap().to_string();
+            notator_string_free(list_ptr);
+
+            let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert!((listed[0]["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((listed[0]["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
+
+            // Verify duplicate preserves landscape dimensions too
+            let nb_id = CString::new(parsed["id"].as_str().unwrap()).unwrap();
+            let dup_ptr = notator_notebook_duplicate(engine, nb_id.as_ptr());
+            assert!(!dup_ptr.is_null());
+            let dup_json = CStr::from_ptr(dup_ptr).to_str().unwrap().to_string();
+            notator_string_free(dup_ptr);
+
+            let dup: serde_json::Value = serde_json::from_str(&dup_json).unwrap();
+            assert!((dup["first_page_width_pt"].as_f64().unwrap() - 841.89).abs() < 0.05);
+            assert!((dup["first_page_height_pt"].as_f64().unwrap() - 595.28).abs() < 0.05);
+
+            notator_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn c_ffi_wave1_multipage_lasso_pdf_and_snap_ex_roundtrip() {
+        unsafe {
+            // Null safety checks for all new C ABI exports
+            assert!(!notator_lasso_has_clipboard(ptr::null()));
+            assert_eq!(notator_lasso_copy(ptr::null_mut()), 0);
+            assert!(notator_page_add_with_pdf(
+                ptr::null_mut(),
+                ptr::null(),
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+                612.0,
+                792.0,
+                ptr::null(),
+                -1
+            )
+            .is_null());
+            assert!(!notator_page_set_pdf_background(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                -1
+            ));
+            let mut null_cnt = 99usize;
+            assert!(notator_query_page_rect_vertices(
+                ptr::null_mut(),
+                ptr::null(),
+                NotatorRect::new(0.0, 0.0, 100.0, 100.0),
+                NotatorRenderPass::All,
+                &mut null_cnt
+            )
+            .is_null());
+            assert_eq!(null_cnt, 0);
+
+            let mem = CString::new(":memory:").unwrap();
+            let engine = notator_engine_new(mem.as_ptr());
+            assert!(!engine.is_null());
+
+            let title = CString::new("Wave1").unwrap();
+            let nb_ptr = notator_notebook_create(
+                engine,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Grid5mm,
+            );
+            let nb_json = CStr::from_ptr(nb_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_ptr);
+            let nb_val: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            let nb_id = CString::new(nb_val["id"].as_str().unwrap()).unwrap();
+            let p0_id = CString::new(nb_val["first_page_id"].as_str().unwrap()).unwrap();
+
+            // 1. Add PDF-backed page via C ABI
+            let asset_id = CString::new("pdf_asset_99").unwrap();
+            let p1_ptr = notator_page_add_with_pdf(
+                engine,
+                nb_id.as_ptr(),
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+                612.0,
+                792.0,
+                asset_id.as_ptr(),
+                4,
+            );
+            assert!(!p1_ptr.is_null());
+            let p1_json = CStr::from_ptr(p1_ptr).to_str().unwrap().to_string();
+            notator_string_free(p1_ptr);
+            let p1_val: serde_json::Value = serde_json::from_str(&p1_json).unwrap();
+            assert_eq!(p1_val["pdf_asset_id"].as_str(), Some("pdf_asset_99"));
+            assert_eq!(p1_val["pdf_page_index"].as_i64(), Some(4));
+            let p1_id = CString::new(p1_val["id"].as_str().unwrap()).unwrap();
+
+            // Clear and re-set PDF background on page 0
+            assert!(notator_page_set_pdf_background(
+                engine,
+                p0_id.as_ptr(),
+                asset_id.as_ptr(),
+                0
+            ));
+            assert!(notator_page_set_pdf_background(
+                engine,
+                p0_id.as_ptr(),
+                ptr::null(),
+                -1
+            ));
+
+            // 2. Open page 0, draw a line, snap with notator_stroke_hold_snap_ex
+            assert!(notator_page_open(engine, p0_id.as_ptr()));
+            notator_set_brush(
+                engine,
+                NotatorBrushConfig {
+                    tool: NotatorToolKind::Monoline,
+                    width_pt: 2.5,
+                    hold_to_snap_enabled: 1,
+                    ..Default::default()
+                },
+            );
+            notator_stroke_begin(
+                engine,
+                NotatorInputSample {
+                    x: 21.0,
+                    y: 41.0,
+                    timestamp: 0.0,
+                    ..Default::default()
+                },
+            );
+            let pts = [
+                NotatorInputSample {
+                    x: 60.0,
+                    y: 42.0,
+                    timestamp: 0.01,
+                    ..Default::default()
+                },
+                NotatorInputSample {
+                    x: 100.0,
+                    y: 43.0,
+                    timestamp: 0.02,
+                    ..Default::default()
+                },
+                NotatorInputSample {
+                    x: 141.0,
+                    y: 44.0,
+                    timestamp: 0.03,
+                    ..Default::default()
+                },
+            ];
+            notator_stroke_append(engine, pts.as_ptr(), pts.len());
+            let snap_res = notator_stroke_hold_snap_ex(engine, true, true, 20.0);
+            assert_eq!(snap_res.snapped_shape, NotatorShapeKind::Line);
+            notator_stroke_end(engine);
+            assert_eq!(notator_page_stroke_count(engine), 1);
+
+            // 3. Lasso select -> transform -> commit -> recolor -> copy -> duplicate
+            notator_set_brush(
+                engine,
+                NotatorBrushConfig {
+                    tool: NotatorToolKind::Lasso,
+                    ..Default::default()
+                },
+            );
+            notator_stroke_begin(
+                engine,
+                NotatorInputSample {
+                    x: 0.0,
+                    y: 0.0,
+                    timestamp: 0.1,
+                    ..Default::default()
+                },
+            );
+            let box_pts = [
+                NotatorInputSample { x: 200.0, y: 0.0, timestamp: 0.11, ..Default::default() },
+                NotatorInputSample { x: 200.0, y: 100.0, timestamp: 0.12, ..Default::default() },
+                NotatorInputSample { x: 0.0, y: 100.0, timestamp: 0.13, ..Default::default() },
+            ];
+            notator_stroke_append(engine, box_pts.as_ptr(), box_pts.len());
+            notator_stroke_end(engine);
+            assert_eq!(notator_lasso_selected_count(engine), 1);
+
+            assert!(!notator_lasso_transform(engine, 80.0, 40.0, 1.5, 1.5, 0.25, 10.0, 15.0).is_empty());
+            assert!(notator_lasso_commit_transform(engine));
+            assert!(!notator_lasso_recolor(engine, 0.2, 0.4, 0.9, 1.0).is_empty());
+            assert_eq!(notator_lasso_copy(engine), 1);
+            assert!(notator_lasso_has_clipboard(engine));
+            assert!(!notator_lasso_duplicate(engine, 20.0, 20.0).is_empty());
+            assert_eq!(notator_page_stroke_count(engine), 2);
+
+            // 4. Switch to page 1, paste from clipboard, and query neighbor page 0 vertices!
+            assert!(notator_page_open(engine, p1_id.as_ptr()));
+            assert!(notator_lasso_has_clipboard(engine));
+            assert!(!notator_lasso_paste(engine, 250.0, 300.0).is_empty());
+            assert_eq!(notator_page_stroke_count(engine), 1);
+
+            let mut p0_vert_count = 0usize;
+            let p0_verts = notator_query_page_rect_vertices(
+                engine,
+                p0_id.as_ptr(),
+                NotatorRect::new(0.0, 0.0, 612.0, 792.0),
+                NotatorRenderPass::Ink,
+                &mut p0_vert_count,
+            );
+            assert!(!p0_verts.is_null() && p0_vert_count > 0 && p0_vert_count.is_multiple_of(3));
+
+            // Verify PDF export JSON on page 1 preserves pdf_asset_id & pdf_page_index
+            let exp_ptr = notator_page_export_strokes_json(engine, p1_id.as_ptr());
+            assert!(!exp_ptr.is_null());
+            let exp_json = CStr::from_ptr(exp_ptr).to_str().unwrap().to_string();
+            notator_string_free(exp_ptr);
+            let exp_val: serde_json::Value = serde_json::from_str(&exp_json).unwrap();
+            assert_eq!(exp_val["pdf_asset_id"].as_str(), Some("pdf_asset_99"));
+            assert_eq!(exp_val["pdf_page_index"].as_i64(), Some(4));
 
             notator_engine_free(engine);
         }
