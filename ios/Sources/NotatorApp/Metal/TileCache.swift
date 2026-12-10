@@ -28,6 +28,7 @@ final class CachedTile {
     let texture: MTLTexture
     var pageRect: CGRect
     var isDirty: Bool = true
+    var hasRenderedContent: Bool = false
     var lastUsedFrame: UInt64 = 0
     let byteCost: Int
 
@@ -162,6 +163,28 @@ final class TileCache {
         tiles[key] = entry
         totalBytes += Self.bytesPerTile
         return entry
+    }
+
+    /// Marks tiles in OTHER LOD buckets intersecting `dirtyPageRect` dirty while leaving clean
+    /// tiles in `activeLodBucket` intact so a single new opaque ink stroke can be stamped directly.
+    func invalidateOtherLods(pageId: String, dirtyPageRect: CGRect, keepingLodBucket activeLodBucket: Int) {
+        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket != activeLodBucket {
+            if tile.pageRect.intersects(dirtyPageRect) {
+                tile.isDirty = true
+            }
+        }
+    }
+
+    /// Returns existing clean (already rasterized) primary-pass (`pass == 0`) tiles in `lodBucket`
+    /// intersecting `dirtyPageRect` so opaque Pen/Pencil commits never stamp onto PDF highlighter tiles.
+    func cleanTiles(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) -> [CachedTile] {
+        var result: [CachedTile] = []
+        for (_, tile) in tiles where tile.key.pageId == pageId && tile.key.lodBucket == lodBucket && tile.key.pass == 0 && !tile.isDirty {
+            if tile.pageRect.intersects(dirtyPageRect) {
+                result.append(tile)
+            }
+        }
+        return result
     }
 
     /// Marks only tiles intersecting `dirtyPageRect` as needing re-rasterization.

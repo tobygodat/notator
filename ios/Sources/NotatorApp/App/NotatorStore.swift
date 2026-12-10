@@ -105,6 +105,7 @@ public final class NotatorStore {
     private var pendingSaveTask: Task<Void, Never>?
     private var hasPendingPageSave: Bool = false
     private var openedBridgePageId: String? = nil
+    @ObservationIgnored private var hasUnpublishedThumbnailInvalidation: Bool = false
     private let benchmarkRunner = InkBenchmarkRunner()
     private var didTriggerLaunchBenchmark: Bool = false
 
@@ -879,6 +880,10 @@ public final class NotatorStore {
             guard let self, !Task.isCancelled, self.hasPendingPageSave else { return }
             self.hasPendingPageSave = false
             _ = self.bridge.saveActivePage()
+            if self.hasUnpublishedThumbnailInvalidation {
+                self.hasUnpublishedThumbnailInvalidation = false
+                self.thumbnailRevision &+= 1
+            }
         }
     }
 
@@ -890,9 +895,14 @@ public final class NotatorStore {
     public func flushPendingPageSave(force: Bool = false) {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
-        guard force || hasPendingPageSave else { return }
-        hasPendingPageSave = false
-        _ = bridge.saveActivePage()
+        if force || hasPendingPageSave {
+            hasPendingPageSave = false
+            _ = bridge.saveActivePage()
+        }
+        if hasUnpublishedThumbnailInvalidation {
+            hasUnpublishedThumbnailInvalidation = false
+            thumbnailRevision &+= 1
+        }
     }
 
     public func refreshUndoRedoState(markThumbnailDirty: Bool = true) {
@@ -901,11 +911,23 @@ public final class NotatorStore {
         if canUndo != nextUndo { canUndo = nextUndo }
         if canRedo != nextRedo { canRedo = nextRedo }
         if markThumbnailDirty {
-            markThumbnailsDirty(pageId: activePage?.id)
+            // Invalidate cached raster image silently without churning @Observable `thumbnailRevision`
+            // on every pen lift while writing full-screen; published cleanly on 350ms idle pause or
+            // immediately when a thumbnail surface (sidebar / Page Info / Library) is visible.
+            if let pageId = activePage?.id {
+                PageThumbnailCache.shared.invalidate(pageId: pageId)
+            }
+            if columnVisibility != .detailOnly || activePopover.isPageInfo || activeNotebook == nil {
+                hasUnpublishedThumbnailInvalidation = false
+                thumbnailRevision &+= 1
+            } else {
+                hasUnpublishedThumbnailInvalidation = true
+            }
         }
     }
 
     public func markThumbnailsDirty(pageId: String? = nil) {
+        hasUnpublishedThumbnailInvalidation = false
         thumbnailRevision &+= 1
         if let pageId {
             PageThumbnailCache.shared.invalidate(pageId: pageId)

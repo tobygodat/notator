@@ -11,6 +11,7 @@ pub enum NotatorToolKind {
     EraserStroke = 5,
     EraserPrecision = 6,
     Lasso = 7,
+    BrushPen = 8,
 }
 
 impl NotatorToolKind {
@@ -24,6 +25,7 @@ impl NotatorToolKind {
             5 => Some(Self::EraserStroke),
             6 => Some(Self::EraserPrecision),
             7 => Some(Self::Lasso),
+            8 => Some(Self::BrushPen),
             _ => None,
         }
     }
@@ -34,6 +36,7 @@ impl NotatorToolKind {
             Self::FountainPen
                 | Self::Ballpoint
                 | Self::Monoline
+                | Self::BrushPen
                 | Self::Pencil
                 | Self::Highlighter
         )

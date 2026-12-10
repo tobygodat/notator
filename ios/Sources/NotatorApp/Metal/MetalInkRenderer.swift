@@ -75,6 +75,7 @@ final class MetalInkRenderer {
     struct RenderMetrics: Sendable {
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
+        var hasRemainingDirtyTiles: Bool = false
         var nextDrawableWaitUs: Double = 0
         var encodeSubmitUs: Double = 0
         var frameId: Int = 0
@@ -257,6 +258,8 @@ final class MetalInkRenderer {
         var allowTilePrefetch: Bool = false
         var allowPDFDetailUpgrade: Bool = true
         var scrollDirectionHint: Int = 1
+        var fastStampDirtyRect: CGRect? = nil
+        var fastStampPageId: String? = nil
         var benchmarkFrameId: Int = -1
     }
 
@@ -384,6 +387,45 @@ final class MetalInkRenderer {
         visiblePDFHighlightTilesScratch.removeAll(keepingCapacity: true)
         mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
         var dirtyCount = 0
+        var refreshDirtyCount = 0
+        var hasRemainingDirtyTiles = false
+        let maxDirtyRefreshesPerFrame = 2
+
+        // Fast-path O(1) single-stroke tile stamping: when a normal opaque Pen/Pencil stroke commits
+        // onto already-clean cached tiles of the active page, stamp ONLY that stroke directly onto
+        // those 1-2 tiles (`loadAction = .load`) instead of re-rasterizing all existing page strokes.
+        if let stampRect = state.fastStampDirtyRect, !stampRect.isNull, !stampRect.isEmpty {
+            let expanded = stampRect.insetBy(dx: -8, dy: -8)
+            if state.fastStampPageId == activePage.id {
+                tileCache.invalidateOtherLods(
+                    pageId: activePage.id,
+                    dirtyPageRect: expanded,
+                    keepingLodBucket: lodBucket
+                )
+                let cleanTargets = tileCache.cleanTiles(
+                    pageId: activePage.id,
+                    dirtyPageRect: expanded,
+                    lodBucket: lodBucket
+                )
+                if !cleanTargets.isEmpty {
+                    state.bridge.withLastCommittedStrokeVertices { strokeBuf in
+                        guard strokeBuf.count >= 3 else { return }
+                        for tile in cleanTargets {
+                            stampStrokeOnTile(
+                                tile,
+                                vertices: strokeBuf,
+                                commandBuffer: commandBuffer,
+                                page: activePage,
+                                arena: &arena
+                            )
+                            dirtyCount += 1
+                        }
+                    }
+                }
+            } else if let targetId = state.fastStampPageId {
+                tileCache.invalidate(pageId: targetId, dirtyPageRect: expanded)
+            }
+        }
 
         if maxVisibleIdx >= minVisibleIdx {
             let screenPixelsPerPoint = state.camera.zoom * state.contentScale
@@ -475,7 +517,14 @@ final class MetalInkRenderer {
                             )
                             if let existingHL = tileCache.existingTile(for: hlKey), !existingHL.isDirty {
                                 visiblePDFHighlightTilesScratch.append(existingHL)
+                            } else if let existingHL = tileCache.existingTile(for: hlKey),
+                                      existingHL.hasRenderedContent,
+                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
+                            {
+                                hasRemainingDirtyTiles = true
+                                visiblePDFHighlightTilesScratch.append(existingHL)
                             } else {
+                                let wasRendered = tileCache.existingTile(for: hlKey)?.hasRenderedContent ?? false
                                 var hasHL = false
                                 state.bridge.withPageRectVertices(
                                     pageId: layout.page.id,
@@ -493,7 +542,11 @@ final class MetalInkRenderer {
                                         arena: &arena
                                     )
                                     tile.isDirty = false
+                                    tile.hasRenderedContent = true
                                     dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
                                     visiblePDFHighlightTilesScratch.append(tile)
                                     hasHL = true
                                 }
@@ -511,7 +564,14 @@ final class MetalInkRenderer {
                             )
                             if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
                                 visibleTilesScratch.append(existingInk)
+                            } else if let existingInk = tileCache.existingTile(for: inkKey),
+                                      existingInk.hasRenderedContent,
+                                      refreshDirtyCount >= maxDirtyRefreshesPerFrame
+                            {
+                                hasRemainingDirtyTiles = true
+                                visibleTilesScratch.append(existingInk)
                             } else {
+                                let wasRendered = tileCache.existingTile(for: inkKey)?.hasRenderedContent ?? false
                                 var hasInk = false
                                 state.bridge.withPageRectVertices(
                                     pageId: layout.page.id,
@@ -529,7 +589,11 @@ final class MetalInkRenderer {
                                         arena: &arena
                                     )
                                     tile.isDirty = false
+                                    tile.hasRenderedContent = true
                                     dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
                                     visibleTilesScratch.append(tile)
                                     hasInk = true
                                 }
@@ -572,15 +636,28 @@ final class MetalInkRenderer {
                             )
                             guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
                             if tile.isDirty {
-                                rasterizePaperTile(
-                                    tile,
-                                    commandBuffer: commandBuffer,
-                                    page: layout.page,
-                                    bridge: state.bridge,
-                                    arena: &arena
-                                )
-                                tile.isDirty = false
-                                dirtyCount += 1
+                                // Brand-new tiles (!hasRenderedContent) ALWAYS render immediately so scrolling/opening
+                                // never shows blank paper; already-populated tiles refreshed by delayed estimation patches
+                                // or large invalidations are budgeted to <=2 per frame so 120Hz never drops a frame!
+                                let canRefresh = !tile.hasRenderedContent || refreshDirtyCount < maxDirtyRefreshesPerFrame
+                                if canRefresh {
+                                    let wasRendered = tile.hasRenderedContent
+                                    rasterizePaperTile(
+                                        tile,
+                                        commandBuffer: commandBuffer,
+                                        page: layout.page,
+                                        bridge: state.bridge,
+                                        arena: &arena
+                                    )
+                                    tile.isDirty = false
+                                    tile.hasRenderedContent = true
+                                    dirtyCount += 1
+                                    if wasRendered {
+                                        refreshDirtyCount += 1
+                                    }
+                                } else {
+                                    hasRemainingDirtyTiles = true
+                                }
                             }
                             visibleTilesScratch.append(tile)
                         }
@@ -677,6 +754,7 @@ final class MetalInkRenderer {
                                     arena: &arena
                                 )
                                 tile.isDirty = false
+                                tile.hasRenderedContent = true
                                 prefetched += 1
                                 if prefetched >= 2 {
                                     break prefetchPages
@@ -699,6 +777,7 @@ final class MetalInkRenderer {
 
         metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
         metrics.dirtyTileCount = dirtyCount
+        metrics.hasRemainingDirtyTiles = hasRemainingDirtyTiles
 
         // 2. Acquire drawable lazily RIGHT BEFORE encoding the final composite pass (<1 ms hold time).
         let drawable: CAMetalDrawable
@@ -734,11 +813,42 @@ final class MetalInkRenderer {
         }
         encoder.label = "Notator.CompositePass"
 
-        // Layer 1: Blit PDF backgrounds & cached ink/paper tiles clipped cleanly to each page's scissor rect.
         let vw = Float(state.viewSize.width)
         let vh = Float(state.viewSize.height)
         let scale = state.contentScale
 
+        // Layer 0.5: Tactile paper sheet soft ambient shadow + crisp 1px edge hairline for every visible page
+        if !visiblePageTilesScratch.isEmpty {
+            encoder.setRenderPipelineState(shaders.paperShadowPipeline)
+            let shadowCol = state.isDarkAppearance
+                ? SIMD4<Float>(0.0, 0.0, 0.0, 0.42)
+                : SIMD4<Float>(0.11, 0.10, 0.08, 0.10)
+            let borderCol = state.isDarkAppearance
+                ? SIMD4<Float>(0x3D / 255.0, 0x3C / 255.0, 0x38 / 255.0, 0.90)
+                : SIMD4<Float>(0xD6 / 255.0, 0xD3 / 255.0, 0xC7 / 255.0, 0.95)
+            let shadowRad: Float = state.isDarkAppearance ? 22.0 : 18.0
+            for entry in visiblePageTilesScratch {
+                let docFrame = entry.layout.docFrame
+                let pageTL = state.camera.pageToScreen(docFrame.origin)
+                let pageBR = state.camera.pageToScreen(CGPoint(x: docFrame.maxX, y: docFrame.maxY))
+                var shadowU = PaperShadowUniforms(
+                    viewportSize: SIMD2<Float>(vw, vh),
+                    pageOriginScreen: SIMD2<Float>(Float(pageTL.x), Float(pageTL.y)),
+                    pageSizeScreen: SIMD2<Float>(Float(pageBR.x - pageTL.x), Float(pageBR.y - pageTL.y)),
+                    shadowColor: shadowCol,
+                    borderColor: borderCol,
+                    shadowRadius: shadowRad,
+                    shadowOffsetY: 4.0,
+                    cornerRadius: 0.0,
+                    borderWidth: 1.0
+                )
+                encoder.setVertexBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        // Layer 1: Blit PDF backgrounds & cached ink/paper tiles clipped cleanly to each page's scissor rect.
         func blitQuad(texture: MTLTexture, docRect: CGRect) {
             let screenTL = state.camera.pageToScreen(docRect.origin)
             let screenW = docRect.width * state.camera.zoom
@@ -757,7 +867,6 @@ final class MetalInkRenderer {
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
-
         for entry in visiblePageTilesScratch {
             let docFrame = entry.layout.docFrame
             let pageTL = state.camera.pageToScreen(docFrame.origin)
@@ -877,8 +986,15 @@ final class MetalInkRenderer {
         }
 
         // Layer 2: Active in-progress stroke
+        // On light paper & PDFs, active highlighter uses hardware Multiply so black ink stays 100%
+        // crisp black while drawing and matches the committed behind-ink tile identically on lift.
         let activeIsHL = state.bridge.activeStrokeIsHighlighter()
-        let activePipeline = activeIsHL ? shaders.highlighterPipeline : shaders.inkPipeline
+        let activePaperIsDark = !activePage.hasPDFBackground && activePage.paperSurface.isDark
+        let activePipeline: MTLRenderPipelineState = if activeIsHL {
+            activePaperIsDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline
+        } else {
+            shaders.inkPipeline
+        }
         state.bridge.withActiveVertices { activeBuf in
             guard !activeBuf.isEmpty else { return }
             encodeVertices(
@@ -1006,6 +1122,40 @@ final class MetalInkRenderer {
         commandBuffer.commit()
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics
+    }
+
+    // MARK: - Fast Single-Stroke Incremental Tile Stamp (Zero Full-Tile Re-Rasterization)
+
+    private func stampStrokeOnTile(
+        _ tile: CachedTile,
+        vertices: UnsafeBufferPointer<NotatorInkVertex>,
+        commandBuffer: MTLCommandBuffer,
+        page: PageSummary,
+        arena: inout FrameVertexArena
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tile.texture
+        rpd.colorAttachments[0].loadAction = .load
+        rpd.colorAttachments[0].storeAction = .store
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        encoder.label = "Notator.TileFastStamp.\(tile.key.tileX)_\(tile.key.tileY)"
+        encodeVertices(
+            vertices,
+            pipeline: shaders.inkPipeline,
+            encoder: encoder,
+            viewProj: tileProj,
+            page: page,
+            zoom: pixelsPerPoint,
+            opacityScale: 1.0,
+            overrideColor: .zero,
+            arena: &arena
+        )
+        encoder.endEncoding()
+        tile.hasRenderedContent = true
     }
 
     // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
@@ -1141,8 +1291,12 @@ final class MetalInkRenderer {
         encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
+        // Composite accumulated highlighters ONCE onto procedural paper:
+        // optical multiply on light paper keeps ink/rules crisp and matches live preview identically.
         if hasHighlighters {
-            encoder.setRenderPipelineState(shaders.premulBlitPipeline)
+            encoder.setRenderPipelineState(
+                page.paperSurface.isDark ? shaders.premulBlitPipeline : shaders.pdfHighlighterBlitPipeline
+            )
             encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
             var blitU = TileBlitUniforms(
                 clipOrigin: SIMD2<Float>(-1.0, 1.0),
@@ -1402,66 +1556,106 @@ final class MetalInkRenderer {
 
     private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState, activePage: PageSummary) {
         let hover = state.hoverState
-        let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 3.0)
-        let tiltFactor = max(0.28, sin(hover.altitude))
+        let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 2.2)
+        let tiltFactor = max(0.24, sin(hover.altitude))
         let effectiveSurface: NotatorTokens.PaperSurface = activePage.hasPDFBackground ? .purePaper : activePage.paperSurface
+        let paperIsDark = effectiveSurface.isDark
 
         let rx: Float
         let ry: Float
-        let isEraser: UInt32
+        let cursorKind: UInt32
         let ringColor: SIMD4<Float>
         let fillColor: SIMD4<Float>
+        let nibRotation: Float
+
+        let contrastRingColor: SIMD4<Float> = paperIsDark
+            ? SIMD4<Float>(0.08, 0.08, 0.07, 0.55)
+            : SIMD4<Float>(1.0, 0.99, 0.96, 0.72)
 
         switch state.toolSettings.activeTool {
         case .eraser:
-            rx = Float(max(baseRadius, 8.0))
+            rx = Float(max(baseRadius, 9.0))
             ry = rx
-            isEraser = 1
-            ringColor = effectiveSurface.isDark
-                ? SIMD4<Float>(0.95, 0.94, 0.91, 0.85)
-                : SIMD4<Float>(0.25, 0.24, 0.22, 0.80)
-            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.22 : 0.06)
+            cursorKind = 4
+            nibRotation = 0
+            ringColor = paperIsDark
+                ? SIMD4<Float>(0.95, 0.94, 0.91, 0.88)
+                : SIMD4<Float>(0.22, 0.21, 0.19, 0.85)
+            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.24 : 0.06)
+
         case .highlighter:
-            rx = Float(baseRadius * 1.15)
-            ry = Float(max(baseRadius * 0.32, 2.5))
-            isEraser = 0
+            // Rounded flat chisel rectangle rotated with hand azimuth + Pencil Pro barrel roll.
+            rx = Float(max(baseRadius, 5.5))
+            ry = Float(max(baseRadius * 0.26, 2.2))
+            cursorKind = 3
+            nibRotation = Float(hover.azimuth + hover.rollAngle + .pi * 0.39)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.9)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.28)
+            ringColor = SIMD4<Float>(c.x * 0.78, c.y * 0.76, c.z * 0.72, 0.85)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, min(max(state.toolSettings.highlighterOpacity * 1.15, 0.26), 0.55))
+
         case .pen where state.toolSettings.penTip == .fountain:
-            rx = Float(max(baseRadius * 1.25, 3.5))
-            ry = Float(max(baseRadius * 0.45 * tiltFactor, 2.0))
-            isEraser = 0
+            let sharpness = CGFloat(state.toolSettings.tipSharpness)
+            let aspect = 0.65 - 0.30 * sharpness
+            rx = Float(max(baseRadius * 1.25, 3.4))
+            ry = Float(max(baseRadius * aspect, 1.8))
+            cursorKind = 1
+            nibRotation = Float(0.733 + hover.rollAngle)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.88)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.18)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.92)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.42)
+
+        case .pen where state.toolSettings.penTip == .brush:
+            let r = Float(max(baseRadius * 1.15, 3.2))
+            rx = r
+            ry = r
+            cursorKind = 0
+            nibRotation = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.90)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.45)
+
         case .pencil:
-            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.4) : 1.0
-            rx = Float(max(baseRadius * shadingStretch, 3.0))
-            ry = Float(max(baseRadius, 3.0))
-            isEraser = 0
+            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.85) : 1.0
+            rx = Float(max(baseRadius * shadingStretch, 3.2))
+            ry = Float(max(baseRadius * 1.05, 2.8))
+            cursorKind = 2
+            nibRotation = Float(hover.azimuth)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.14)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.80)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.30)
+
         default:
-            rx = Float(baseRadius)
-            ry = Float(baseRadius)
-            isEraser = 0
+            let r = Float(max(baseRadius, 2.8))
+            rx = r
+            ry = r
+            cursorKind = 0
+            nibRotation = 0
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)
-            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
-            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.16)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.90)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.48)
         }
+
+        // Physical 3D elevation drop shadow offset driven by Pencil height (`zOffset`) + tilt (`azimuth`, `altitude`).
+        let z = Float(min(max(hover.zOffset, 0.0), 1.0))
+        let tiltLean = Float(max(0.0, cos(hover.altitude)))
+        let shadowDist = (1.4 + z * 9.0) * (0.55 + 0.65 * tiltLean)
+        let shadowDirX = Float(cos(hover.azimuth)) * 0.55 + 0.38
+        let shadowDirY = Float(sin(hover.azimuth)) * 0.55 + 0.72
+        let shadowOffset = SIMD2<Float>(shadowDirX * shadowDist, shadowDirY * shadowDist)
 
         encoder.setRenderPipelineState(shaders.hoverCursorPipeline)
         var uniforms = HoverCursorUniforms(
             viewportSize: SIMD2<Float>(Float(state.viewSize.width), Float(state.viewSize.height)),
             centerScreen: SIMD2<Float>(Float(hover.viewPosition.x), Float(hover.viewPosition.y)),
             radiiScreen: SIMD2<Float>(rx, ry),
-            rotationRad: Float(hover.azimuth + hover.rollAngle),
-            isEraser: isEraser,
-            zOffset: Float(hover.zOffset),
+            shadowOffsetScreen: shadowOffset,
+            rotationRad: nibRotation,
+            cursorKind: cursorKind,
+            zOffset: z,
+            paperIsDark: paperIsDark ? 1 : 0,
             ringColor: ringColor,
-            fillColor: fillColor
+            fillColor: fillColor,
+            contrastRingColor: contrastRingColor
         )
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)

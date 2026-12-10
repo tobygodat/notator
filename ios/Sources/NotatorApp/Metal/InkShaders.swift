@@ -75,18 +75,33 @@ struct RulerUniforms {
     var accentColor: SIMD4<Float>
 }
 
-/// Uniforms for 120Hz Apple Pencil hover cursor / tilted nib ellipse / eraser dashed ring.
+/// Uniforms for 120Hz Apple Pencil hover cursor / tilted nib / chisel / graphite shadow.
+/// 96-byte 16-byte-aligned layout mirrored identically in MSL `HoverCursorUniforms`.
 struct HoverCursorUniforms {
     var viewportSize: SIMD2<Float>
     var centerScreen: SIMD2<Float>
     var radiiScreen: SIMD2<Float>
+    var shadowOffsetScreen: SIMD2<Float>
     var rotationRad: Float
-    var isEraser: UInt32
+    var cursorKind: UInt32 // 0=round, 1=calligraphy, 2=pencil, 3=chisel, 4=eraser
     var zOffset: Float
-    var _pad0: Float = 0
-    var _pad1: SIMD2<Float> = .zero
+    var paperIsDark: UInt32
     var ringColor: SIMD4<Float>
     var fillColor: SIMD4<Float>
+    var contrastRingColor: SIMD4<Float>
+}
+
+/// Uniforms for tactile GPU paper sheet drop shadow + crisp 1px edge hairline on the desk.
+struct PaperShadowUniforms {
+    var viewportSize: SIMD2<Float>
+    var pageOriginScreen: SIMD2<Float>
+    var pageSizeScreen: SIMD2<Float>
+    var shadowColor: SIMD4<Float>
+    var borderColor: SIMD4<Float>
+    var shadowRadius: Float
+    var shadowOffsetY: Float
+    var cornerRadius: Float
+    var borderWidth: Float
 }
 
 /// Runtime-compiled Metal shader pipelines with `MTLBinaryArchive` disk caching.
@@ -97,8 +112,10 @@ final class InkShaderLibrary {
 
     let device: MTLDevice
     let paperPipeline: MTLRenderPipelineState
+    let paperShadowPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
     let highlighterPipeline: MTLRenderPipelineState
+    let highlighterMultiplyPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
@@ -141,6 +158,22 @@ final class InkShaderLibrary {
         paperDesc.binaryArchives = archives
         self.paperPipeline = try device.makeRenderPipelineState(descriptor: paperDesc)
 
+        // 1b. Tactile Paper Sheet Drop Shadow & 1px Hairline Border pipeline
+        let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.label = "Notator.PaperShadow"
+        shadowDesc.vertexFunction = library.makeFunction(name: "paper_shadow_vert")
+        shadowDesc.fragmentFunction = library.makeFunction(name: "paper_shadow_frag")
+        shadowDesc.colorAttachments[0].pixelFormat = pixelFormat
+        shadowDesc.colorAttachments[0].isBlendingEnabled = true
+        shadowDesc.colorAttachments[0].rgbBlendOperation = .add
+        shadowDesc.colorAttachments[0].alphaBlendOperation = .add
+        shadowDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        shadowDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.binaryArchives = archives
+        self.paperShadowPipeline = try device.makeRenderPipelineState(descriptor: shadowDesc)
+
         // 2. Analytic SDF Ink + Graphite Pencil + Scribble Wash pipeline
         let inkDesc = MTLRenderPipelineDescriptor()
         inkDesc.label = "Notator.InkSDF"
@@ -158,7 +191,7 @@ final class InkShaderLibrary {
         inkDesc.binaryArchives = archives
         self.inkPipeline = try device.makeRenderPipelineState(descriptor: inkDesc)
 
-        // 3a. Live active highlighter preview pipeline (straight alpha onto main drawable)
+        // 3a. Live active highlighter preview pipeline for Dark paper (translucent wash)
         let hlDesc = MTLRenderPipelineDescriptor()
         hlDesc.label = "Notator.Highlighter"
         hlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
@@ -174,6 +207,24 @@ final class InkShaderLibrary {
         hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         hlDesc.binaryArchives = archives
         self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
+
+        // 3a-light. Live active highlighter preview pipeline for Light paper & PDFs (hardware Multiply:
+        //           keeps black ink & PDF text 100% crisp while drawing, zero visual jump on lift!)
+        let hlMulDesc = MTLRenderPipelineDescriptor()
+        hlMulDesc.label = "Notator.HighlighterMultiply"
+        hlMulDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        hlMulDesc.fragmentFunction = library.makeFunction(name: "highlighter_multiply_frag")
+        hlMulDesc.vertexDescriptor = inkVertexDescriptor
+        hlMulDesc.colorAttachments[0].pixelFormat = pixelFormat
+        hlMulDesc.colorAttachments[0].isBlendingEnabled = true
+        hlMulDesc.colorAttachments[0].rgbBlendOperation = .add
+        hlMulDesc.colorAttachments[0].alphaBlendOperation = .add
+        hlMulDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
+        hlMulDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
+        hlMulDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        hlMulDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        hlMulDesc.binaryArchives = archives
+        self.highlighterMultiplyPipeline = try device.makeRenderPipelineState(descriptor: hlMulDesc)
 
         // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
         //     texture so overlapping highlighter passes never self-darken before compositing on paper)
@@ -294,10 +345,10 @@ final class InkShaderLibrary {
         self.rulerPipeline = try device.makeRenderPipelineState(descriptor: rulerDesc)
 
         #if !targetEnvironment(simulator)
-        // Persist pipeline binaries to Library/Caches/notator_shaders_v4.metallib on physical devices.
+        // Persist pipeline binaries to Library/Caches/notator_shaders_v6.metallib on physical devices.
         if let archive {
             for desc in [
-                paperDesc, inkDesc, hlDesc, hlAccumDesc,
+                paperDesc, shadowDesc, inkDesc, hlDesc, hlMulDesc, hlAccumDesc,
                 blitDesc, premulBlitDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
@@ -366,7 +417,7 @@ final class InkShaderLibrary {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return caches.appendingPathComponent("notator_shaders_v4.metallib")
+        return caches.appendingPathComponent("notator_shaders_v6.metallib")
     }
 
     private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
@@ -459,24 +510,36 @@ final class InkShaderLibrary {
         float2 viewportSize;
         float2 centerScreen;
         float2 radiiScreen;
-        float rotationRad;
-        uint isEraser;
-        float zOffset;
-        float _pad0;
-        float2 _pad1;
+        float2 shadowOffsetScreen;
+        float  rotationRad;
+        uint   cursorKind;
+        float  zOffset;
+        uint   paperIsDark;
         float4 ringColor;
         float4 fillColor;
+        float4 contrastRingColor;
     };
 
-    // High-frequency page-space paper tooth procedural noise (zoom-stable graphite grain)
+    struct PaperShadowUniforms {
+        float2 viewportSize;
+        float2 pageOriginScreen;
+        float2 pageSizeScreen;
+        float4 shadowColor;
+        float4 borderColor;
+        float  shadowRadius;
+        float  shadowOffsetY;
+        float  cornerRadius;
+        float  borderWidth;
+    };
+
+    // High-frequency organic cotton-paper tooth noise (smooth rotated 2-octave value noise, zero square blocks)
     inline float hash21(float2 p) {
         p = fract(p * float2(123.34, 456.21));
         p += dot(p, p + 45.32);
         return fract(p.x * p.y);
     }
 
-    inline float paperTooth(float2 pagePos) {
-        float2 p = pagePos * 1.45;
+    inline float valueNoise(float2 p) {
         float2 i = floor(p);
         float2 f = fract(p);
         f = f * f * (3.0 - 2.0 * f);
@@ -484,9 +547,85 @@ final class InkShaderLibrary {
         float b = hash21(i + float2(1.0, 0.0));
         float c = hash21(i + float2(0.0, 1.0));
         float d = hash21(i + float2(1.0, 1.0));
-        float coarse = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-        float fine = hash21(floor(pagePos * 4.2));
-        return coarse * 0.65 + fine * 0.35;
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+
+    inline float paperTooth(float2 pagePos) {
+        float coarse = valueNoise(pagePos * 1.45);
+        // Rotated fine cotton fiber octave eliminates grid-aligned blocky artifacts at 300-500% zoom.
+        float2 rot = float2(
+            pagePos.x * 0.80 - pagePos.y * 0.60,
+            pagePos.x * 0.60 + pagePos.y * 0.80
+        );
+        float fine = valueNoise(rot * 4.35 + float2(17.3, 9.1));
+        return coarse * 0.58 + fine * 0.42;
+    }
+
+    inline float sdRoundedBox(float2 p, float2 b, float r) {
+        float2 q = abs(p) - b + float2(r);
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1b. Tactile Paper Sheet Drop Shadow & 1px Hairline Border Shader
+    // -------------------------------------------------------------------------
+
+    struct PaperShadowOut {
+        float4 position [[position]];
+        float2 screenPos;
+    };
+
+    vertex PaperShadowOut paper_shadow_vert(uint vid [[vertex_id]],
+                                            constant PaperShadowUniforms& u [[buffer(0)]]) {
+        constexpr float2 unit[4] = {
+            float2(0.0, 0.0),
+            float2(0.0, 1.0),
+            float2(1.0, 0.0),
+            float2(1.0, 1.0)
+        };
+        float pad = u.shadowRadius * 2.2 + abs(u.shadowOffsetY) + 4.0;
+        float2 minPt = u.pageOriginScreen - float2(pad);
+        float2 maxPt = u.pageOriginScreen + u.pageSizeScreen + float2(pad);
+        float2 screen = mix(minPt, maxPt, unit[vid]);
+        float2 ndc = float2(
+            (screen.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (screen.y / max(u.viewportSize.y, 1.0)) * 2.0
+        );
+        PaperShadowOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.screenPos = screen;
+        return out;
+    }
+
+    fragment float4 paper_shadow_frag(PaperShadowOut in [[stage_in]],
+                                      constant PaperShadowUniforms& u [[buffer(0)]]) {
+        float2 halfExt = u.pageSizeScreen * 0.5;
+        float2 center = u.pageOriginScreen + halfExt;
+
+        // Soft ambient + elevation drop shadow behind the page
+        float2 pShadow = in.screenPos - (center + float2(0.0, u.shadowOffsetY));
+        float dShadow = sdRoundedBox(pShadow, halfExt, u.cornerRadius);
+        float spread = max(u.shadowRadius, 1.0);
+        float t = clamp(dShadow / spread, 0.0, 1.0);
+        float shadowFalloff = (1.0 - t);
+        shadowFalloff = shadowFalloff * shadowFalloff * (3.0 - 2.0 * shadowFalloff);
+        float shadowAlpha = u.shadowColor.a * shadowFalloff * step(-2.0, dShadow);
+
+        // Crisp 1px outer hairline framing the sheet against the desk
+        float2 pEdge = in.screenPos - center;
+        float dEdge = sdRoundedBox(pEdge, halfExt, u.cornerRadius);
+        float borderAA = max(length(float2(dfdx(dEdge), dfdy(dEdge))) * 0.75, 0.45);
+        float outerMask = 1.0 - smoothstep(u.borderWidth - borderAA, u.borderWidth + borderAA, dEdge);
+        float outsidePage = smoothstep(-borderAA, borderAA, dEdge);
+        float borderAlpha = u.borderColor.a * outerMask * outsidePage;
+
+        float4 col = float4(u.shadowColor.rgb, shadowAlpha);
+        col.rgb = mix(col.rgb, u.borderColor.rgb, borderAlpha / max(borderAlpha + shadowAlpha * (1.0 - borderAlpha), 0.001));
+        col.a = borderAlpha + shadowAlpha * (1.0 - borderAlpha);
+        if (col.a <= 0.002) {
+            discard_fragment();
+        }
+        return col;
     }
 
     // -------------------------------------------------------------------------
@@ -625,9 +764,11 @@ final class InkShaderLibrary {
 
     fragment float4 ink_stroke_frag(InkVertOut in [[stage_in]],
                                     constant InkPassUniforms& u [[buffer(1)]]) {
-        // edgeDist carries rib core half_width (pt); uv.y spans [-1, +1] across core + 0.75pt AA feather.
-        // Isotropic screen-space gradient keeps diagonal & curved handwriting crisp (~1.1px AA) at all zooms.
-        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        // edgeDist carries rib core half_width (pt). length(uv) equals abs(uv.y) on ribbon quads
+        // (where u = 0) and exact radial r/R on discs, caps, and round joins for razor-round ends
+        // at 50%..500% zoom. Isotropic Euclidean gradient keeps diagonal & curved ink crisp (~1.1px AA).
+        float radial = length(in.uv);
+        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
         float grad = length(float2(dfdx(sd), dfdy(sd)));
         float aa = max(grad * 0.55, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
@@ -647,12 +788,12 @@ final class InkShaderLibrary {
         }
         float alpha = baseColor.a * coverage * u.opacityScale;
 
-        // Procedural graphite paper-tooth grain when grain > 0 (Pencil tool)
+        // Procedural organic cotton-paper tooth grain when grain > 0 (Graphite Pencil tool)
         if (in.grain > 0.005 && u.overrideColor.a <= 0.001) {
             float tooth = paperTooth(in.pagePos);
-            float crossFalloff = 1.0 - smoothstep(0.55, 1.0, abs(in.uv.y)) * 0.42;
+            float crossFalloff = 1.0 - smoothstep(0.48, 1.0, radial) * (0.38 + 0.18 * (1.0 - tooth));
             float g = clamp(in.grain, 0.05, 1.0);
-            float fiber = smoothstep(0.18, 0.88, tooth + (1.0 - g) * 0.35 + 0.15);
+            float fiber = smoothstep(0.16, 0.86, tooth + (1.0 - g) * 0.36 + 0.14);
             alpha *= mix(1.0, fiber * crossFalloff, g);
         }
 
@@ -665,7 +806,8 @@ final class InkShaderLibrary {
 
     fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
                                      constant InkPassUniforms& u [[buffer(1)]]) {
-        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float radial = length(in.uv);
+        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
         float grad = length(float2(dfdx(sd), dfdy(sd)));
         float aa = max(grad * 0.60, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
@@ -677,9 +819,26 @@ final class InkShaderLibrary {
         return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
     }
 
+    fragment float4 highlighter_multiply_frag(InkVertOut in [[stage_in]],
+                                              constant InkPassUniforms& u [[buffer(1)]]) {
+        float radial = length(in.uv);
+        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
+        float grad = length(float2(dfdx(sd), dfdy(sd)));
+        float aa = max(grad * 0.60, 0.002);
+        float coverage = smoothstep(-aa, aa, sd);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
+        float3 mulTint = mix(float3(1.0), baseColor.rgb, targetAlpha);
+        return float4(mulTint, 1.0);
+    }
+
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {
-        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float radial = length(in.uv);
+        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
         float grad = length(float2(dfdx(sd), dfdy(sd)));
         float aa = max(grad * 0.60, 0.002);
         float coverage = smoothstep(-aa, aa, sd);
@@ -817,13 +976,26 @@ final class InkShaderLibrary {
     }
 
     // -------------------------------------------------------------------------
-    // 6. 120Hz Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
+    // 6. 120Hz Apple Pencil Hover Cursor (Tool-Accurate Nib + 3D Elevation Shadow)
     // -------------------------------------------------------------------------
 
     struct HoverOut {
         float4 position [[position]];
         float2 localScreen;
+        float2 screenPos;
     };
+
+    inline float hoverShapeSDF(float2 p, float2 r, uint kind) {
+        if (kind == 3u) {
+            // Rounded flat chisel rectangle for Highlighter
+            float corner = min(r.x, r.y) * 0.42;
+            return sdRoundedBox(p, r, corner);
+        }
+        float2 pn = p / r;
+        float lenN = length(pn);
+        float gradLen = length(pn / r);
+        return (lenN - 1.0) / max(gradLen, 0.0001);
+    }
 
     vertex HoverOut hover_cursor_vert(uint vid [[vertex_id]],
                                       constant HoverCursorUniforms& u [[buffer(0)]]) {
@@ -833,7 +1005,7 @@ final class InkShaderLibrary {
             float2( 1.0, -1.0),
             float2( 1.0,  1.0)
         };
-        float extent = max(u.radiiScreen.x, u.radiiScreen.y) + 6.0;
+        float extent = max(u.radiiScreen.x, u.radiiScreen.y) + length(u.shadowOffsetScreen) + 18.0;
         float2 local = corner[vid] * extent;
         float2 screen = u.centerScreen + local;
         float2 ndc = float2(
@@ -843,6 +1015,7 @@ final class InkShaderLibrary {
         HoverOut out;
         out.position = float4(ndc, 0.0, 1.0);
         out.localScreen = local;
+        out.screenPos = screen;
         return out;
     }
 
@@ -850,36 +1023,79 @@ final class InkShaderLibrary {
                                       constant HoverCursorUniforms& u [[buffer(0)]]) {
         float c = cos(-u.rotationRad);
         float s = sin(-u.rotationRad);
+        float2 r = max(u.radiiScreen, float2(2.0));
+        float z = clamp(u.zOffset, 0.0, 1.0);
+        // Stronger focus & contrast as Pencil descends toward the glass (`z -> 0`)
+        float proximity = 1.0 - z * 0.48;
+
+        // 1. Soft 3D elevation drop shadow shifted along Pencil tilt; tightens onto landing spot as z -> 0.
+        float2 shadowLocal = in.localScreen - u.shadowOffsetScreen;
+        float2 pShadow = float2(
+            shadowLocal.x * c - shadowLocal.y * s,
+            shadowLocal.x * s + shadowLocal.y * c
+        );
+        float shadowSdf = hoverShapeSDF(pShadow, r * (1.0 + z * 0.25), u.cursorKind);
+        float shadowBlur = 2.4 + z * 10.0;
+        float shadowFalloff = 1.0 - smoothstep(-1.5, shadowBlur, shadowSdf);
+        float shadowOpacity = (u.paperIsDark != 0u ? 0.34 : 0.15) * (1.0 - z * 0.50);
+        float shadowAlpha = shadowFalloff * shadowFalloff * shadowOpacity;
+        float4 accum = float4(0.06, 0.05, 0.04, shadowAlpha);
+
+        // 2. Primary tool-accurate nib silhouette centered on exact landing coordinate
         float2 p = float2(
             in.localScreen.x * c - in.localScreen.y * s,
             in.localScreen.x * s + in.localScreen.y * c
         );
+        float sdf = hoverShapeSDF(p, r, u.cursorKind);
+        float aa = max(length(float2(dfdx(sdf), dfdy(sdf))) * 0.72, 0.55);
 
-        float2 r = max(u.radiiScreen, float2(2.0));
-        float2 pn = p / r;
-        float lenN = length(pn);
-        float gradLen = length(pn / r);
-        float sdf = (lenN - 1.0) / max(gradLen, 0.0001);
-
-        float aa = max(fwidth(sdf), 0.75);
-        float ringWidth = 1.25;
-        float ringMask = 1.0 - smoothstep(ringWidth * 0.5 - aa, ringWidth * 0.5 + aa, abs(sdf));
         float fillMask = 1.0 - smoothstep(-aa, aa, sdf);
+        float fillAlpha = u.fillColor.a * fillMask * proximity;
 
-        if (u.isEraser != 0u) {
-            float angle = atan2(p.y, p.x);
-            float dash = step(0.0, sin(angle * 12.0));
-            ringMask *= dash;
+        // Graphite Pencil hover shows soft feathered paper-tooth shading inside the tilted footprint.
+        if (u.cursorKind == 2u && fillMask > 0.001) {
+            float tooth = paperTooth(in.screenPos * 0.65);
+            float radialEdge = 1.0 - smoothstep(-r.y * 0.55, 0.0, sdf) * 0.45;
+            fillAlpha *= mix(0.55, 1.0, tooth) * radialEdge;
         }
 
-        float proximity = 1.0 - clamp(u.zOffset, 0.0, 1.0) * 0.45;
-        float4 col = mix(float4(u.fillColor.rgb, u.fillColor.a * fillMask * proximity),
-                         float4(u.ringColor.rgb, u.ringColor.a * proximity),
-                         ringMask);
-        if (col.a <= 0.005) {
+        // Composite inner ink preview over elevation shadow
+        if (fillAlpha > 0.001) {
+            float outA = fillAlpha + accum.a * (1.0 - fillAlpha);
+            accum.rgb = (u.fillColor.rgb * fillAlpha + accum.rgb * accum.a * (1.0 - fillAlpha)) / max(outA, 0.0001);
+            accum.a = outA;
+        }
+
+        // 3. Outer subtle contrast halo (+0.9pt outside nib ring) for crisp legibility over dark ink & paper
+        float ringWidth = (u.cursorKind == 4u) ? 1.45 : 1.15;
+        float ringMask = 1.0 - smoothstep(ringWidth * 0.5 - aa, ringWidth * 0.5 + aa, abs(sdf));
+        float haloMask = 1.0 - smoothstep(0.65 - aa, 0.65 + aa, abs(sdf - 0.95));
+
+        if (u.cursorKind == 4u) {
+            float angle = atan2(p.y, p.x);
+            float dash = step(0.0, sin(angle * 14.0));
+            ringMask *= dash;
+            haloMask *= dash;
+        }
+
+        float haloA = u.contrastRingColor.a * haloMask * proximity;
+        if (haloA > 0.001) {
+            float outA = haloA + accum.a * (1.0 - haloA);
+            accum.rgb = (u.contrastRingColor.rgb * haloA + accum.rgb * accum.a * (1.0 - haloA)) / max(outA, 0.0001);
+            accum.a = outA;
+        }
+
+        float ringA = u.ringColor.a * ringMask * proximity;
+        if (ringA > 0.001) {
+            float outA = ringA + accum.a * (1.0 - ringA);
+            accum.rgb = (u.ringColor.rgb * ringA + accum.rgb * accum.a * (1.0 - ringA)) / max(outA, 0.0001);
+            accum.a = outA;
+        }
+
+        if (accum.a <= 0.004) {
             discard_fragment();
         }
-        return col;
+        return accum;
     }
 
     // -------------------------------------------------------------------------
@@ -916,11 +1132,6 @@ final class InkShaderLibrary {
         out.position = float4(ndc, 0.0, 1.0);
         out.localUV = local;
         return out;
-    }
-
-    inline float sdRoundedBox(float2 p, float2 b, float r) {
-        float2 q = abs(p) - b + float2(r);
-        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     }
 
     fragment float4 ruler_frag(RulerOut in [[stage_in]],

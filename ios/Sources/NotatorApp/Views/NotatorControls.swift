@@ -91,9 +91,11 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
                     }
                 } label: {
                     Text(title(option))
-                        .font(NotatorTokens.Typography.menuRow)
+                        .font(options.count >= 4 ? NotatorTokens.Typography.sectionLabel : NotatorTokens.Typography.menuRow)
                         .foregroundStyle(isSelected ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .background {
