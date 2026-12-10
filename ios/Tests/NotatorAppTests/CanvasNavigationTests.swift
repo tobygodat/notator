@@ -78,18 +78,42 @@ final class CanvasNavigationTests: XCTestCase {
         }
     }
 
-    func testStripResizeDuringPanTakesEffectAtRelease() throws {
-        try withNotebook { store in
-            let view = try canvas(store)
-            let pan = Pan()
-            let action = NSSelectorFromString("handlePan:")
-            view.perform(action, with: pan)
-            view.writingStripReservedBottomHeight = 230
-            pan.phase = .ended
-            view.perform(action, with: pan)
-            let expected = try canvas(store, stripHeight: 230)
-            expected.resetZoomToFit(animated: false)
-            XCTAssertEqual(view.camera.zoom, expected.camera.zoom, accuracy: 0.001)
+    func testDeferredViewportChangesSurviveInputAndDocumentRefresh() throws {
+        for refresh in [false, true] {
+            try withNotebook { store in
+                let view = try canvas(store)
+                let pan = Pan()
+                let action = NSSelectorFromString("handlePan:")
+                view.perform(action, with: pan)
+                view.writingStripReservedBottomHeight = 230
+                if refresh {
+                    let pages = try XCTUnwrap(store.activeNotebook).pages
+                    view.updateDocument(pages: pages, activePage: try XCTUnwrap(store.activePage))
+                }
+                pan.phase = .ended
+                view.perform(action, with: pan)
+                let expected = try canvas(store, stripHeight: 230)
+                expected.resetZoomToFit(animated: false)
+                XCTAssertEqual(view.camera.zoom, expected.camera.zoom, accuracy: 0.001)
+            }
+        }
+
+        for cancelled in [false, true] {
+            try withNotebook { store in
+                let view = try canvas(store, stripHeight: 230)
+                let pageID = try XCTUnwrap(store.activePage).id
+                store.handleWritingStripStrokeBegan()
+                view.dockEdge = .top
+                if cancelled {
+                    store.handleWritingStripStrokeCancelled(dirtyRect: .init(), pageId: pageID)
+                } else {
+                    store.handleWritingStripStrokeEnded(dirtyRect: .init(), committedChanged: false, pageId: pageID)
+                }
+                let expected = try canvas(store, stripHeight: 230)
+                expected.dockEdge = .top
+                expected.resetZoomToFit(animated: false)
+                XCTAssertEqual(view.camera.zoom, expected.camera.zoom, accuracy: 0.001)
+            }
         }
     }
 
