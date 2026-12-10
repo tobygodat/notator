@@ -1,0 +1,646 @@
+import CNotatorCore
+import CoreGraphics
+import Foundation
+import Observation
+import SwiftUI
+import UIKit
+import os
+
+/// Which popover is currently open on the floating chrome (mutually exclusive -> impossible to stack).
+public enum ActiveCanvasPopover: Equatable, Sendable {
+    case none
+    case toolSettings(ToolKind)
+    case colorPalette(slotIndex: Int)
+    case sizeSlider(slotIndex: Int)
+    case pageSettings
+    case overflowMenu
+    case pageInfo(fromOverflow: Bool)
+
+    public var isPageInfo: Bool {
+        if case .pageInfo = self { return true }
+        return false
+    }
+}
+
+/// Root `@MainActor @Observable` state store bridging `NotatorBridge`, `MetalInkRenderer`,
+/// the Claude-inspired Library sidebar/grid, and the edge-to-edge Metal editor canvas.
+@MainActor
+@Observable
+public final class NotatorStore {
+    private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "NotatorStore")
+
+    public let bridge: NotatorBridge
+    let renderer: MetalInkRenderer?
+
+    // Weak reference to live canvas view for dirty-rect invalidation & zoom reset
+    private weak var canvasView: MetalInkCanvasUIView?
+
+    // MARK: - Library State
+
+    public var folders: [FolderItem] = []
+    public var tags: [TagItem] = []
+    public var notebooks: [NotebookItem] = []
+    public var allNotebooksCount: Int = 0
+    public var pinnedNotebooksCount: Int = 0
+    public var recentNotebooksCount: Int = 0
+
+    public var activeFilter: LibraryFilter = .allNotes
+    public var searchQuery: String = ""
+    public var layoutMode: LibraryLayoutMode = .grid
+
+    // MARK: - Active Editor State
+
+    public var activeNotebook: NotebookDetail? = nil
+    public var activePageIndex: Int = 0
+    public var toolSettings = ToolSettings()
+    public var dockEdge: DockEdge = .bottom
+
+    public var canUndo: Bool = false
+    public var canRedo: Bool = false
+    public var currentRelativeZoom: CGFloat = 1.0
+    public var canvasRevision: Int = 0
+    public var thumbnailRevision: Int = 0
+
+    // Lasso selection UI
+    public var lassoSelectedCount: UInt32 = 0
+    public var lassoSelectionScreenRect: CGRect? = nil
+
+    // MARK: - Chrome Visibility & Popovers
+
+    public var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    public var activePopover: ActiveCanvasPopover = .none
+    public var focusMode: Bool = false
+    public var isChromeAutoFaded: Bool = false
+    public var whisperToastText: String? = nil
+
+    // Pencil Pro Squeeze radial/mini-palette
+    public var isSqueezePaletteVisible: Bool = false
+    public var squeezePaletteAnchor: CGPoint = .zero
+
+    // Exported PDF share URL
+    public var exportedPDFURL: URL? = nil
+
+    // Built-in 120Hz Benchmark Harness state
+    public var isBenchmarkRunning: Bool = false
+    public var benchmarkProgressText: String? = nil
+    public var latestBenchmarkReport: InkBenchmarkReport? = nil
+
+    private var whisperDismissTask: Task<Void, Never>?
+    private var pendingSaveTask: Task<Void, Never>?
+    private var hasPendingPageSave: Bool = false
+    private let benchmarkRunner = InkBenchmarkRunner()
+    private var didTriggerLaunchBenchmark: Bool = false
+
+    public var activePage: PageSummary? {
+        guard let nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else {
+            return nil
+        }
+        return nb.pages[activePageIndex]
+    }
+
+    public init(bridge: NotatorBridge = NotatorBridge()) {
+        self.bridge = bridge
+        self.renderer = MetalInkRenderer()
+        reloadLibrary()
+
+        // Open the most recent notebook on cold launch, or create a clean first note
+        if let first = notebooks.first {
+            openNotebook(id: first.id)
+        } else {
+            createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
+        }
+    }
+
+    func attachCanvasView(_ view: MetalInkCanvasUIView) {
+        self.canvasView = view
+    }
+
+    // MARK: - Library Operations
+
+    public func reloadLibrary() {
+        folders = bridge.listFolders()
+        tags = bridge.listTags()
+
+        let all = bridge.listNotebooks()
+        allNotebooksCount = all.count
+        pinnedNotebooksCount = all.filter(\.isPinned).count
+        let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
+        recentNotebooksCount = all.filter { $0.updatedAt >= weekAgo }.count
+
+        applyCurrentFilter()
+    }
+
+    public func applyCurrentFilter() {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchArg = query.isEmpty ? nil : query
+
+        switch activeFilter {
+        case .allNotes:
+            notebooks = bridge.listNotebooks(searchQuery: searchArg)
+        case .pinned:
+            notebooks = bridge.listNotebooks(pinnedOnly: true, searchQuery: searchArg)
+        case .recent:
+            let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
+            notebooks = bridge.listNotebooks(searchQuery: searchArg).filter { $0.updatedAt >= weekAgo }
+        case .folder(let folderId):
+            notebooks = bridge.listNotebooks(folderId: folderId, searchQuery: searchArg)
+        case .tag(let tagId):
+            notebooks = bridge.listNotebooks(tagId: tagId, searchQuery: searchArg)
+        }
+    }
+
+    @discardableResult
+    public func createNotebook(
+        title: String = "Untitled Note",
+        folderId: String? = nil,
+        surface: NotatorTokens.PaperSurface = .warmAlabaster,
+        template: NotatorTokens.PaperTemplate = .dotted
+    ) -> String? {
+        let targetFolder: String? = if let folderId {
+            folderId
+        } else if case .folder(let fid) = activeFilter {
+            fid
+        } else {
+            nil
+        }
+
+        guard let newId = bridge.createNotebook(
+            title: title,
+            folderId: targetFolder,
+            surface: surface,
+            template: template
+        ) else { return nil }
+
+        reloadLibrary()
+        openNotebook(id: newId)
+        return newId
+    }
+
+    public func openNotebook(id: String) {
+        flushPendingPageSave(force: true)
+        guard let detail = bridge.getNotebookDetail(id: id) else { return }
+        activeNotebook = detail
+        activePageIndex = 0
+        activePopover = .none
+        isSqueezePaletteVisible = false
+        lassoSelectedCount = 0
+        lassoSelectionScreenRect = nil
+
+        if let firstPage = detail.pages.first {
+            _ = bridge.openPage(id: firstPage.id)
+            syncBrush()
+            refreshUndoRedoState()
+            canvasRevision &+= 1
+        }
+    }
+
+    public func closeActiveNotebookToLibrary() {
+        flushPendingPageSave(force: true)
+        markThumbnailsDirty(pageId: activePage?.id)
+        activeNotebook = nil
+        activePopover = .none
+        isSqueezePaletteVisible = false
+        reloadLibrary()
+    }
+
+    public func renameNotebook(id: String, newTitle: String) {
+        let cleaned = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if bridge.renameNotebook(id: id, newTitle: cleaned) {
+            if activeNotebook?.id == id {
+                activeNotebook?.title = cleaned
+            }
+            reloadLibrary()
+        }
+    }
+
+    public func togglePinNotebook(id: String, currentlyPinned: Bool) {
+        if bridge.setNotebookPinned(id: id, pinned: !currentlyPinned) {
+            if activeNotebook?.id == id {
+                activeNotebook?.isPinned = !currentlyPinned
+            }
+            reloadLibrary()
+        }
+    }
+
+    public func moveNotebook(id: String, toFolderId folderId: String?) {
+        if bridge.moveNotebook(id: id, folderId: folderId) {
+            if activeNotebook?.id == id {
+                activeNotebook?.folderId = folderId
+            }
+            reloadLibrary()
+        }
+    }
+
+    public func duplicateNotebook(id: String) {
+        if bridge.duplicateNotebook(id: id) != nil {
+            reloadLibrary()
+        }
+    }
+
+    public func deleteNotebook(id: String) {
+        if bridge.deleteNotebook(id: id) {
+            if activeNotebook?.id == id {
+                activeNotebook = nil
+            }
+            reloadLibrary()
+        }
+    }
+
+    public func createFolder(name: String) {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if bridge.createFolder(name: cleaned) != nil {
+            reloadLibrary()
+        }
+    }
+
+    public func deleteFolder(id: String) {
+        if bridge.deleteFolder(id: id) {
+            if case .folder(let activeId) = activeFilter, activeId == id {
+                activeFilter = .allNotes
+            }
+            reloadLibrary()
+        }
+    }
+
+    public func createAndAttachTag(name: String, toNotebookId notebookId: String) {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard !cleaned.isEmpty else { return }
+        if let existing = tags.first(where: { $0.name.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+            _ = bridge.addTag(notebookId: notebookId, tagId: existing.id)
+        } else if let tagId = bridge.createTag(name: cleaned) {
+            _ = bridge.addTag(notebookId: notebookId, tagId: tagId)
+        }
+        reloadLibrary()
+        if activeNotebook?.id == notebookId {
+            activeNotebook = bridge.getNotebookDetail(id: notebookId)
+        }
+    }
+
+    public func toggleTag(_ tag: TagItem, onNotebook notebook: NotebookItem) {
+        let hasTag = notebook.tags.contains(where: { $0.id == tag.id })
+        if hasTag {
+            _ = bridge.removeTag(notebookId: notebook.id, tagId: tag.id)
+        } else {
+            _ = bridge.addTag(notebookId: notebook.id, tagId: tag.id)
+        }
+        reloadLibrary()
+    }
+
+    // MARK: - Page Management
+
+    public func selectPage(at index: Int) {
+        guard let nb = activeNotebook, nb.pages.indices.contains(index), index != activePageIndex else {
+            return
+        }
+        flushPendingPageSave(force: true)
+        activePageIndex = index
+        let page = nb.pages[index]
+        _ = bridge.openPage(id: page.id)
+        syncBrush()
+        refreshUndoRedoState()
+        lassoSelectedCount = 0
+        lassoSelectionScreenRect = nil
+        canvasRevision &+= 1
+    }
+
+    public func addPageToActiveNotebook() {
+        guard let nb = activeNotebook else { return }
+        let surface = activePage?.paperSurface ?? .warmAlabaster
+        let template = activePage?.template ?? .dotted
+        guard bridge.addPage(notebookId: nb.id, surface: surface, template: template) != nil else { return }
+        flushPendingPageSave(force: true)
+        if let refreshed = bridge.getNotebookDetail(id: nb.id) {
+            activeNotebook = refreshed
+            let nextIndex = max(0, refreshed.pages.count - 1)
+            activePageIndex = nextIndex
+            if refreshed.pages.indices.contains(nextIndex) {
+                _ = bridge.openPage(id: refreshed.pages[nextIndex].id)
+                syncBrush()
+                refreshUndoRedoState()
+                canvasRevision &+= 1
+            }
+        }
+        reloadLibrary()
+    }
+
+    public func updateActivePageAppearance(
+        surface: NotatorTokens.PaperSurface? = nil,
+        template: NotatorTokens.PaperTemplate? = nil
+    ) {
+        guard var nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else { return }
+        let current = nb.pages[activePageIndex]
+        let newSurface = surface ?? current.paperSurface
+        let newTemplate = template ?? current.template
+        guard bridge.setPageAppearance(id: current.id, surface: newSurface, template: newTemplate) else { return }
+
+        nb.pages[activePageIndex].paperSurface = newSurface
+        nb.pages[activePageIndex].template = newTemplate
+        activeNotebook = nb
+        syncBrush()
+        canvasView?.invalidateAllTiles()
+        markThumbnailsDirty(pageId: current.id)
+        reloadLibrary()
+    }
+
+    public func clearActivePage() {
+        let dirty = bridge.clearPage()
+        flushPendingPageSave(force: true)
+        canvasView?.invalidateDirtyRect(dirty)
+        markThumbnailsDirty(pageId: activePage?.id)
+        refreshUndoRedoState()
+    }
+
+    // MARK: - Tool Selection, Undo / Redo & Gestures
+
+    public func selectTool(_ tool: ToolKind) {
+        if toolSettings.activeTool == tool {
+            // Tap already-active tool -> toggle compact anchored popover (zero extra chrome rows)
+            if case .toolSettings(let openTool) = activePopover, openTool == tool {
+                activePopover = .none
+            } else if tool != .lasso {
+                activePopover = .toolSettings(tool)
+            }
+            return
+        }
+
+        if tool != .eraser && tool != .lasso {
+            toolSettings.previousDrawingTool = tool
+        }
+        if toolSettings.activeTool == .lasso {
+            bridge.lassoClear()
+            lassoSelectedCount = 0
+            lassoSelectionScreenRect = nil
+        }
+        toolSettings.activeTool = tool
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func toggleToolAndEraser() {
+        if toolSettings.activeTool == .eraser {
+            toolSettings.activeTool = toolSettings.previousDrawingTool
+        } else {
+            toolSettings.previousDrawingTool = toolSettings.activeTool
+            toolSettings.activeTool = .eraser
+        }
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func autoDeselectEraserIfNeeded() {
+        guard toolSettings.activeTool == .eraser && toolSettings.eraserAutoDeselect else { return }
+        toolSettings.activeTool = toolSettings.previousDrawingTool
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func selectQuickColorSlot(_ slot: Int) {
+        guard (0..<3).contains(slot) else { return }
+        let isAlreadySelected: Bool = if toolSettings.activeTool == .highlighter {
+            toolSettings.selectedHighlighterIndex == slot
+        } else {
+            toolSettings.selectedQuickColorSlot == slot
+        }
+        if isAlreadySelected && toolSettings.activeTool != .eraser {
+            if case .colorPalette(let openSlot) = activePopover, openSlot == slot {
+                activePopover = .none
+            } else {
+                activePopover = .colorPalette(slotIndex: slot)
+            }
+            return
+        }
+
+        toolSettings.selectedQuickColorSlot = slot
+        toolSettings.customInkRGBA8 = nil
+        if toolSettings.activeTool == .highlighter {
+            toolSettings.selectedHighlighterIndex = min(slot, NotatorTokens.highlighterSwatches.count - 1)
+        } else {
+            toolSettings.selectedInkSwatchIndex = toolSettings.quickInkIndices[slot]
+        }
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func selectQuickSizeSlot(_ slot: Int) {
+        guard (0..<3).contains(slot) else { return }
+        if toolSettings.selectedQuickSizeSlot == slot {
+            if case .sizeSlider(let openSlot) = activePopover, openSlot == slot {
+                activePopover = .none
+            } else {
+                activePopover = .sizeSlider(slotIndex: slot)
+            }
+            return
+        }
+        toolSettings.selectedQuickSizeSlot = slot
+        activePopover = .none
+        syncBrush()
+    }
+
+    public func syncBrush() {
+        let surface = activePage?.paperSurface ?? .warmAlabaster
+        bridge.setBrush(toolSettings.toCBrushConfig(for: surface))
+    }
+
+    public func performUndo(showWhisperIfHidden: Bool = false) {
+        guard bridge.canUndo() else { return }
+        let dirty = bridge.undo()
+        scheduleDebouncedPageSave()
+        canvasView?.invalidateDirtyRect(dirty)
+        refreshUndoRedoState()
+        if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
+            showWhisper("Undo")
+        }
+    }
+
+    public func performRedo(showWhisperIfHidden: Bool = false) {
+        guard bridge.canRedo() else { return }
+        let dirty = bridge.redo()
+        scheduleDebouncedPageSave()
+        canvasView?.invalidateDirtyRect(dirty)
+        refreshUndoRedoState()
+        if showWhisperIfHidden && (focusMode || isChromeAutoFaded) {
+            showWhisper("Redo")
+        }
+    }
+
+    public func deleteLassoSelection() {
+        let dirty = bridge.lassoDeleteSelected()
+        scheduleDebouncedPageSave()
+        lassoSelectedCount = 0
+        lassoSelectionScreenRect = nil
+        canvasView?.invalidateDirtyRect(dirty)
+        refreshUndoRedoState()
+    }
+
+    // MARK: - Debounced Main-Actor SQLite Persistence (Zero Between-Word Stalls)
+
+    /// Debounces SQLite WAL flash I/O by 350ms after pen lift; cancelled immediately when the next stroke starts.
+    public func scheduleDebouncedPageSave() {
+        hasPendingPageSave = true
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.hasPendingPageSave else { return }
+            self.hasPendingPageSave = false
+            _ = self.bridge.saveActivePage()
+        }
+    }
+
+    public func cancelPendingPageSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+    }
+
+    public func flushPendingPageSave(force: Bool = false) {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard force || hasPendingPageSave else { return }
+        hasPendingPageSave = false
+        _ = bridge.saveActivePage()
+    }
+
+    public func refreshUndoRedoState() {
+        let nextUndo = bridge.canUndo()
+        let nextRedo = bridge.canRedo()
+        if canUndo != nextUndo { canUndo = nextUndo }
+        if canRedo != nextRedo { canRedo = nextRedo }
+        markThumbnailsDirty(pageId: activePage?.id)
+    }
+
+    public func markThumbnailsDirty(pageId: String? = nil) {
+        thumbnailRevision &+= 1
+        if let pageId {
+            PageThumbnailCache.shared.invalidate(pageId: pageId)
+        } else {
+            PageThumbnailCache.shared.invalidateAll()
+        }
+    }
+
+    /// Fast no-op-guarded popover dismissal so 120Hz canvas touches never trigger redundant `@Observable` writes.
+    public func dismissPopoverIfNeeded() {
+        if isSqueezePaletteVisible {
+            isSqueezePaletteVisible = false
+        }
+        if activePopover != .none {
+            activePopover = .none
+        }
+    }
+
+    /// No-op-guarded auto-fade transition so mid-stroke moves never churn SwiftUI layout.
+    public func setChromeAutoFaded(_ faded: Bool) {
+        guard isChromeAutoFaded != faded else { return }
+        isChromeAutoFaded = faded
+    }
+
+    public func handleCanvasStrokeActivity(isDrawing: Bool, nearChrome: Bool) {
+        if isDrawing {
+            dismissPopoverIfNeeded()
+            if nearChrome && !isChromeAutoFaded {
+                isChromeAutoFaded = true
+            }
+        }
+    }
+
+    public func wakeChromeFromTap() {
+        if isSqueezePaletteVisible {
+            isSqueezePaletteVisible = false
+        }
+        if activePopover != .none {
+            activePopover = .none
+            return
+        }
+        if isChromeAutoFaded {
+            isChromeAutoFaded = false
+        } else if focusMode {
+            focusMode = false
+        }
+    }
+
+    public func toggleSqueezePalette(at viewLocation: CGPoint) {
+        if isSqueezePaletteVisible {
+            isSqueezePaletteVisible = false
+        } else {
+            squeezePaletteAnchor = viewLocation
+            activePopover = .none
+            isSqueezePaletteVisible = true
+        }
+    }
+
+    public func resetZoom() {
+        canvasView?.resetZoomToFitWidth()
+    }
+
+    // MARK: - 120Hz On-Device Ink Benchmark Harness
+
+    public func startBenchmark(iterations: Int = 5) {
+        guard !isBenchmarkRunning, let canvasView else { return }
+        isBenchmarkRunning = true
+        benchmarkProgressText = "Preparing 200-stroke page…"
+        benchmarkRunner.start(
+            store: self,
+            canvasView: canvasView,
+            iterations: iterations,
+            onProgress: { [weak self] _, _, status in
+                self?.benchmarkProgressText = status
+            },
+            onComplete: { [weak self] report in
+                self?.isBenchmarkRunning = false
+                self?.benchmarkProgressText = nil
+                self?.latestBenchmarkReport = report
+            }
+        )
+    }
+
+    public func cancelBenchmark() {
+        benchmarkRunner.cancel()
+        isBenchmarkRunning = false
+        benchmarkProgressText = nil
+    }
+
+    func triggerLaunchBenchmarkIfRequested() {
+        guard !didTriggerLaunchBenchmark, InkBenchmarkRunner.isLaunchBenchmarkRequested else { return }
+        didTriggerLaunchBenchmark = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            self?.startBenchmark(iterations: InkBenchmarkRunner.launchIterations)
+        }
+    }
+
+    // MARK: - Vector PDF Export
+
+    public func exportNotebookPDF(notebookId: String? = nil) -> URL? {
+        let targetId = notebookId ?? activeNotebook?.id
+        guard let targetId, let detail = bridge.getNotebookDetail(id: targetId) else { return nil }
+        flushPendingPageSave(force: true)
+
+        var exportPages: [ExportPageData] = []
+        exportPages.reserveCapacity(detail.pages.count)
+        for page in detail.pages {
+            if let data = bridge.exportPageStrokes(pageId: page.id) {
+                exportPages.append(data)
+            }
+        }
+
+        do {
+            let url = try VectorPDFExporter.exportNotebook(title: detail.title, pages: exportPages)
+            exportedPDFURL = url
+            return url
+        } catch {
+            Self.logger.error("PDF export failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    public func showWhisper(_ text: String) {
+        whisperDismissTask?.cancel()
+        whisperToastText = text
+        whisperDismissTask = Task {
+            try? await Task.sleep(for: .milliseconds(900))
+            if !Task.isCancelled {
+                self.whisperToastText = nil
+            }
+        }
+    }
+}

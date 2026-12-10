@@ -1,0 +1,231 @@
+import SwiftUI
+
+/// Single minimal 48pt floating top pill row (Left: Sidebar + inline-renamable serif title;
+/// Right: Undo / Redo / Page Counter / Custom Anchored Overflow Menu).
+/// Uses zero-blur high-opacity warm Claude surfaces to eliminate 120Hz WindowServer blur contention.
+struct FloatingTopBar: View {
+    @Bindable var store: NotatorStore
+    let availableWidth: CGFloat
+    var onToggleSidebar: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isEditingTitle: Bool = false
+    @State private var draftTitle: String = ""
+    @FocusState private var titleFieldFocused: Bool
+
+    private var isCompactWidth: Bool { availableWidth < 520 }
+
+    private var isOverflowHighlightActive: Bool {
+        store.activePopover == .overflowMenu || store.activePopover == .pageInfo(fromOverflow: true)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            leftCapsule
+            Spacer(minLength: 8)
+            rightCapsule
+        }
+        .padding(.horizontal, NotatorTokens.Layout.chromeInset)
+        .padding(.top, NotatorTokens.Layout.chromeInset)
+    }
+
+    // MARK: - Left Capsule (Sidebar + Editorial Serif Note Title)
+
+    private var leftCapsule: some View {
+        HStack(spacing: 4) {
+            Button(action: onToggleSidebar) {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .accessibilityLabel("Toggle Library Sidebar")
+
+            dividerHairline
+
+            if isEditingTitle {
+                TextField("Note title", text: $draftTitle)
+                    .font(NotatorTokens.Typography.noteTitlePill)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                    .focused($titleFieldFocused)
+                    .submitLabel(.done)
+                    .frame(minWidth: 150, maxWidth: isCompactWidth ? 180 : 320)
+                    .padding(.horizontal, 10)
+                    .onSubmit { commitInlineRename() }
+                    .onChange(of: titleFieldFocused) { _, focused in
+                        if !focused && isEditingTitle {
+                            commitInlineRename()
+                        }
+                    }
+            } else {
+                Button {
+                    draftTitle = store.activeNotebook?.title ?? ""
+                    isEditingTitle = true
+                    titleFieldFocused = true
+                } label: {
+                    CappedWidthLayout(maxWidth: isCompactWidth ? 168 : 340) {
+                        Text(store.activeNotebook?.title ?? "Untitled Note")
+                            .font(NotatorTokens.Typography.noteTitlePill)
+                            .foregroundStyle(NotatorTokens.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: NotatorTokens.Layout.topPillHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle(scale: 0.98))
+                .accessibilityLabel("Note Title, tap to rename")
+            }
+        }
+        .padding(.trailing, 6)
+        .frame(height: NotatorTokens.Layout.topPillHeight)
+        .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+    }
+
+    // MARK: - Right Capsule (Undo / Redo | Page Counter | Custom Anchored Overflow Menu)
+
+    private var rightCapsule: some View {
+        HStack(spacing: 0) {
+            // Undo (long-press = Redo when in compact Slide Over width)
+            Button {
+                store.performUndo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(store.canUndo ? NotatorTokens.inkPrimary : NotatorTokens.inkMuted.opacity(0.35))
+                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .disabled(!store.canUndo)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+                    if isCompactWidth && store.canRedo {
+                        store.performRedo()
+                    }
+                }
+            )
+            .accessibilityLabel("Undo")
+
+            if !isCompactWidth {
+                Button {
+                    store.performRedo()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(store.canRedo ? NotatorTokens.inkPrimary : NotatorTokens.inkMuted.opacity(0.35))
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .disabled(!store.canRedo)
+                .accessibilityLabel("Redo")
+
+                dividerHairline
+
+                // Page Indicator Pill (`3 / 12`) -> opens anchored Page Settings popover
+                let isPageOpen = store.activePopover == .pageSettings
+                Button {
+                    let closing = isPageOpen
+                    withAnimation(
+                        closing
+                            ? NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)
+                            : NotatorTokens.Motion.popoverIn(reduceMotion: reduceMotion)
+                    ) {
+                        store.activePopover = closing ? .none : .pageSettings
+                    }
+                } label: {
+                    let count = max(store.activeNotebook?.pages.count ?? 1, 1)
+                    let current = min(store.activePageIndex + 1, count)
+                    Text("\(current) / \(count)")
+                        .font(NotatorTokens.Typography.numericReadout)
+                        .foregroundStyle(isPageOpen ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 64)
+                        .frame(height: 34)
+                        .background(
+                            Capsule()
+                                .fill(isPageOpen ? NotatorTokens.accentSubtle : .clear)
+                        )
+                        .padding(.horizontal, 4)
+                        .frame(height: NotatorTokens.Layout.topPillHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .popoverAnchor(.pagePill)
+                .accessibilityLabel("Pages and Paper Settings")
+            }
+
+            dividerHairline
+
+            // Custom Anchored Overflow Menu Trigger (`•••`)
+            Button {
+                let closing = isOverflowHighlightActive
+                withAnimation(
+                    closing
+                        ? NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)
+                        : NotatorTokens.Motion.popoverIn(reduceMotion: reduceMotion)
+                ) {
+                    store.activePopover = closing ? .none : .overflowMenu
+                }
+            } label: {
+                ZStack {
+                    if isOverflowHighlightActive {
+                        Circle()
+                            .fill(NotatorTokens.accentSubtle)
+                            .frame(width: 36, height: 36)
+                    }
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isOverflowHighlightActive ? NotatorTokens.accentPrimary : NotatorTokens.inkPrimary)
+                }
+                .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .popoverAnchor(.overflowMenu)
+            .accessibilityLabel("More Options")
+            .accessibilityAddTraits(isOverflowHighlightActive ? .isSelected : [])
+        }
+        .padding(.horizontal, 4)
+        .frame(height: NotatorTokens.Layout.topPillHeight)
+        .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+    }
+
+    private var dividerHairline: some View {
+        Rectangle()
+            .fill(NotatorTokens.borderSubtle)
+            .frame(width: 1, height: 20)
+    }
+
+    private func commitInlineRename() {
+        isEditingTitle = false
+        titleFieldFocused = false
+        if let id = store.activeNotebook?.id {
+            store.renameNotebook(id: id, newTitle: draftTitle)
+        }
+    }
+}
+
+/// Proposes at most `maxWidth` to its child while hugging the child's intrinsic width when shorter.
+private struct CappedWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let cappedWidth = min(proposal.width ?? maxWidth, maxWidth)
+        return child.sizeThatFits(ProposedViewSize(width: cappedWidth, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}

@@ -1,0 +1,20 @@
+import SwiftUI
+
+@main
+public struct NotatorApplication: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var store = NotatorStore()
+
+    public init() {}
+
+    public var body: some Scene {
+        WindowGroup {
+            RootWorkspaceView(store: store)
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase != .active {
+                        store.flushPendingPageSave(force: true)
+                    }
+                }
+        }
+    }
+}

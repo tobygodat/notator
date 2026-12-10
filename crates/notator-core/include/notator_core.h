@@ -1,0 +1,353 @@
+#ifndef NOTATOR_CORE_H
+#define NOTATOR_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * Notator Core C ABI (libnotator_core.a)
+ *
+ * Linker flags: -lnotator_core -lsqlite3
+ *
+ * Threading:
+ *   NotatorEngine is NOT internally synchronized; call all functions for a
+ *   given engine instance from one serialized actor/thread (e.g. @MainActor).
+ *
+ * Memory Ownership:
+ *   - Strings returned as `char *` are heap-allocated by Rust; free them with
+ *     `notator_string_free`.
+ *   - Vertex/point pointers returned as `const NotatorInkVertex *` or
+ *     `const NotatorPoint2D *` borrow internal engine scratch buffers and stay
+ *     valid until the next call on the same engine.
+ *   - Geometry is always a flat triangle list (every 3 vertices = 1 triangle,
+ *     matching MTLPrimitiveType.triangle) for zero degenerate-strip artifacts
+ *     and direct multi-stroke batching.
+ * ============================================================================ */
+
+typedef struct NotatorEngine NotatorEngine;
+
+typedef enum NotatorToolKind {
+    NOTATOR_TOOL_FOUNTAIN_PEN     = 0,
+    NOTATOR_TOOL_BALLPOINT        = 1,
+    NOTATOR_TOOL_MONOLINE         = 2,
+    NOTATOR_TOOL_PENCIL           = 3,
+    NOTATOR_TOOL_HIGHLIGHTER      = 4,
+    NOTATOR_TOOL_ERASER_STROKE    = 5,
+    NOTATOR_TOOL_ERASER_PRECISION = 6,
+    NOTATOR_TOOL_LASSO            = 7
+} NotatorToolKind;
+
+typedef enum NotatorPaperSurface {
+    NOTATOR_SURFACE_WARM_ALABASTER = 0,
+    NOTATOR_SURFACE_PURE_PAPER     = 1,
+    NOTATOR_SURFACE_SEPIA          = 2,
+    NOTATOR_SURFACE_WARM_CHARCOAL  = 3
+} NotatorPaperSurface;
+
+typedef enum NotatorPaperTemplate {
+    NOTATOR_TEMPLATE_BLANK          = 0,
+    NOTATOR_TEMPLATE_DOTTED_5MM     = 1,
+    NOTATOR_TEMPLATE_RULED_NARROW   = 2,
+    NOTATOR_TEMPLATE_RULED_STANDARD = 3,
+    NOTATOR_TEMPLATE_GRID_5MM       = 4,
+    NOTATOR_TEMPLATE_CORNELL        = 5
+} NotatorPaperTemplate;
+
+typedef enum NotatorShapeKind {
+    NOTATOR_SHAPE_NONE      = 0,
+    NOTATOR_SHAPE_LINE      = 1,
+    NOTATOR_SHAPE_ARROW     = 2,
+    NOTATOR_SHAPE_CIRCLE    = 3,
+    NOTATOR_SHAPE_ELLIPSE   = 4,
+    NOTATOR_SHAPE_RECTANGLE = 5,
+    NOTATOR_SHAPE_TRIANGLE  = 6
+} NotatorShapeKind;
+
+typedef enum NotatorRenderPass {
+    NOTATOR_PASS_HIGHLIGHTER = 0,
+    NOTATOR_PASS_INK         = 1,
+    NOTATOR_PASS_ALL         = 2
+} NotatorRenderPass;
+
+typedef struct NotatorPoint2D {
+    float x;
+    float y;
+} NotatorPoint2D;
+
+/* Empty/invalid rect sentinel has max_x < min_x || max_y < min_y. */
+typedef struct NotatorRect {
+    float min_x;
+    float min_y;
+    float max_x;
+    float max_y;
+} NotatorRect;
+
+typedef struct NotatorInputSample {
+    float    x;
+    float    y;
+    double   timestamp;      /* seconds (e.g. UITouch.timestamp) */
+    float    force;          /* normalized pressure [0.0, 1.0+]; 0.5 default if unavailable */
+    float    altitude;       /* radians [0, pi/2]; pi/2 = vertical, 0 = flat */
+    float    azimuth_x;      /* unit vector x in canvas space */
+    float    azimuth_y;      /* unit vector y in canvas space */
+    float    roll_angle;     /* Pencil Pro barrel roll in radians [0, 2*pi); 0 if unavailable */
+    uint64_t estimation_id;  /* UITouch.estimationUpdateIndex (0 if none) */
+    uint8_t  is_predicted;   /* 1 if predicted touch, 0 if real/coalesced */
+    uint8_t  _pad[7];        /* reserved padding; set to 0 */
+} NotatorInputSample;
+
+/* Flat GPU-ready vertex for MTLPrimitiveType.triangle (40 bytes, 4-byte aligned).
+ * Ribbon segments emit 2 triangles (6 verts) across v in [-1, +1]; caps emit triangle fans
+ * with v = 0 at center and v = 1 on rim. `edge_dist` stores the rib core `half_width` in pt
+ * (AA feather = 0.75 pt), so fragment shaders evaluate exact signed distance as:
+ *   sd = edge_dist - abs(v) * (edge_dist + 0.75) */
+typedef struct NotatorInkVertex {
+    float x;         /* canvas x in points */
+    float y;         /* canvas y in points */
+    float u;         /* cumulative arc length in points */
+    float v;         /* signed cross-stroke coordinate [-1.0, +1.0] (0 at cap center, 1 on rim) */
+    float r;         /* red [0.0, 1.0] */
+    float g;         /* green [0.0, 1.0] */
+    float b;         /* blue [0.0, 1.0] */
+    float a;         /* alpha [0.0, 1.0] */
+    float edge_dist; /* core stroke half-width in points; shader evaluates sd = edge_dist - abs(v) * (edge_dist + 0.75) */
+    float grain;     /* pencil paper-tooth intensity [0.0, 1.0] */
+} NotatorInkVertex;
+
+typedef struct NotatorBrushConfig {
+    NotatorToolKind tool;
+    float           width_pt;
+    float           color_r;
+    float           color_g;
+    float           color_b;
+    float           color_a;
+    float           smoothing;                 /* [0.0, 1.0] One-Euro stabilization strength */
+    float           pressure_sensitivity;      /* [0.0, 1.0] */
+    float           tilt_sensitivity;          /* [0.0, 1.0] */
+    uint8_t         scribble_to_erase_enabled; /* 1 = enabled, 0 = disabled */
+    uint8_t         hold_to_snap_enabled;      /* 1 = enabled, 0 = disabled */
+    uint8_t         eraser_highlighter_only;   /* 1 = eraser affects only highlighter strokes */
+    uint8_t         _pad;                      /* reserved padding; set to 0 */
+} NotatorBrushConfig;
+
+typedef struct NotatorStrokeUpdateResult {
+    NotatorRect      dirty_rect;            /* empty (max_x < min_x) if no visual change */
+    uint32_t         active_vertex_count;
+    uint32_t         predicted_vertex_count;
+    uint32_t         scribble_target_count;
+    NotatorShapeKind snapped_shape;
+    uint8_t          scribble_active;       /* 1 while scribble-to-erase targets are highlighted */
+    uint8_t          committed_changed;     /* 1 when committed tile cache must re-rasterize dirty_rect */
+    uint8_t          erased_by_scribble;    /* 1 on stroke_end when scribble atomically erased targets */
+    uint8_t          _pad;
+} NotatorStrokeUpdateResult;
+
+typedef struct NotatorEstimationUpdateResult {
+    NotatorRect dirty_rect;        /* empty (max_x < min_x) if no matching sample found */
+    uint8_t     committed_changed; /* 1 only if an already-committed stroke was patched */
+    uint8_t     active_changed;    /* 1 if the active in-progress stroke was patched */
+    uint8_t     _pad[6];
+} NotatorEstimationUpdateResult;
+
+/* ============================================================================
+ * Lifecycle & Error Handling
+ * ============================================================================ */
+
+/* Opens or creates a SQLite WAL database at `db_path` (or ":memory:"). Returns NULL on error. */
+NotatorEngine *notator_engine_new(const char *db_path);
+
+/* Flushes any unsaved active page and frees the engine. Safe to pass NULL. */
+void notator_engine_free(NotatorEngine *engine);
+
+/* Frees a UTF-8 C string returned by any `notator_*` function. Safe to pass NULL. */
+void notator_string_free(char *ptr);
+
+/* Returns the last error message as a newly allocated string (free with notator_string_free), or NULL. */
+char *notator_last_error(const NotatorEngine *engine);
+
+/* ============================================================================
+ * Library CRUD (Folders, Tags, Notebooks, Pages) — JSON Metadata
+ * ============================================================================ */
+
+/* Folder JSON: {"id":"...","name":"...","created_at":0,"updated_at":0,"notebook_count":0} */
+char *notator_folder_create(NotatorEngine *engine, const char *name);
+bool  notator_folder_rename(NotatorEngine *engine, const char *folder_id, const char *new_name);
+bool  notator_folder_delete(NotatorEngine *engine, const char *folder_id);
+char *notator_folders_list_json(NotatorEngine *engine);
+
+/* Tag JSON: {"id":"...","name":"...","notebook_count":0} */
+char *notator_tag_create(NotatorEngine *engine, const char *name);
+bool  notator_tag_delete(NotatorEngine *engine, const char *tag_id);
+char *notator_tags_list_json(NotatorEngine *engine);
+bool  notator_notebook_add_tag(NotatorEngine *engine, const char *notebook_id, const char *tag_id);
+bool  notator_notebook_remove_tag(NotatorEngine *engine, const char *notebook_id, const char *tag_id);
+
+/* NotebookSummary JSON:
+ * {"id":"...","title":"...","folder_id":null|"...", "is_pinned":false,
+ *  "created_at":0,"updated_at":0,"page_count":1,"first_page_id":"...",
+ *  "first_page_surface":0,"first_page_template":1,"tags":[{"id":"...","name":"..."}]} */
+char *notator_notebook_create(
+    NotatorEngine       *engine,
+    const char          *title,
+    const char          *folder_id_nullable,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind
+);
+
+/* Lists notebooks filtered by optional folder_id, tag_id, pinned_only, and case-insensitive search_query. */
+char *notator_notebook_list_json(
+    NotatorEngine *engine,
+    const char    *folder_id_nullable,
+    const char    *tag_id_nullable,
+    bool           pinned_only,
+    const char    *search_query_nullable
+);
+
+/* NotebookDetail JSON: NotebookSummary fields + "pages": [PageInfo, ...] */
+char *notator_notebook_get_json(NotatorEngine *engine, const char *notebook_id);
+bool  notator_notebook_rename(NotatorEngine *engine, const char *notebook_id, const char *new_title);
+bool  notator_notebook_set_pinned(NotatorEngine *engine, const char *notebook_id, bool pinned);
+bool  notator_notebook_move_folder(NotatorEngine *engine, const char *notebook_id, const char *folder_id_nullable);
+char *notator_notebook_duplicate(NotatorEngine *engine, const char *notebook_id);
+bool  notator_notebook_delete(NotatorEngine *engine, const char *notebook_id);
+
+/* PageInfo JSON:
+ * {"id":"...","notebook_id":"...","page_index":0,"surface":0,"template":1,
+ *  "width_pt":612.0,"height_pt":792.0,"updated_at":0} */
+char *notator_page_add(
+    NotatorEngine       *engine,
+    const char          *notebook_id,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind,
+    float                width_pt,
+    float                height_pt
+);
+bool  notator_page_delete(NotatorEngine *engine, const char *page_id);
+bool  notator_page_set_appearance(
+    NotatorEngine       *engine,
+    const char          *page_id,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind
+);
+bool  notator_page_open(NotatorEngine *engine, const char *page_id);
+bool  notator_page_save(NotatorEngine *engine);
+char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
+
+/* ============================================================================
+ * 240Hz Ink, Smoothing, Prediction, Estimation Patch & Gestures
+ * ============================================================================ */
+
+void notator_set_brush(NotatorEngine *engine, NotatorBrushConfig brush);
+
+NotatorStrokeUpdateResult notator_stroke_begin(NotatorEngine *engine, NotatorInputSample sample);
+
+NotatorStrokeUpdateResult notator_stroke_append(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
+
+/* Sets ephemeral predicted samples (pass count = 0 to clear). Never mutates committed stroke state. */
+NotatorStrokeUpdateResult notator_stroke_set_predicted(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
+
+/* Late Apple Pencil estimation patch by estimation_id; returns tight dirty rect of re-tessellated region. */
+NotatorRect notator_update_estimated_sample(NotatorEngine *engine, NotatorInputSample sample);
+
+/* Batched late Apple Pencil estimation patch: patches all matching samples in a single pass,
+ * re-tessellating the active stroke at most once. `committed_changed` is 1 ONLY when an
+ * already-committed stroke was patched (requiring TileCache invalidation); when only the
+ * active stroke changed, `active_changed` is 1 and `committed_changed` is 0. */
+NotatorEstimationUpdateResult notator_update_estimated_samples(
+    NotatorEngine            *engine,
+    const NotatorInputSample *samples,
+    size_t                    count
+);
+
+/* Hold-to-Snap: fits Line/Arrow/Circle/Ellipse/Rectangle/Triangle on active stroke (<0.2ms). */
+NotatorStrokeUpdateResult notator_stroke_hold_snap(NotatorEngine *engine);
+
+/* Ends active stroke/eraser/scribble/lasso gesture, commits atomic undo entry, updates spatial index. */
+NotatorStrokeUpdateResult notator_stroke_end(NotatorEngine *engine);
+
+/* Cancels in-progress stroke without committing; returns dirty rect to clear. */
+NotatorRect notator_stroke_cancel(NotatorEngine *engine);
+
+/* ============================================================================
+ * Zero-Copy Vertex Buffer Queries (Flat Triangle List)
+ * ============================================================================ */
+
+const NotatorInkVertex *notator_active_vertices(const NotatorEngine *engine, size_t *out_count);
+bool                    notator_active_is_highlighter(const NotatorEngine *engine);
+const NotatorInkVertex *notator_predicted_vertices(const NotatorEngine *engine, size_t *out_count);
+const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine *engine, size_t *out_count);
+
+/* Queries all committed strokes intersecting `rect` in z-order for the requested render pass. */
+const NotatorInkVertex *notator_query_rect_vertices(
+    NotatorEngine    *engine,
+    NotatorRect       rect,
+    NotatorRenderPass pass_kind,
+    size_t           *out_count
+);
+
+/* Returns vertices of the stroke currently hovered under (x, y) within `radius_pt` (for Stroke Eraser hover). */
+const NotatorInkVertex *notator_hover_hit_vertices(
+    NotatorEngine *engine,
+    float          x,
+    float          y,
+    float          radius_pt,
+    size_t        *out_count
+);
+
+/* Loads & tessellates any page's strokes for library thumbnail rendering without disturbing the active page. */
+const NotatorInkVertex *notator_page_thumbnail_vertices(
+    NotatorEngine    *engine,
+    const char       *page_id,
+    NotatorRenderPass pass_kind,
+    size_t           *out_count
+);
+
+/* ============================================================================
+ * Lasso Selection
+ * ============================================================================ */
+
+const NotatorPoint2D *notator_lasso_outline_points(const NotatorEngine *engine, size_t *out_count);
+uint32_t              notator_lasso_selected_count(const NotatorEngine *engine);
+NotatorRect           notator_lasso_selected_bounds(const NotatorEngine *engine);
+NotatorRect           notator_lasso_translate(NotatorEngine *engine, float dx, float dy);
+bool                  notator_lasso_commit_transform(NotatorEngine *engine);
+NotatorRect           notator_lasso_delete_selected(NotatorEngine *engine);
+void                  notator_lasso_clear(NotatorEngine *engine);
+
+/* ============================================================================
+ * Undo / Redo, Page Utilities & PDF Vector Export
+ * ============================================================================ */
+
+bool        notator_can_undo(const NotatorEngine *engine);
+bool        notator_can_redo(const NotatorEngine *engine);
+NotatorRect notator_undo(NotatorEngine *engine);
+NotatorRect notator_redo(NotatorEngine *engine);
+
+NotatorRect notator_page_clear(NotatorEngine *engine);
+uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
+uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
+
+/* Exports vector stroke paths for crisp PDF rendering (caller frees via notator_string_free).
+ * JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
+ *        "strokes":[{"tool":0,"r":0.1,"g":0.1,"b":0.1,"a":1.0,"width_pt":2.0,
+ *                    "is_highlighter":false,"points":[{"x":10.0,"y":20.0,"w":2.1},...]}]} */
+char *notator_page_export_strokes_json(NotatorEngine *engine, const char *page_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NOTATOR_CORE_H */

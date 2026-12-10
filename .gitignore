@@ -1,0 +1,37 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Swift / SwiftPM / xtool / Xcode
+.build/
+.swiftpm/
+.bsp/
+ios/.build/
+ios/build/
+ios/.swiftpm/
+ios/.bsp/
+xtool/
+.xtool-tmp/
+ios/.xtool-tmp/
+ios/Vendor/*.a
+ios/Vendor/**/*.a
+*.xcframework
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.ipa
+*.dSYM/
+*.metallib
+
+# Local databases and environment
+.env
+.env.local
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

@@ -1,0 +1,720 @@
+import CNotatorCore
+import CoreGraphics
+import Foundation
+import Metal
+import QuartzCore
+import UIKit
+import os
+import simd
+
+/// Demand-driven 3-layer Metal Ink Renderer streaming zero-copy `NotatorInkVertex` buffers
+/// straight from Rust `notator-core`:
+/// - Layer 1: Paper template + Committed 512x512 LRU Tile Cache (dirty-rect re-rasterized only on change)
+/// - Layer 2: Active in-progress stroke layer (highlighter composited behind ink)
+/// - Layer 3: Ephemeral predicted tail overlay (cleared every frame) + Scribble-to-Erase terracotta wash +
+///            140ms dissolve overlay + Lasso marquee + 120Hz hover cursor & stroke highlight
+@MainActor
+final class MetalInkRenderer {
+    private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "MetalInkRenderer")
+
+    private static let maxFramesInFlight = 3
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let shaders: InkShaderLibrary
+    let tileCache: TileCache
+
+    // Triple-buffered per-frame linear bump arena so every draw call in flight reads an
+    // immutable (MTLBuffer, offset) slice until GPU completion (zero intra/inter-frame races).
+    private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
+    private var frameRingIndex: Int = 0
+    private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
+
+    // Pre-allocated per-frame scratch buffers to keep the 120Hz render loop allocation-free.
+    private var visibleTilesScratch: [CachedTile] = []
+    private var lassoPointsScratch: [SIMD2<Float>] = []
+
+    // Dedicated 512x512 private scratch texture for non-compounding max-alpha highlighter tiles.
+    private let highlighterAccumTexture: MTLTexture
+
+    /// Lightweight per-frame telemetry returned to the optional on-device 120Hz benchmark harness.
+    struct RenderMetrics: Sendable {
+        var tileRasterCpuUs: Double = 0
+        var dirtyTileCount: Int = 0
+        var nextDrawableWaitUs: Double = 0
+        var encodeSubmitUs: Double = 0
+        var frameId: Int = 0
+    }
+
+    /// Optional GPU completion and presentation callbacks for the 120Hz benchmark harness (nil during normal drawing).
+    var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
+    var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
+
+    /// Per-frame linear bump allocator over a single shared MTLBuffer slot.
+    private struct FrameVertexArena {
+        var buffer: MTLBuffer?
+        var offset: Int = 0
+
+        mutating func write(
+            bytes: UnsafeRawPointer,
+            count: Int,
+            device: MTLDevice
+        ) -> (MTLBuffer, Int)? {
+            guard count > 0 else { return nil }
+            let alignedOffset = (offset + 15) & ~15
+            if let existing = buffer, alignedOffset + count <= existing.length {
+                existing.contents().advanced(by: alignedOffset).copyMemory(from: bytes, byteCount: count)
+                offset = alignedOffset + count
+                return (existing, alignedOffset)
+            }
+            // Grow into a new MTLBuffer; earlier draw calls in this command buffer remain
+            // backed by the previous MTLBuffer (retained by MTLRenderCommandEncoder until commit).
+            let currentLen = buffer?.length ?? 0
+            let nextLen = max(count, max(currentLen * 2, 256 * 1024))
+            guard let newBuf = device.makeBuffer(length: nextLen, options: .storageModeShared) else {
+                return nil
+            }
+            newBuf.contents().copyMemory(from: bytes, byteCount: count)
+            buffer = newBuf
+            offset = count
+            return (newBuf, 0)
+        }
+    }
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue()
+        else {
+            Self.logger.error("Metal device or command queue unavailable.")
+            return nil
+        }
+
+        let hlDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: TileCache.tilePixelSize,
+            height: TileCache.tilePixelSize,
+            mipmapped: false
+        )
+        hlDesc.usage = [.renderTarget, .shaderRead]
+        hlDesc.storageMode = .private
+
+        do {
+            let shaders = try InkShaderLibrary(device: device, pixelFormat: .bgra8Unorm)
+            guard let hlTex = device.makeTexture(descriptor: hlDesc) else {
+                Self.logger.error("Failed to allocate highlighter accumulation scratch texture.")
+                return nil
+            }
+            self.device = device
+            self.commandQueue = queue
+            self.shaders = shaders
+            self.tileCache = TileCache(device: device)
+            self.highlighterAccumTexture = hlTex
+            self.visibleTilesScratch.reserveCapacity(32)
+            self.lassoPointsScratch.reserveCapacity(128)
+        } catch {
+            Self.logger.error("Failed to compile Notator Metal shaders: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    struct FrameState {
+        var page: PageSummary
+        var camera: CanvasCamera
+        var viewSize: CGSize
+        var contentScale: CGFloat
+        var deskColor: SIMD4<Float>
+        var bridge: NotatorBridge
+        var dissolvingVertices: [DissolvingVertices]
+        var hoverState: PencilHoverState
+        var toolSettings: ToolSettings
+        var currentTime: CFTimeInterval
+        var targetPresentationInterval: CFTimeInterval = 1.0 / 120.0
+        var benchmarkFrameId: Int = -1
+    }
+
+    /// Renders a single frame into `metalLayer`. Invoked strictly on demand (0% idle GPU).
+    /// Acquires `inFlightSemaphore` BEFORE CPU tile queries & dirty tile rasterization, and
+    /// acquires `metalLayer.nextDrawable()` AFTER dirty tile rasterization so the drawable
+    /// is held for <1 ms during the final composite pass.
+    @discardableResult
+    func render(into metalLayer: CAMetalLayer, state: FrameState) -> RenderMetrics {
+        var metrics = RenderMetrics(frameId: state.benchmarkFrameId)
+        guard state.viewSize.width > 1, state.viewSize.height > 1 else { return metrics }
+
+        inFlightSemaphore.wait()
+        let ringSlot = frameRingIndex
+        frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
+        var arena = FrameVertexArena(buffer: frameArenas[ringSlot])
+        var committed = false
+        defer {
+            frameArenas[ringSlot] = arena.buffer
+            if !committed {
+                inFlightSemaphore.signal()
+            }
+        }
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return metrics }
+        commandBuffer.label = "Notator.Frame"
+
+        tileCache.beginFrame()
+
+        let pageBounds = CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(state.page.widthPoints),
+            height: CGFloat(state.page.heightPoints)
+        )
+        let visiblePage = state.camera.visiblePageRect(viewSize: state.viewSize)
+        let visibleClipped = visiblePage.intersection(pageBounds)
+
+        let (lodBucket, tileWorldPts) = TileCache.lodBucket(
+            for: state.camera.zoom,
+            screenScale: state.contentScale
+        )
+
+        let tileStart = CACurrentMediaTime()
+        visibleTilesScratch.removeAll(keepingCapacity: true)
+        var dirtyCount = 0
+        if !visibleClipped.isNull && !visibleClipped.isEmpty {
+            let minTX = max(0, Int(floor(visibleClipped.minX / tileWorldPts)))
+            let maxTX = Int(floor(max(visibleClipped.maxX - 0.001, 0) / tileWorldPts))
+            let minTY = max(0, Int(floor(visibleClipped.minY / tileWorldPts)))
+            let maxTY = Int(floor(max(visibleClipped.maxY - 0.001, 0) / tileWorldPts))
+
+            // 1. Update dirty tiles intersecting the visible viewport BEFORE acquiring nextDrawable()
+            for ty in minTY...maxTY {
+                for tx in minTX...maxTX {
+                    let tileRect = CGRect(
+                        x: CGFloat(tx) * tileWorldPts,
+                        y: CGFloat(ty) * tileWorldPts,
+                        width: tileWorldPts,
+                        height: tileWorldPts
+                    )
+                    let key = TileKey(
+                        pageId: state.page.id,
+                        tileX: tx,
+                        tileY: ty,
+                        lodBucket: lodBucket
+                    )
+                    guard let tile = tileCache.tile(for: key, pageRect: tileRect) else { continue }
+                    if tile.isDirty {
+                        rasterizeTile(
+                            tile,
+                            commandBuffer: commandBuffer,
+                            page: state.page,
+                            bridge: state.bridge,
+                            arena: &arena
+                        )
+                        tile.isDirty = false
+                        dirtyCount += 1
+                    }
+                    visibleTilesScratch.append(tile)
+                }
+            }
+        }
+        metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
+        metrics.dirtyTileCount = dirtyCount
+
+        // 2. Acquire drawable RIGHT BEFORE the final composite pass (<1 ms hold time)
+        let drawableWaitStart = CACurrentMediaTime()
+        guard let drawable = metalLayer.nextDrawable() else { return metrics }
+        let encodeStart = CACurrentMediaTime()
+        metrics.nextDrawableWaitUs = (encodeStart - drawableWaitStart) * 1_000_000.0
+
+        // 3. Main drawable composite pass
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawable.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(state.deskColor.x),
+            green: Double(state.deskColor.y),
+            blue: Double(state.deskColor.z),
+            alpha: 1.0
+        )
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+            return metrics
+        }
+        encoder.label = "Notator.CompositePass"
+
+        // Layer 1: Blit cached tiles clipped cleanly to paper page bounds
+        encoder.setRenderPipelineState(shaders.tileBlitPipeline)
+        encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+
+        let vw = Float(state.viewSize.width)
+        let vh = Float(state.viewSize.height)
+        let pageTL = state.camera.pageToScreen(pageBounds.origin)
+        let pageBR = state.camera.pageToScreen(CGPoint(x: pageBounds.maxX, y: pageBounds.maxY))
+        let scale = state.contentScale
+        let sx = max(0, Int(floor(pageTL.x * scale)))
+        let sy = max(0, Int(floor(pageTL.y * scale)))
+        let ex = min(drawable.texture.width, Int(ceil(pageBR.x * scale)))
+        let ey = min(drawable.texture.height, Int(ceil(pageBR.y * scale)))
+
+        if ex > sx && ey > sy {
+            encoder.setScissorRect(MTLScissorRect(x: sx, y: sy, width: ex - sx, height: ey - sy))
+            for tile in visibleTilesScratch {
+                let screenTL = state.camera.pageToScreen(tile.pageRect.origin)
+                let screenW = tile.pageRect.width * state.camera.zoom
+                let screenH = tile.pageRect.height * state.camera.zoom
+
+                let clipX = (Float(screenTL.x) / vw) * 2.0 - 1.0
+                let clipY = 1.0 - (Float(screenTL.y) / vh) * 2.0
+                let clipW = (Float(screenW) / vw) * 2.0
+                let clipH = (Float(screenH) / vh) * 2.0
+
+                var blitU = TileBlitUniforms(
+                    clipOrigin: SIMD2<Float>(clipX, clipY),
+                    clipSize: SIMD2<Float>(clipW, clipH),
+                    alpha: 1.0
+                )
+                encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+                encoder.setFragmentTexture(tile.texture, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        // Reset scissor to full viewport for live overlays
+        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height))
+
+        let viewProj = Self.makeViewportProjection(camera: state.camera, viewSize: state.viewSize)
+        let zoomF = Float(state.camera.zoom)
+
+        // Dissolving Scribble-to-Erase strokes (140ms ease-out after lift)
+        for group in state.dissolvingVertices where !group.vertices.isEmpty {
+            let p = group.progress(at: state.currentTime)
+            let eased = 1.0 - (1.0 - p) * (1.0 - p)
+            let opacity = max(0, 1.0 - eased)
+            group.vertices.withUnsafeBufferPointer { buf in
+                encodeVertices(
+                    buf,
+                    pipeline: shaders.inkPipeline,
+                    encoder: encoder,
+                    viewProj: viewProj,
+                    page: state.page,
+                    zoom: zoomF,
+                    opacityScale: opacity,
+                    overrideColor: SIMD4<Float>(
+                        NotatorTokens.scribbleWashRGBA.x,
+                        NotatorTokens.scribbleWashRGBA.y,
+                        NotatorTokens.scribbleWashRGBA.z,
+                        0.55 * opacity
+                    ),
+                    arena: &arena
+                )
+            }
+        }
+
+        // Layer 2: Active in-progress stroke
+        let activeIsHL = state.bridge.activeStrokeIsHighlighter()
+        let activePipeline = activeIsHL ? shaders.highlighterPipeline : shaders.inkPipeline
+        state.bridge.withActiveVertices { activeBuf in
+            guard !activeBuf.isEmpty else { return }
+            encodeVertices(
+                activeBuf,
+                pipeline: activePipeline,
+                encoder: encoder,
+                viewProj: viewProj,
+                page: state.page,
+                zoom: zoomF,
+                opacityScale: 1.0,
+                overrideColor: .zero,
+                arena: &arena
+            )
+        }
+
+        // Layer 3A: Ephemeral Predicted Tail Overlay (non-overlapping tail -> full 1.0 opacity, zero nib seam)
+        state.bridge.withPredictedVertices { predBuf in
+            guard !predBuf.isEmpty else { return }
+            encodeVertices(
+                predBuf,
+                pipeline: activePipeline,
+                encoder: encoder,
+                viewProj: viewProj,
+                page: state.page,
+                zoom: zoomF,
+                opacityScale: 1.0,
+                overrideColor: .zero,
+                arena: &arena
+            )
+        }
+
+        // Layer 3B: Scribble-to-Erase live terracotta highlight wash (#D97757 @ 35%)
+        state.bridge.withScribbleHighlightVertices { scribbleBuf in
+            guard !scribbleBuf.isEmpty else { return }
+            encodeVertices(
+                scribbleBuf,
+                pipeline: shaders.inkPipeline,
+                encoder: encoder,
+                viewProj: viewProj,
+                page: state.page,
+                zoom: zoomF,
+                opacityScale: 1.0,
+                overrideColor: NotatorTokens.scribbleWashRGBA,
+                arena: &arena
+            )
+        }
+
+        // Layer 3C: Stroke Eraser hover target highlight
+        if state.hoverState.isVisible &&
+            state.toolSettings.activeTool == .eraser &&
+            state.toolSettings.eraserMode == .stroke
+        {
+            let radiusPt = max(state.toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
+            state.bridge.withHoverHitVertices(
+                x: Float(state.hoverState.pagePosition.x),
+                y: Float(state.hoverState.pagePosition.y),
+                radiusPt: radiusPt
+            ) { hitBuf in
+                guard !hitBuf.isEmpty else { return }
+                encodeVertices(
+                    hitBuf,
+                    pipeline: shaders.inkPipeline,
+                    encoder: encoder,
+                    viewProj: viewProj,
+                    page: state.page,
+                    zoom: zoomF,
+                    opacityScale: 1.0,
+                    overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
+                    arena: &arena
+                )
+            }
+        }
+
+        // Layer 3D: Lasso outline / selected bounds marquee
+        encodeLassoOverlay(
+            encoder: encoder,
+            viewProj: viewProj,
+            bridge: state.bridge,
+            time: state.currentTime,
+            arena: &arena
+        )
+
+        // Layer 3E: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
+        if state.hoverState.isVisible {
+            encodeHoverCursor(encoder: encoder, state: state)
+        }
+
+        encoder.endEncoding()
+        let sem = inFlightSemaphore
+        let frameId = state.benchmarkFrameId
+        let gpuCallback = frameId >= 0 ? onFrameGPUCompleted : nil
+        commandBuffer.addCompletedHandler { cb in
+            sem.signal()
+            if let gpuCallback {
+                let start = cb.gpuStartTime
+                let end = cb.gpuEndTime
+                if end >= start && start > 0 {
+                    gpuCallback(frameId, (end - start) * 1000.0)
+                }
+            }
+        }
+        if frameId >= 0, let presentedCallback = onFramePresented {
+            drawable.addPresentedHandler { presented in
+                if presented.presentedTime > 0 {
+                    presentedCallback(frameId, presented.presentedTime)
+                }
+            }
+        }
+
+        committed = true
+        let minDuration = state.targetPresentationInterval
+        if minDuration > 0 {
+            commandBuffer.present(drawable, afterMinimumDuration: minDuration)
+        } else {
+            commandBuffer.present(drawable)
+        }
+        commandBuffer.commit()
+        metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
+        return metrics
+    }
+
+    // MARK: - Tile Rasterization (Paper + Non-Compounding Behind-Ink Highlighters + Ink)
+
+    private func rasterizeTile(
+        _ tile: CachedTile,
+        commandBuffer: MTLCommandBuffer,
+        page: PageSummary,
+        bridge: NotatorBridge,
+        arena: inout FrameVertexArena
+    ) {
+        let pixelsPerPoint = Float(TileCache.tilePixelSize) / Float(max(tile.pageRect.width, 1.0))
+        let tileProj = Self.makeTileProjection(tileRect: tile.pageRect)
+        let queryRect = NotatorRect.from(tile.pageRect.insetBy(dx: -4, dy: -4))
+
+        // 1. Accumulate highlighters into cleared 512x512 scratch texture with premultiplied max-blend
+        //    so overlapping highlighter strokes never self-darken before compositing onto paper.
+        var hasHighlighters = false
+        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_HIGHLIGHTER) { hlBuf in
+            guard hlBuf.count >= 3 else { return }
+            let hlRpd = MTLRenderPassDescriptor()
+            hlRpd.colorAttachments[0].texture = highlighterAccumTexture
+            hlRpd.colorAttachments[0].loadAction = .clear
+            hlRpd.colorAttachments[0].storeAction = .store
+            hlRpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+            guard let hlEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: hlRpd) else { return }
+            hlEncoder.label = "Notator.TileHighlighterAccum.\(tile.key.tileX)_\(tile.key.tileY)"
+            encodeVertices(
+                hlBuf,
+                pipeline: shaders.highlighterAccumPipeline,
+                encoder: hlEncoder,
+                viewProj: tileProj,
+                page: page,
+                zoom: pixelsPerPoint,
+                opacityScale: 1.0,
+                overrideColor: .zero,
+                arena: &arena
+            )
+            hlEncoder.endEncoding()
+            hasHighlighters = true
+        }
+
+        // 2. Main tile render pass: Paper -> Accumulated Highlighter (behind ink) -> Pen & Pencil
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tile.texture
+        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].storeAction = .store
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        encoder.label = "Notator.TileRaster.\(tile.key.tileX)_\(tile.key.tileY)"
+
+        // 2a. Procedural vector paper template
+        encoder.setRenderPipelineState(shaders.paperPipeline)
+        var paperU = PaperUniforms(
+            fillColor: page.paperSurface.fillRGBA,
+            ruleColor: page.paperSurface.ruleRGBA,
+            marginColor: page.paperSurface.marginRGBA,
+            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
+            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
+            pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+            spacing: page.template.spacingPoints,
+            templateKind: UInt32(page.template.rawValue),
+            pixelsPerPoint: pixelsPerPoint
+        )
+        encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        // 2b. Composite accumulated highlighters ONCE onto paper (behind ink, zero self-darkening)
+        if hasHighlighters {
+            encoder.setRenderPipelineState(shaders.premulBlitPipeline)
+            encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+            var blitU = TileBlitUniforms(
+                clipOrigin: SIMD2<Float>(-1.0, 1.0),
+                clipSize: SIMD2<Float>(2.0, 2.0),
+                alpha: 1.0
+            )
+            encoder.setVertexBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&blitU, length: MemoryLayout<TileBlitUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(highlighterAccumTexture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+
+        // 2c. Pen & Graphite Pencil ON TOP of highlighters
+        bridge.withRectVertices(rect: queryRect, pass: NOTATOR_PASS_INK) { inkBuf in
+            guard !inkBuf.isEmpty else { return }
+            encodeVertices(
+                inkBuf,
+                pipeline: shaders.inkPipeline,
+                encoder: encoder,
+                viewProj: tileProj,
+                page: page,
+                zoom: pixelsPerPoint,
+                opacityScale: 1.0,
+                overrideColor: .zero,
+                arena: &arena
+            )
+        }
+
+        encoder.endEncoding()
+    }
+
+    private func encodeVertices(
+        _ buffer: UnsafeBufferPointer<NotatorInkVertex>,
+        pipeline: MTLRenderPipelineState,
+        encoder: MTLRenderCommandEncoder,
+        viewProj: simd_float4x4,
+        page: PageSummary,
+        zoom: Float,
+        opacityScale: Float,
+        overrideColor: SIMD4<Float>,
+        arena: inout FrameVertexArena
+    ) {
+        guard let base = buffer.baseAddress, buffer.count >= 3 else { return }
+        let byteCount = buffer.count * MemoryLayout<NotatorInkVertex>.stride
+        guard let (vb, offset) = arena.write(bytes: base, count: byteCount, device: device) else { return }
+
+        encoder.setRenderPipelineState(pipeline)
+
+        var uniforms = InkPassUniforms(
+            viewProj: viewProj,
+            paperSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+            zoomScale: zoom,
+            opacityScale: opacityScale,
+            overrideColor: overrideColor,
+            paperIsDark: page.paperSurface.isDark ? 1 : 0
+        )
+        encoder.setVertexBuffer(vb, offset: offset, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffer.count)
+    }
+
+    private func encodeLassoOverlay(
+        encoder: MTLRenderCommandEncoder,
+        viewProj: simd_float4x4,
+        bridge: NotatorBridge,
+        time: CFTimeInterval,
+        arena: inout FrameVertexArena
+    ) {
+        lassoPointsScratch.removeAll(keepingCapacity: true)
+        bridge.withLassoOutlinePoints { buf in
+            for pt in buf {
+                lassoPointsScratch.append(SIMD2<Float>(pt.x, pt.y))
+            }
+        }
+        if lassoPointsScratch.isEmpty, bridge.lassoSelectedCount() > 0 {
+            let bounds = bridge.lassoSelectedBounds()
+            if !bounds.isEmpty {
+                let r = bounds.cgRect.insetBy(dx: -6, dy: -6)
+                let minX = Float(r.minX), maxX = Float(r.maxX)
+                let minY = Float(r.minY), maxY = Float(r.maxY)
+                lassoPointsScratch.append(SIMD2(minX, minY))
+                lassoPointsScratch.append(SIMD2(maxX, minY))
+                lassoPointsScratch.append(SIMD2(maxX, maxY))
+                lassoPointsScratch.append(SIMD2(minX, maxY))
+                lassoPointsScratch.append(SIMD2(minX, minY))
+            }
+        }
+        guard lassoPointsScratch.count >= 2 else { return }
+        let byteCount = lassoPointsScratch.count * MemoryLayout<SIMD2<Float>>.stride
+        var slice: (MTLBuffer, Int)?
+        lassoPointsScratch.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                slice = arena.write(bytes: base, count: byteCount, device: device)
+            }
+        }
+        guard let (pb, offset) = slice else { return }
+
+        encoder.setRenderPipelineState(shaders.lassoLinePipeline)
+        var uniforms = LassoUniforms(
+            viewProj: viewProj,
+            color: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.90),
+            phase: Float(time * 8.0)
+        )
+        encoder.setVertexBuffer(pb, offset: offset, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LassoUniforms>.stride, index: 1)
+        encoder.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: lassoPointsScratch.count)
+    }
+
+    private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState) {
+        let hover = state.hoverState
+        let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 3.0)
+        let tiltFactor = max(0.28, sin(hover.altitude))
+
+        let rx: Float
+        let ry: Float
+        let isEraser: UInt32
+        let ringColor: SIMD4<Float>
+        let fillColor: SIMD4<Float>
+
+        switch state.toolSettings.activeTool {
+        case .eraser:
+            rx = Float(max(baseRadius, 8.0))
+            ry = rx
+            isEraser = 1
+            ringColor = state.page.paperSurface.isDark
+                ? SIMD4<Float>(0.95, 0.94, 0.91, 0.85)
+                : SIMD4<Float>(0.25, 0.24, 0.22, 0.80)
+            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.22 : 0.06)
+        case .highlighter:
+            rx = Float(baseRadius * 1.15)
+            ry = Float(max(baseRadius * 0.32, 2.5))
+            isEraser = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.9)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.28)
+        case .pen where state.toolSettings.penTip == .fountain:
+            rx = Float(max(baseRadius * 1.25, 3.5))
+            ry = Float(max(baseRadius * 0.45 * tiltFactor, 2.0))
+            isEraser = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.88)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.18)
+        case .pencil:
+            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.4) : 1.0
+            rx = Float(max(baseRadius * shadingStretch, 3.0))
+            ry = Float(max(baseRadius, 3.0))
+            isEraser = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.14)
+        default:
+            rx = Float(baseRadius)
+            ry = Float(baseRadius)
+            isEraser = 0
+            let c = state.toolSettings.resolvedStrokeSIMD(for: state.page.paperSurface)
+            ringColor = SIMD4<Float>(c.x, c.y, c.z, 0.85)
+            fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.16)
+        }
+
+        encoder.setRenderPipelineState(shaders.hoverCursorPipeline)
+        var uniforms = HoverCursorUniforms(
+            viewportSize: SIMD2<Float>(Float(state.viewSize.width), Float(state.viewSize.height)),
+            centerScreen: SIMD2<Float>(Float(hover.viewPosition.x), Float(hover.viewPosition.y)),
+            radiiScreen: SIMD2<Float>(rx, ry),
+            rotationRad: Float(hover.azimuth + hover.rollAngle),
+            isEraser: isEraser,
+            zOffset: Float(hover.zOffset),
+            ringColor: ringColor,
+            fillColor: fillColor
+        )
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HoverCursorUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    // MARK: - Orthographic Projections (Top-Left Page Origin -> Metal NDC)
+
+    private static func makeViewportProjection(camera: CanvasCamera, viewSize: CGSize) -> simd_float4x4 {
+        let w = Float(max(viewSize.width, 1))
+        let h = Float(max(viewSize.height, 1))
+        let z = Float(camera.zoom)
+        let ox = Float(camera.offset.x)
+        let oy = Float(camera.offset.y)
+
+        let sx = (2.0 * z) / w
+        let sy = (-2.0 * z) / h
+        let tx = (2.0 * ox) / w - 1.0
+        let ty = 1.0 - (2.0 * oy) / h
+
+        return simd_float4x4(columns: (
+            SIMD4<Float>(sx, 0, 0, 0),
+            SIMD4<Float>(0, sy, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(tx, ty, 0, 1)
+        ))
+    }
+
+    private static func makeTileProjection(tileRect: CGRect) -> simd_float4x4 {
+        let w = Float(max(tileRect.width, 1))
+        let h = Float(max(tileRect.height, 1))
+        let ox = Float(tileRect.minX)
+        let oy = Float(tileRect.minY)
+
+        let sx = 2.0 / w
+        let sy = -2.0 / h
+        let tx = -1.0 - ox * sx
+        let ty = 1.0 - oy * sy
+
+        return simd_float4x4(columns: (
+            SIMD4<Float>(sx, 0, 0, 0),
+            SIMD4<Float>(0, sy, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(tx, ty, 0, 1)
+        ))
+    }
+}

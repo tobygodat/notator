@@ -1,0 +1,701 @@
+import CNotatorCore
+import Foundation
+import Metal
+import os
+import simd
+
+/// Uniforms shared by the ink, pencil, highlighter, and scribble-wash passes.
+struct InkPassUniforms {
+    var viewProj: simd_float4x4
+    var paperSize: SIMD2<Float>
+    var zoomScale: Float
+    var opacityScale: Float
+    var overrideColor: SIMD4<Float>    // If overrideColor.a > 0, tints vertices (e.g. terracotta Scribble wash)
+    var paperIsDark: UInt32
+    var _pad0: UInt32 = 0
+    var _pad1: SIMD2<Float> = .zero
+}
+
+/// Uniforms for procedural vector paper template rendering (zero-texture crispness at any zoom).
+struct PaperUniforms {
+    var fillColor: SIMD4<Float>
+    var ruleColor: SIMD4<Float>
+    var marginColor: SIMD4<Float>
+    var tileOriginPage: SIMD2<Float>
+    var tileSizePage: SIMD2<Float>
+    var pageSize: SIMD2<Float>
+    var spacing: Float
+    var templateKind: UInt32
+    var pixelsPerPoint: Float
+    var _pad: Float = 0
+}
+
+/// Uniforms for tile compositing blit.
+struct TileBlitUniforms {
+    var clipOrigin: SIMD2<Float>
+    var clipSize: SIMD2<Float>
+    var alpha: Float
+    var _pad0: Float = 0
+    var _pad1: SIMD2<Float> = .zero
+}
+
+/// Uniforms for lasso dashed outline / selection bounding box overlay.
+struct LassoUniforms {
+    var viewProj: simd_float4x4
+    var color: SIMD4<Float>
+    var phase: Float
+    var _pad0: Float = 0
+    var _pad1: SIMD2<Float> = .zero
+}
+
+/// Uniforms for 120Hz Apple Pencil hover cursor / tilted nib ellipse / eraser dashed ring.
+struct HoverCursorUniforms {
+    var viewportSize: SIMD2<Float>
+    var centerScreen: SIMD2<Float>
+    var radiiScreen: SIMD2<Float>
+    var rotationRad: Float
+    var isEraser: UInt32
+    var zOffset: Float
+    var _pad0: Float = 0
+    var _pad1: SIMD2<Float> = .zero
+    var ringColor: SIMD4<Float>
+    var fillColor: SIMD4<Float>
+}
+
+/// Runtime-compiled Metal shader pipelines with `MTLBinaryArchive` disk caching.
+/// Uses the exact 40-byte `NotatorInkVertex` stride from `notator_core.h` for zero-copy streaming.
+@MainActor
+final class InkShaderLibrary {
+    private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "MetalShaders")
+
+    let device: MTLDevice
+    let paperPipeline: MTLRenderPipelineState
+    let inkPipeline: MTLRenderPipelineState
+    let highlighterPipeline: MTLRenderPipelineState
+    let highlighterAccumPipeline: MTLRenderPipelineState
+    let tileBlitPipeline: MTLRenderPipelineState
+    let premulBlitPipeline: MTLRenderPipelineState
+    let lassoLinePipeline: MTLRenderPipelineState
+    let hoverCursorPipeline: MTLRenderPipelineState
+    let tileSampler: MTLSamplerState
+
+    init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+        self.device = device
+
+        let options = MTLCompileOptions()
+        if #available(iOS 18.0, *) {
+            options.mathMode = .fast
+        } else {
+            options.fastMathEnabled = true
+        }
+        let library = try device.makeLibrary(source: Self.mslSource, options: options)
+
+        #if !targetEnvironment(simulator)
+        let archiveURL = Self.binaryArchiveCacheURL()
+        let archive = Self.openOrCreateBinaryArchive(device: device, url: archiveURL)
+        let archives: [MTLBinaryArchive] = archive.map { [$0] } ?? []
+        #else
+        // MTLSimDriver has no target architecture and calls abort() inside MTLBinaryArchive.serialize(to:).
+        let archives: [MTLBinaryArchive] = []
+        #endif
+
+        let inkVertexDescriptor = Self.makeNotatorInkVertexDescriptor()
+
+        // 1. Procedural Paper Template pipeline
+        let paperDesc = MTLRenderPipelineDescriptor()
+        paperDesc.label = "Notator.PaperTemplate"
+        paperDesc.vertexFunction = library.makeFunction(name: "fullscreen_quad_vert")
+        paperDesc.fragmentFunction = library.makeFunction(name: "paper_template_frag")
+        paperDesc.colorAttachments[0].pixelFormat = pixelFormat
+        paperDesc.binaryArchives = archives
+        self.paperPipeline = try device.makeRenderPipelineState(descriptor: paperDesc)
+
+        // 2. Analytic SDF Ink + Graphite Pencil + Scribble Wash pipeline
+        let inkDesc = MTLRenderPipelineDescriptor()
+        inkDesc.label = "Notator.InkSDF"
+        inkDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        inkDesc.fragmentFunction = library.makeFunction(name: "ink_stroke_frag")
+        inkDesc.vertexDescriptor = inkVertexDescriptor
+        inkDesc.colorAttachments[0].pixelFormat = pixelFormat
+        inkDesc.colorAttachments[0].isBlendingEnabled = true
+        inkDesc.colorAttachments[0].rgbBlendOperation = .add
+        inkDesc.colorAttachments[0].alphaBlendOperation = .add
+        inkDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        inkDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        inkDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        inkDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        inkDesc.binaryArchives = archives
+        self.inkPipeline = try device.makeRenderPipelineState(descriptor: inkDesc)
+
+        // 3a. Live active highlighter preview pipeline (straight alpha onto main drawable)
+        let hlDesc = MTLRenderPipelineDescriptor()
+        hlDesc.label = "Notator.Highlighter"
+        hlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        hlDesc.fragmentFunction = library.makeFunction(name: "highlighter_frag")
+        hlDesc.vertexDescriptor = inkVertexDescriptor
+        hlDesc.colorAttachments[0].pixelFormat = pixelFormat
+        hlDesc.colorAttachments[0].isBlendingEnabled = true
+        hlDesc.colorAttachments[0].rgbBlendOperation = .add
+        hlDesc.colorAttachments[0].alphaBlendOperation = .add
+        hlDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        hlDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        hlDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        hlDesc.binaryArchives = archives
+        self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
+
+        // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
+        //     texture so overlapping highlighter passes never self-darken before compositing on paper)
+        let hlAccumDesc = MTLRenderPipelineDescriptor()
+        hlAccumDesc.label = "Notator.HighlighterAccum"
+        hlAccumDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
+        hlAccumDesc.fragmentFunction = library.makeFunction(name: "highlighter_accum_frag")
+        hlAccumDesc.vertexDescriptor = inkVertexDescriptor
+        hlAccumDesc.colorAttachments[0].pixelFormat = pixelFormat
+        hlAccumDesc.colorAttachments[0].isBlendingEnabled = true
+        hlAccumDesc.colorAttachments[0].rgbBlendOperation = .max
+        hlAccumDesc.colorAttachments[0].alphaBlendOperation = .max
+        hlAccumDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        hlAccumDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        hlAccumDesc.binaryArchives = archives
+        self.highlighterAccumPipeline = try device.makeRenderPipelineState(descriptor: hlAccumDesc)
+
+        // 4a. Tile Blit pipeline (straight alpha)
+        let blitDesc = MTLRenderPipelineDescriptor()
+        blitDesc.label = "Notator.TileBlit"
+        blitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        blitDesc.fragmentFunction = library.makeFunction(name: "tile_blit_frag")
+        blitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        blitDesc.colorAttachments[0].isBlendingEnabled = true
+        blitDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        blitDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        blitDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        blitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        blitDesc.binaryArchives = archives
+        self.tileBlitPipeline = try device.makeRenderPipelineState(descriptor: blitDesc)
+
+        // 4b. Premultiplied Blit pipeline (composites accumulated highlighter texture once onto paper)
+        let premulBlitDesc = MTLRenderPipelineDescriptor()
+        premulBlitDesc.label = "Notator.PremulBlit"
+        premulBlitDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        premulBlitDesc.fragmentFunction = library.makeFunction(name: "tile_blit_frag")
+        premulBlitDesc.colorAttachments[0].pixelFormat = pixelFormat
+        premulBlitDesc.colorAttachments[0].isBlendingEnabled = true
+        premulBlitDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        premulBlitDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        premulBlitDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        premulBlitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        premulBlitDesc.binaryArchives = archives
+        self.premulBlitPipeline = try device.makeRenderPipelineState(descriptor: premulBlitDesc)
+
+        // 5. Lasso outline / selection marquee pipeline
+        let lassoDesc = MTLRenderPipelineDescriptor()
+        lassoDesc.label = "Notator.LassoOutline"
+        lassoDesc.vertexFunction = library.makeFunction(name: "lasso_line_vert")
+        lassoDesc.fragmentFunction = library.makeFunction(name: "lasso_line_frag")
+        lassoDesc.colorAttachments[0].pixelFormat = pixelFormat
+        lassoDesc.colorAttachments[0].isBlendingEnabled = true
+        lassoDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        lassoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        lassoDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        lassoDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        lassoDesc.binaryArchives = archives
+        self.lassoLinePipeline = try device.makeRenderPipelineState(descriptor: lassoDesc)
+
+        // 6. 120Hz Hover Cursor / Tilted Nib Ellipse / Eraser Dashed Ring
+        let hoverDesc = MTLRenderPipelineDescriptor()
+        hoverDesc.label = "Notator.HoverCursor"
+        hoverDesc.vertexFunction = library.makeFunction(name: "hover_cursor_vert")
+        hoverDesc.fragmentFunction = library.makeFunction(name: "hover_cursor_frag")
+        hoverDesc.colorAttachments[0].pixelFormat = pixelFormat
+        hoverDesc.colorAttachments[0].isBlendingEnabled = true
+        hoverDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        hoverDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        hoverDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        hoverDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        hoverDesc.binaryArchives = archives
+        self.hoverCursorPipeline = try device.makeRenderPipelineState(descriptor: hoverDesc)
+
+        #if !targetEnvironment(simulator)
+        // Persist pipeline binaries to Library/Caches/notator_shaders.metallib on physical devices.
+        if let archive {
+            for desc in [paperDesc, inkDesc, hlDesc, hlAccumDesc, blitDesc, premulBlitDesc, lassoDesc, hoverDesc] {
+                try? archive.addRenderPipelineFunctions(descriptor: desc)
+            }
+            if let archiveURL {
+                try? archive.serialize(to: archiveURL)
+            }
+        }
+        #endif
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        guard let sampler = device.makeSamplerState(descriptor: samplerDesc) else {
+            throw NSError(domain: "Notator.Metal", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to create tile sampler"])
+        }
+        self.tileSampler = sampler
+    }
+
+    /// Maps the frozen 40-byte `NotatorInkVertex` C struct directly to Metal vertex attributes.
+    private static func makeNotatorInkVertexDescriptor() -> MTLVertexDescriptor {
+        precondition(MemoryLayout<NotatorInkVertex>.stride == 40, "NotatorInkVertex must match 40-byte C ABI stride")
+        let vd = MTLVertexDescriptor()
+        // position (x, y) @ 0
+        vd.attributes[0].format = .float2
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+        // uv (u, v) @ 8
+        vd.attributes[1].format = .float2
+        vd.attributes[1].offset = 8
+        vd.attributes[1].bufferIndex = 0
+        // color (r, g, b, a) @ 16
+        vd.attributes[2].format = .float4
+        vd.attributes[2].offset = 16
+        vd.attributes[2].bufferIndex = 0
+        // edge_dist @ 32
+        vd.attributes[3].format = .float
+        vd.attributes[3].offset = 32
+        vd.attributes[3].bufferIndex = 0
+        // grain @ 36
+        vd.attributes[4].format = .float
+        vd.attributes[4].offset = 36
+        vd.attributes[4].bufferIndex = 0
+
+        vd.layouts[0].stride = MemoryLayout<NotatorInkVertex>.stride
+        vd.layouts[0].stepFunction = .perVertex
+        return vd
+    }
+
+    #if !targetEnvironment(simulator)
+    private static func binaryArchiveCacheURL() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent("notator_shaders_v2.metallib")
+    }
+
+    private static func openOrCreateBinaryArchive(device: MTLDevice, url: URL?) -> MTLBinaryArchive? {
+        let desc = MTLBinaryArchiveDescriptor()
+        if let url, FileManager.default.fileExists(atPath: url.path) {
+            desc.url = url
+        }
+        do {
+            return try device.makeBinaryArchive(descriptor: desc)
+        } catch {
+            logger.info("Binary archive cache miss; creating fresh archive.")
+            desc.url = nil
+            return try? device.makeBinaryArchive(descriptor: desc)
+        }
+    }
+    #endif
+
+    // MARK: - Complete Metal Shading Language Source
+
+    static let mslSource: String = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct InkPassUniforms {
+        float4x4 viewProj;
+        float2 paperSize;
+        float zoomScale;
+        float opacityScale;
+        float4 overrideColor;
+        uint paperIsDark;
+        uint _pad0;
+        float2 _pad1;
+    };
+
+    struct PaperUniforms {
+        float4 fillColor;
+        float4 ruleColor;
+        float4 marginColor;
+        float2 tileOriginPage;
+        float2 tileSizePage;
+        float2 pageSize;
+        float spacing;
+        uint templateKind;
+        float pixelsPerPoint;
+        float _pad;
+    };
+
+    struct TileBlitUniforms {
+        float2 clipOrigin;
+        float2 clipSize;
+        float alpha;
+        float _pad0;
+        float2 _pad1;
+    };
+
+    struct LassoUniforms {
+        float4x4 viewProj;
+        float4 color;
+        float phase;
+        float _pad0;
+        float2 _pad1;
+    };
+
+    struct HoverCursorUniforms {
+        float2 viewportSize;
+        float2 centerScreen;
+        float2 radiiScreen;
+        float rotationRad;
+        uint isEraser;
+        float zOffset;
+        float _pad0;
+        float2 _pad1;
+        float4 ringColor;
+        float4 fillColor;
+    };
+
+    // High-frequency page-space paper tooth procedural noise (zoom-stable graphite grain)
+    inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    inline float paperTooth(float2 pagePos) {
+        float2 p = pagePos * 1.45;
+        float2 i = floor(p);
+        float2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + float2(1.0, 0.0));
+        float c = hash21(i + float2(0.0, 1.0));
+        float d = hash21(i + float2(1.0, 1.0));
+        float coarse = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        float fine = hash21(floor(pagePos * 4.2));
+        return coarse * 0.65 + fine * 0.35;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Procedural Vector Paper Template Shader
+    // -------------------------------------------------------------------------
+
+    struct QuadOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex QuadOut fullscreen_quad_vert(uint vid [[vertex_id]]) {
+        constexpr float2 verts[4] = {
+            float2(-1.0,  1.0),
+            float2(-1.0, -1.0),
+            float2( 1.0,  1.0),
+            float2( 1.0, -1.0)
+        };
+        constexpr float2 uvs[4] = {
+            float2(0.0, 0.0),
+            float2(0.0, 1.0),
+            float2(1.0, 0.0),
+            float2(1.0, 1.0)
+        };
+        QuadOut out;
+        out.position = float4(verts[vid], 0.0, 1.0);
+        out.uv = uvs[vid];
+        return out;
+    }
+
+    fragment float4 paper_template_frag(QuadOut in [[stage_in]],
+                                        constant PaperUniforms& u [[buffer(0)]]) {
+        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
+        float4 color = u.fillColor;
+
+        // Subtle organic paper warmth
+        float microTooth = (paperTooth(pagePos * 0.5) - 0.5) * 0.012;
+        color.rgb = clamp(color.rgb + microTooth, 0.0, 1.0);
+
+        // 0=Blank, 1=Dotted(5mm), 2=RuledNarrow(6.5mm), 3=RuledStandard(8mm), 4=Grid(5mm), 5=Cornell
+        if (u.templateKind == 0u || u.spacing <= 0.1) {
+            return color;
+        }
+
+        float aa = max(0.55 / max(u.pixelsPerPoint, 0.25), 0.12);
+        float lineHalf = max(0.36, 0.5 / max(u.pixelsPerPoint, 0.5));
+        float sp = u.spacing;
+
+        bool inBody = (pagePos.x >= 24.0 && pagePos.x <= u.pageSize.x - 24.0 &&
+                       pagePos.y >= 32.0 && pagePos.y <= u.pageSize.y - 28.0);
+
+        if (u.templateKind == 1u) {
+            if (inBody) {
+                float2 cell = fmod(pagePos, sp);
+                float2 delta = cell - float2(sp * 0.5);
+                float dist = length(delta);
+                float dotRadius = 0.85;
+                float mask = 1.0 - smoothstep(dotRadius - aa, dotRadius + aa, dist);
+                color = mix(color, u.ruleColor, mask * 0.95);
+            }
+        } else if (u.templateKind == 2u || u.templateKind == 3u) {
+            float topHeader = 64.0;
+            if (pagePos.y >= topHeader && pagePos.y <= u.pageSize.y - 28.0) {
+                float dy = abs(fmod(pagePos.y - topHeader + sp * 0.5, sp) - sp * 0.5);
+                float lineMask = 1.0 - smoothstep(lineHalf - aa, lineHalf + aa, dy);
+                color = mix(color, u.ruleColor, lineMask);
+            }
+            float marginX = 68.0;
+            float dm = abs(pagePos.x - marginX);
+            float marginMask = 1.0 - smoothstep(lineHalf * 1.15 - aa, lineHalf * 1.15 + aa, dm);
+            color = mix(color, u.marginColor, marginMask * 0.85);
+        } else if (u.templateKind == 4u) {
+            float dx = abs(fmod(pagePos.x + sp * 0.5, sp) - sp * 0.5);
+            float dy = abs(fmod(pagePos.y + sp * 0.5, sp) - sp * 0.5);
+            float mx = 1.0 - smoothstep(lineHalf - aa, lineHalf + aa, dx);
+            float my = 1.0 - smoothstep(lineHalf - aa, lineHalf + aa, dy);
+            color = mix(color, u.ruleColor, max(mx, my) * 0.85);
+        } else if (u.templateKind == 5u) {
+            float headerY = 76.0;
+            float summaryY = u.pageSize.y - 126.0;
+            float cueX = min(176.0, u.pageSize.x * 0.29);
+
+            if (pagePos.y > headerY && pagePos.y < u.pageSize.y - 24.0) {
+                if (pagePos.x >= cueX || pagePos.y >= summaryY) {
+                    float dy = abs(fmod(pagePos.y - headerY + sp * 0.5, sp) - sp * 0.5);
+                    float lineMask = 1.0 - smoothstep(lineHalf - aa, lineHalf + aa, dy);
+                    color = mix(color, u.ruleColor, lineMask * 0.9);
+                }
+            }
+
+            float dHeader = abs(pagePos.y - headerY);
+            float dSummary = abs(pagePos.y - summaryY);
+            float dCue = (pagePos.y >= headerY && pagePos.y <= summaryY)
+                ? abs(pagePos.x - cueX)
+                : 1000.0;
+            float dDivider = min(min(dHeader, dSummary), dCue);
+            float dividerMask = 1.0 - smoothstep(lineHalf * 1.35 - aa, lineHalf * 1.35 + aa, dDivider);
+            color = mix(color, u.marginColor, dividerMask);
+        }
+
+        return color;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Analytic SDF Ink & Graphite Pencil Fragment Shader (40-byte NotatorInkVertex)
+    // -------------------------------------------------------------------------
+
+    struct InkVertIn {
+        float2 position [[attribute(0)]];
+        float2 uv       [[attribute(1)]];
+        float4 color    [[attribute(2)]];
+        float  edgeDist [[attribute(3)]];
+        float  grain    [[attribute(4)]];
+    };
+
+    struct InkVertOut {
+        float4 position [[position]];
+        float2 pagePos;
+        float2 uv;
+        float4 color;
+        float  edgeDist;
+        float  grain;
+    };
+
+    vertex InkVertOut ink_stroke_vert(InkVertIn in [[stage_in]],
+                                      constant InkPassUniforms& u [[buffer(1)]]) {
+        InkVertOut out;
+        out.position = u.viewProj * float4(in.position, 0.0, 1.0);
+        out.pagePos = in.position;
+        out.uv = in.uv;
+        out.color = in.color;
+        out.edgeDist = in.edgeDist;
+        out.grain = in.grain;
+        return out;
+    }
+
+    fragment float4 ink_stroke_frag(InkVertOut in [[stage_in]],
+                                    constant InkPassUniforms& u [[buffer(1)]]) {
+        // edgeDist carries rib core half_width (pt); uv.y spans [-1, +1] across core + 0.75pt AA feather.
+        // Screen-space derivative fwidth keeps strokes razor sharp at 50%..500% zoom with zero MSAA.
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.85, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        if (u.overrideColor.a <= 0.001) {
+            float luma = dot(baseColor.rgb, float3(0.2126, 0.7152, 0.0722));
+            float chroma = max(baseColor.r, max(baseColor.g, baseColor.b)) - min(baseColor.r, min(baseColor.g, baseColor.b));
+            if (u.paperIsDark != 0u && luma < 0.25 && chroma < 0.08) {
+                baseColor.rgb = float3(0.949, 0.941, 0.910); // Warm Ivory (#F2F0E8)
+            } else if (u.paperIsDark == 0u && luma > 0.85 && chroma < 0.08) {
+                baseColor.rgb = float3(0.102, 0.098, 0.094); // Obsidian Ink (#1A1918)
+            }
+        }
+        float alpha = baseColor.a * coverage * u.opacityScale;
+
+        // Procedural graphite paper-tooth grain when grain > 0 (Pencil tool)
+        if (in.grain > 0.005 && u.overrideColor.a <= 0.001) {
+            float tooth = paperTooth(in.pagePos);
+            float crossFalloff = 1.0 - smoothstep(0.55, 1.0, abs(in.uv.y)) * 0.42;
+            float g = clamp(in.grain, 0.05, 1.0);
+            float fiber = smoothstep(0.18, 0.88, tooth + (1.0 - g) * 0.35 + 0.15);
+            alpha *= mix(1.0, fiber * crossFalloff, g);
+        }
+
+        return float4(baseColor.rgb, clamp(alpha, 0.0, 1.0));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Highlighter Behind-Ink Pass Shader
+    // -------------------------------------------------------------------------
+
+    fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
+                                     constant InkPassUniforms& u [[buffer(1)]]) {
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        float targetAlpha = baseColor.a * coverage * u.opacityScale;
+        return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
+    }
+
+    fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
+                                           constant InkPassUniforms& u [[buffer(1)]]) {
+        float sd = in.edgeDist - abs(in.uv.y) * (in.edgeDist + 0.75);
+        float aa = max(fwidth(sd) * 0.95, 0.004);
+        float coverage = smoothstep(-aa, aa, sd);
+        if (coverage <= 0.002) {
+            discard_fragment();
+        }
+        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
+        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
+        return float4(baseColor.rgb * targetAlpha, targetAlpha);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Tile Blit Shader
+    // -------------------------------------------------------------------------
+
+    vertex QuadOut tile_blit_vert(uint vid [[vertex_id]],
+                                  constant TileBlitUniforms& u [[buffer(0)]]) {
+        constexpr float2 unit[4] = {
+            float2(0.0, 0.0),
+            float2(0.0, 1.0),
+            float2(1.0, 0.0),
+            float2(1.0, 1.0)
+        };
+        float2 p = unit[vid];
+        float2 clip = float2(
+            u.clipOrigin.x + p.x * u.clipSize.x,
+            u.clipOrigin.y - p.y * u.clipSize.y
+        );
+        QuadOut out;
+        out.position = float4(clip, 0.0, 1.0);
+        out.uv = p;
+        return out;
+    }
+
+    fragment float4 tile_blit_frag(QuadOut in [[stage_in]],
+                                   texture2d<float> tex [[texture(0)]],
+                                   sampler samp [[sampler(0)]],
+                                   constant TileBlitUniforms& u [[buffer(0)]]) {
+        float4 c = tex.sample(samp, in.uv);
+        c.a *= u.alpha;
+        return c;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Lasso Marquee Line Shader
+    // -------------------------------------------------------------------------
+
+    struct LassoOut {
+        float4 position [[position]];
+        float  indexCoord;
+    };
+
+    vertex LassoOut lasso_line_vert(const device float2* pts [[buffer(0)]],
+                                    constant LassoUniforms& u [[buffer(1)]],
+                                    uint vid [[vertex_id]]) {
+        LassoOut out;
+        out.position = u.viewProj * float4(pts[vid], 0.0, 1.0);
+        out.indexCoord = float(vid);
+        return out;
+    }
+
+    fragment float4 lasso_line_frag(LassoOut in [[stage_in]],
+                                    constant LassoUniforms& u [[buffer(1)]]) {
+        float dash = step(0.0, sin((in.indexCoord + u.phase) * 0.9));
+        if (dash < 0.5) {
+            discard_fragment();
+        }
+        return u.color;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. 120Hz Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
+    // -------------------------------------------------------------------------
+
+    struct HoverOut {
+        float4 position [[position]];
+        float2 localScreen;
+    };
+
+    vertex HoverOut hover_cursor_vert(uint vid [[vertex_id]],
+                                      constant HoverCursorUniforms& u [[buffer(0)]]) {
+        constexpr float2 corner[4] = {
+            float2(-1.0, -1.0),
+            float2(-1.0,  1.0),
+            float2( 1.0, -1.0),
+            float2( 1.0,  1.0)
+        };
+        float extent = max(u.radiiScreen.x, u.radiiScreen.y) + 6.0;
+        float2 local = corner[vid] * extent;
+        float2 screen = u.centerScreen + local;
+        float2 ndc = float2(
+            (screen.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (screen.y / max(u.viewportSize.y, 1.0)) * 2.0
+        );
+        HoverOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.localScreen = local;
+        return out;
+    }
+
+    fragment float4 hover_cursor_frag(HoverOut in [[stage_in]],
+                                      constant HoverCursorUniforms& u [[buffer(0)]]) {
+        float c = cos(-u.rotationRad);
+        float s = sin(-u.rotationRad);
+        float2 p = float2(
+            in.localScreen.x * c - in.localScreen.y * s,
+            in.localScreen.x * s + in.localScreen.y * c
+        );
+
+        float2 r = max(u.radiiScreen, float2(2.0));
+        float2 pn = p / r;
+        float lenN = length(pn);
+        float gradLen = length(pn / r);
+        float sdf = (lenN - 1.0) / max(gradLen, 0.0001);
+
+        float aa = max(fwidth(sdf), 0.75);
+        float ringWidth = 1.25;
+        float ringMask = 1.0 - smoothstep(ringWidth * 0.5 - aa, ringWidth * 0.5 + aa, abs(sdf));
+        float fillMask = 1.0 - smoothstep(-aa, aa, sdf);
+
+        if (u.isEraser != 0u) {
+            float angle = atan2(p.y, p.x);
+            float dash = step(0.0, sin(angle * 12.0));
+            ringMask *= dash;
+        }
+
+        float proximity = 1.0 - clamp(u.zOffset, 0.0, 1.0) * 0.45;
+        float4 col = mix(float4(u.fillColor.rgb, u.fillColor.a * fillMask * proximity),
+                         float4(u.ringColor.rgb, u.ringColor.a * proximity),
+                         ringMask);
+        if (col.a <= 0.005) {
+            discard_fragment();
+        }
+        return col;
+    }
+    """
+}

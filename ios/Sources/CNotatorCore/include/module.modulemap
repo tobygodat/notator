@@ -1,0 +1,4 @@
+module CNotatorCore {
+    header "notator_core.h"
+    export *
+}
