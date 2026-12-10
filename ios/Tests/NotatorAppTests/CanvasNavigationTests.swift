@@ -93,6 +93,66 @@ final class CanvasNavigationTests: XCTestCase {
         }
     }
 
+    private final class Finger: UITouch {
+        var point = CGPoint.zero
+        override var type: TouchType { .direct }
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    func testRulerTouchDoesNotSwallowGestureCancellation() throws {
+        try withNotebook { store in
+            for pinchFirst in [false, true] {
+                let view = try canvas(store)
+                view.updateRulerVisibility(true)
+                let pan = Pan()
+                let pinch = Pinch()
+                let gesture: UIGestureRecognizer = pinchFirst ? pinch : pan
+                let action = NSSelectorFromString(pinchFirst ? "handlePinch:" : "handlePan:")
+                view.perform(action, with: gesture)
+                let finger = Finger()
+                let usable = view.usableViewportRect(excludingWritingStrip: false)
+                finger.point = CGPoint(x: usable.midX, y: usable.midY)
+                view.touchesBegan([finger], with: nil)
+                pan.phase = .cancelled
+                pinch.phase = .cancelled
+                view.perform(action, with: gesture)
+                view.touchesEnded([finger], with: nil)
+                let before = view.camera.zoom
+                view.writingStripReservedBottomHeight = 230
+                XCTAssertLessThan(view.camera.zoom, before)
+                XCTAssertFalse(store.isZoomInteracting)
+            }
+        }
+    }
+
+    func testTapDuringZoomBounceRestartsRecoveryOnLift() throws {
+        try withNotebook { store in
+            let view = try canvas(store)
+            let window = UIWindow(frame: view.frame)
+            window.addSubview(view)
+            defer { view.removeFromSuperview() }
+            let initialZoom = view.camera.zoom
+            let pinch = Pinch()
+            let action = NSSelectorFromString("handlePinch:")
+            view.perform(action, with: pinch)
+            pinch.phase = .changed
+            pinch.scale = 0.10
+            view.perform(action, with: pinch)
+            XCTAssertLessThan(view.camera.zoom, initialZoom * CanvasCamera.minZoom)
+            pinch.phase = .ended
+            view.perform(action, with: pinch)
+            let finger = Finger()
+            finger.point = CGPoint(x: 400, y: 320)
+            view.touchesBegan([finger], with: nil)
+            view.touchesEnded([finger], with: nil)
+            let deadline = Date().addingTimeInterval(2)
+            while view.camera.zoom < initialZoom * CanvasCamera.minZoom && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(view.camera.zoom, initialZoom * CanvasCamera.minZoom, accuracy: 0.001)
+        }
+    }
+
     func testJumpFromWideSpreadToNarrowPageShowsSelectedPaper() throws {
         try withNotebook { store in
             store.addPageToActiveNotebook(widthPt: 2400, heightPt: 792)
