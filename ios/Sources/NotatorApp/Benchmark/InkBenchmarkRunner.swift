@@ -26,6 +26,7 @@ public struct BenchmarkIterationSummary: Codable, Sendable, Identifiable {
     public let frameDtMs: BenchmarkPercentiles
     public let droppedOver9_5Ms: Int
     public let droppedOver13_0Ms: Int
+    public let droppedForScreenHz: Int
     public let dirtyTilesTotal: Int
     public let dirtyTilesMidStroke: Int
     public let rustAppendUs: BenchmarkPercentiles
@@ -48,6 +49,7 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public let frameDtMs: BenchmarkPercentiles
     public let droppedOver9_5Ms: Int
     public let droppedOver13_0Ms: Int
+    public let droppedForScreenHz: Int
     public let rustAppendUs: BenchmarkPercentiles
     public let rustEstPatchUs: BenchmarkPercentiles
     public let rustPredUs: BenchmarkPercentiles
@@ -202,6 +204,7 @@ final class InkBenchmarkRunner {
     private var previousNotebookId: String?
     private var previousPageIndex: Int = 0
     private var benchmarkNotebookId: String?
+    private var benchmarkPageId: String?
     private var previousToolSettings: ToolSettings?
 
     // Live run state (zero-alloc hot loop)
@@ -230,6 +233,7 @@ final class InkBenchmarkRunner {
         case idle
         case warmup
         case running
+        case interIterationReset
         case finishing
     }
 
@@ -293,6 +297,12 @@ final class InkBenchmarkRunner {
 
         onProgress(0, totalIterations, "Seeding 200 dense strokes…")
         seedDensePage(bridge: store.bridge)
+        if let benchPageId = store.activePage?.id {
+            benchmarkPageId = benchPageId
+            // Re-open the persisted 200-stroke page so seeding does not keep 200 undo entries resident.
+            _ = store.bridge.openPage(id: benchPageId)
+            store.syncBrush()
+        }
         canvasView.invalidateAllTiles()
 
         // Pre-allocate zero-alloc buffers for the full run
@@ -438,8 +448,45 @@ final class InkBenchmarkRunner {
             if warmupRemaining <= 0 {
                 phase = .running
                 prevLinkTimestamp = link.timestamp
-                onProgress?(1, totalIterations, "Iteration 1 / \(totalIterations) · Drawing")
+                onProgress?(
+                    currentIteration + 1,
+                    totalIterations,
+                    "Iteration \(currentIteration + 1) / \(totalIterations) · Drawing"
+                )
             }
+            return nil
+
+        case .interIterationReset:
+            // Reset page back to the clean 200-stroke baseline between iterations so strokes and
+            // undo history do not accumulate across iterations.
+            var resetDirty = NotatorRect(min_x: 0, min_y: 0, max_x: -1, max_y: -1)
+            for _ in 0..<activeStrokePlan.count {
+                let d = bridge.undo()
+                if !d.isEmpty {
+                    if resetDirty.isEmpty {
+                        resetDirty = d
+                    } else {
+                        resetDirty = NotatorRect(
+                            min_x: min(resetDirty.min_x, d.min_x),
+                            min_y: min(resetDirty.min_y, d.min_y),
+                            max_x: max(resetDirty.max_x, d.max_x),
+                            max_y: max(resetDirty.max_y, d.max_y)
+                        )
+                    }
+                }
+            }
+            _ = bridge.saveActivePage()
+            if let benchPageId = benchmarkPageId {
+                _ = bridge.openPage(id: benchPageId)
+                store.syncBrush()
+            }
+            pendingEstimations.removeAll(keepingCapacity: true)
+            if !resetDirty.isEmpty {
+                canvasView.invalidateDirtyRect(resetDirty)
+            }
+            buildIterationPlan(iteration: currentIteration)
+            phase = .warmup
+            warmupRemaining = 4
             return nil
 
         case .running:
@@ -462,12 +509,13 @@ final class InkBenchmarkRunner {
 
             // 1. Begin stroke if needed
             if !strokeActive {
+                canvasView.setStrokeActive(true)
                 let firstPt = evalStrokePoint(strokeSpec, index: 0, timestamp: touchNow)
                 let t0 = CACurrentMediaTime()
                 let res = bridge.strokeBegin(firstPt)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
                 if res.committed_changed != 0 {
-                    canvasView.invalidateDirtyRect(res.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
                 }
                 strokeActive = true
                 currentSampleIdx = 1
@@ -500,7 +548,7 @@ final class InkBenchmarkRunner {
                 let res = bridge.strokeAppend(batchScratch)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
                 if res.committed_changed != 0 {
-                    canvasView.invalidateDirtyRect(res.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
                 }
             }
 
@@ -524,7 +572,7 @@ final class InkBenchmarkRunner {
                 let estRes = bridge.updateEstimatedSamples(estScratch)
                 sample.rustEstPatchUs = (CACurrentMediaTime() - t0) * 1_000_000.0
                 if estRes.committed_changed != 0 && !estRes.dirty_rect.isEmpty {
-                    canvasView.invalidateDirtyRect(estRes.dirty_rect)
+                    canvasView.handleCommittedDirtyRect(estRes.dirty_rect, deferIfStrokeActive: true)
                 }
             }
 
@@ -547,6 +595,7 @@ final class InkBenchmarkRunner {
                 sample.isMidStroke = false
                 let t0 = CACurrentMediaTime()
                 let endRes = bridge.strokeEnd()
+                canvasView.setStrokeActive(false)
                 if endRes.committed_changed != 0 {
                     canvasView.invalidateDirtyRect(endRes.dirty_rect)
                 }
@@ -574,12 +623,9 @@ final class InkBenchmarkRunner {
                         }
                         return frameId
                     } else {
-                        buildIterationPlan(iteration: currentIteration)
-                        onProgress?(
-                            currentIteration + 1,
-                            totalIterations,
-                            "Iteration \(currentIteration + 1) / \(totalIterations) · Drawing"
-                        )
+                        samplesBuffer.append(sample)
+                        phase = .interIterationReset
+                        return frameId
                     }
                 }
             }
@@ -604,8 +650,11 @@ final class InkBenchmarkRunner {
         let frameDts = samplesBuffer.dropFirst().map(\.displayLinkDtMs).filter { $0 > 0 && $0 < 200 }
         let dtStats = Self.percentiles(frameDts)
         let effectiveHz = dtStats.mean > 0 ? (1000.0 / dtStats.mean) : 0
+        let screenMaxFps = max(UIScreen.main.maximumFramesPerSecond, 1)
+        let screenDropThresholdMs = (1000.0 / Double(screenMaxFps)) * 1.15
         let dropped9_5 = frameDts.filter { $0 > 9.5 }.count
         let dropped13_0 = frameDts.filter { $0 > 13.0 }.count
+        let droppedForScreenHz = frameDts.filter { $0 > screenDropThresholdMs }.count
 
         let dirtyTotal = samplesBuffer.reduce(0) { $0 + $1.dirtyTileCount }
         let dirtyMidStroke = samplesBuffer.filter(\.isMidStroke).reduce(0) { $0 + $1.dirtyTileCount }
@@ -640,6 +689,7 @@ final class InkBenchmarkRunner {
                 frameDtMs: iterDtStats,
                 droppedOver9_5Ms: iterDts.filter { $0 > 9.5 }.count,
                 droppedOver13_0Ms: iterDts.filter { $0 > 13.0 }.count,
+                droppedForScreenHz: iterDts.filter { $0 > screenDropThresholdMs }.count,
                 dirtyTilesTotal: slice.reduce(0) { $0 + $1.dirtyTileCount },
                 dirtyTilesMidStroke: slice.filter(\.isMidStroke).reduce(0) { $0 + $1.dirtyTileCount },
                 rustAppendUs: Self.percentiles(slice.map(\.rustAppendUs).filter { $0 > 0 }),
@@ -655,7 +705,7 @@ final class InkBenchmarkRunner {
             timestampISO: formatter.string(from: Date()),
             deviceModel: Self.hardwareModelIdentifier(),
             systemVersion: UIDevice.current.systemVersion,
-            screenMaxFps: UIScreen.main.maximumFramesPerSecond,
+            screenMaxFps: screenMaxFps,
             seededStrokeCount: Self.seededStrokeCount,
             iterationsCompleted: iterSummaries.count,
             totalFrames: samplesBuffer.count,
@@ -663,6 +713,7 @@ final class InkBenchmarkRunner {
             frameDtMs: dtStats,
             droppedOver9_5Ms: dropped9_5,
             droppedOver13_0Ms: dropped13_0,
+            droppedForScreenHz: droppedForScreenHz,
             rustAppendUs: appendStats,
             rustEstPatchUs: estStats,
             rustPredUs: predStats,
@@ -709,12 +760,23 @@ final class InkBenchmarkRunner {
         isRunning = false
         phase = .idle
 
+        canvasView?.setStrokeActive(false)
         canvasView?.setBenchmarkActive(false)
         canvasView?.benchmarkFrameTick = nil
         canvasView?.benchmarkRenderMetricsSink = nil
         store?.renderer?.onFrameGPUCompleted = nil
         store?.renderer?.onFramePresented = nil
         collector = nil
+        samplesBuffer.removeAll(keepingCapacity: false)
+        pendingEstimations.removeAll(keepingCapacity: false)
+        activeStrokePlan.removeAll(keepingCapacity: false)
+        batchScratch.removeAll(keepingCapacity: false)
+        estScratch.removeAll(keepingCapacity: false)
+        predScratch.removeAll(keepingCapacity: false)
+
+        if let benchPageId = benchmarkPageId {
+            PageThumbnailCache.shared.invalidate(pageId: benchPageId)
+        }
 
         if let store {
             if let prevSettings = previousToolSettings {
@@ -729,8 +791,10 @@ final class InkBenchmarkRunner {
                     store.selectPage(at: previousPageIndex)
                 }
             }
+            store.renderer?.trimIdleMemory()
         }
         benchmarkNotebookId = nil
+        benchmarkPageId = nil
         previousNotebookId = nil
         previousToolSettings = nil
     }
@@ -899,6 +963,11 @@ struct BenchmarkResultsSheet: View {
 
                         Divider().overlay(NotatorTokens.borderSubtle)
 
+                        let screenBudgetMs = (1000.0 / Double(max(report.screenMaxFps, 1))) * 1.15
+                        statRow(
+                            String(format: "Dropped (%dHz, > %.1f ms)", report.screenMaxFps, screenBudgetMs),
+                            "\(report.droppedForScreenHz) / \(report.totalFrames)"
+                        )
                         statRow("Dropped > 9.5 ms", "\(report.droppedOver9_5Ms) / \(report.totalFrames)")
                         statRow("Dropped > 13.0 ms", "\(report.droppedOver13_0Ms) / \(report.totalFrames)")
                         statRow("Rust stroke_append", formatUs(report.rustAppendUs))
@@ -909,7 +978,14 @@ struct BenchmarkResultsSheet: View {
                         statRow("nextDrawable() wait", formatUs(report.nextDrawableWaitUs))
                         statRow("Metal encode + submit", formatUs(report.encodeSubmitUs))
                         statRow("GPU execution", formatMs(report.gpuMs))
+                        #if targetEnvironment(simulator)
+                        statRow(
+                            "Touch -> Presented",
+                            report.touchToPresentedMs.count > 0 ? formatMs(report.touchToPresentedMs) : "N/A (sim)"
+                        )
+                        #else
                         statRow("Touch -> Presented", formatMs(report.touchToPresentedMs))
+                        #endif
                         statRow("Pen-lift commit", formatUs(report.strokeEndSaveUs))
                         statRow("Resident phys_footprint", String(format: "%.1f MB", report.physFootprintMB))
                     }

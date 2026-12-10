@@ -41,21 +41,22 @@ private final class NotificationToken {
     }
 }
 
-/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (64 MB max).
-/// Evicts least-recently-used tiles automatically and purges cleanly on
-/// `UIApplication.didReceiveMemoryWarningNotification` so RAM stays < 80 MB
-/// even in 200-page notebooks.
+/// Strictly budgeted 512x512 `bgra8Unorm` LRU tile cache (36 MB max; ~36 tiles = ~9.4M px,
+/// >1.6x full 12.9" screen). Evicts stale zoom-bucket tiles immediately on LOD change,
+/// evicts LRU tiles at budget, and purges cleanly on `UIApplication.didReceiveMemoryWarningNotification`.
 @MainActor
 final class TileCache {
     static let tilePixelSize: Int = 512
-    static let maxMemoryBytes: Int = 64 * 1024 * 1024 // 64 MB cap
+    static let maxMemoryBytes: Int = 36 * 1024 * 1024 // 36 MB cap
     static let bytesPerTile: Int = tilePixelSize * tilePixelSize * 4 // 1 MB per 512x512 BGRA8 tile
 
     private let device: MTLDevice
     private var tiles: [TileKey: CachedTile] = [:]
+    private var activeLodByPage: [String: Int] = [:]
     private var totalBytes: Int = 0
     private var frameCounter: UInt64 = 0
     private var memoryWarningToken: NotificationToken?
+    var onMemoryWarning: (() -> Void)?
 
     init(device: MTLDevice) {
         self.device = device
@@ -66,6 +67,7 @@ final class TileCache {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.evictAll()
+                self?.onMemoryWarning?()
             }
         }
         self.memoryWarningToken = NotificationToken(observer)
@@ -136,8 +138,24 @@ final class TileCache {
         }
     }
 
+    /// Immediately evicts old zoom-bucket tiles for `pageId` when zoom crosses an LOD boundary.
+    /// O(1) zero-alloc no-op on steady-state frames where `lodBucket` is unchanged.
+    func pruneOtherLodBuckets(for pageId: String, keeping lodBucket: Int) {
+        if activeLodByPage[pageId] == lodBucket {
+            return
+        }
+        activeLodByPage[pageId] = lodBucket
+        let dropKeys = tiles.keys.filter { $0.pageId == pageId && $0.lodBucket != lodBucket }
+        for key in dropKeys {
+            if let removed = tiles.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - removed.byteCost)
+            }
+        }
+    }
+
     /// Drops tiles belonging to pages other than `keepPageIds` to keep RAM minimal.
     func prunePages(keeping keepPageIds: Set<String>) {
+        activeLodByPage = activeLodByPage.filter { keepPageIds.contains($0.key) }
         let dropKeys = tiles.keys.filter { !keepPageIds.contains($0.pageId) }
         for key in dropKeys {
             if let removed = tiles.removeValue(forKey: key) {
@@ -148,6 +166,7 @@ final class TileCache {
 
     func evictAll() {
         tiles.removeAll(keepingCapacity: false)
+        activeLodByPage.removeAll(keepingCapacity: false)
         totalBytes = 0
     }
 

@@ -13,8 +13,8 @@ final class PageThumbnailCache {
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
-        cache.countLimit = 64
-        cache.totalCostLimit = 24 * 1024 * 1024 // 24 MB cap
+        cache.countLimit = 32
+        cache.totalCostLimit = 12 * 1024 * 1024 // 12 MB cap
         memoryObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -634,6 +634,305 @@ struct SizeSliderPopover: View {
     }
 }
 
+// MARK: - Shared Pure-SwiftUI Visual Template Preview (Zero Offscreen Bitmaps)
+
+struct MiniTemplatePreview: View {
+    let surface: NotatorTokens.PaperSurface
+    let template: NotatorTokens.PaperTemplate
+    var isLandscape: Bool = false
+
+    var body: some View {
+        Canvas { ctx, size in
+            let rect = CGRect(origin: .zero, size: size)
+            ctx.fill(Path(rect), with: .color(surface.fillColor))
+
+            let ruleColor = surface.ruleColor
+            let marginColor = surface.marginColor
+
+            switch template {
+            case .blank:
+                break
+
+            case .dotted:
+                let step = max(min(size.width, size.height) / (isLandscape ? 5.2 : 6.0), 6.5)
+                let dotR: CGFloat = 0.9
+                var dots = Path()
+                var y = step * 0.85
+                while y < size.height - step * 0.45 {
+                    var x = step * 0.85
+                    while x < size.width - step * 0.45 {
+                        dots.addEllipse(in: CGRect(x: x - dotR, y: y - dotR, width: dotR * 2, height: dotR * 2))
+                        x += step
+                    }
+                    y += step
+                }
+                ctx.fill(dots, with: .color(ruleColor))
+
+            case .ruledNarrow, .ruledStandard:
+                let step: CGFloat = template == .ruledNarrow
+                    ? max(size.height / 9.5, 5.0)
+                    : max(size.height / 6.5, 7.0)
+                let top = max(size.height * 0.18, 7.0)
+                var rules = Path()
+                var y = top
+                while y < size.height - 3.5 {
+                    rules.move(to: CGPoint(x: 0, y: y))
+                    rules.addLine(to: CGPoint(x: size.width, y: y))
+                    y += step
+                }
+                ctx.stroke(rules, with: .color(ruleColor), lineWidth: 0.75)
+
+                let mx = size.width * (isLandscape ? 0.12 : 0.15)
+                var margin = Path()
+                margin.move(to: CGPoint(x: mx, y: 0))
+                margin.addLine(to: CGPoint(x: mx, y: size.height))
+                ctx.stroke(margin, with: .color(marginColor), lineWidth: 0.9)
+
+            case .grid:
+                let step = max(min(size.width, size.height) / (isLandscape ? 5.2 : 6.0), 6.5)
+                var grid = Path()
+                var x = step
+                while x < size.width - 1 {
+                    grid.move(to: CGPoint(x: x, y: 0))
+                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                    x += step
+                }
+                var y = step
+                while y < size.height - 1 {
+                    grid.move(to: CGPoint(x: 0, y: y))
+                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                    y += step
+                }
+                ctx.stroke(grid, with: .color(ruleColor), lineWidth: 0.65)
+
+            case .cornell:
+                let headerY = size.height * 0.19
+                let summaryY = size.height * 0.80
+                let cueX = size.width * 0.28
+                let step = max(size.height / 7.5, 6.0)
+
+                var rules = Path()
+                var y = headerY + step
+                while y < size.height - 3.0 {
+                    let startX: CGFloat = y >= summaryY ? 0 : cueX
+                    rules.move(to: CGPoint(x: startX, y: y))
+                    rules.addLine(to: CGPoint(x: size.width, y: y))
+                    y += step
+                }
+                ctx.stroke(rules, with: .color(ruleColor), lineWidth: 0.65)
+
+                var dividers = Path()
+                dividers.move(to: CGPoint(x: 0, y: headerY))
+                dividers.addLine(to: CGPoint(x: size.width, y: headerY))
+                dividers.move(to: CGPoint(x: 0, y: summaryY))
+                dividers.addLine(to: CGPoint(x: size.width, y: summaryY))
+                dividers.move(to: CGPoint(x: cueX, y: headerY))
+                dividers.addLine(to: CGPoint(x: cueX, y: summaryY))
+                ctx.stroke(dividers, with: .color(marginColor), lineWidth: 0.9)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Root-Anchored New Note Setup Popover (356pt Claude Card)
+
+struct NewNoteSetupPopover: View {
+    @Bindable var store: NotatorStore
+    var onCreate: (NewNotePreset) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var draft: NewNotePreset
+
+    init(store: NotatorStore, onCreate: @escaping (NewNotePreset) -> Void) {
+        self.store = store
+        self.onCreate = onCreate
+        self._draft = State(initialValue: store.defaultNewNotePreset)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header: "New Note" + terracotta "Create" pill CTA
+            HStack {
+                Text("New Note")
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+
+                Spacer()
+
+                Button {
+                    commitAndCreate(draft)
+                } label: {
+                    Text("Create")
+                        .font(NotatorTokens.Typography.sectionLabel.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Capsule().fill(NotatorTokens.accentPrimary))
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+            }
+
+            // Paper Surface strip (4 mini paper cards, 44pt tall)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Paper")
+                    .font(NotatorTokens.Typography.sectionLabel)
+                    .foregroundStyle(NotatorTokens.inkSecondary)
+
+                HStack(spacing: 8) {
+                    ForEach(NotatorTokens.PaperSurface.allCases) { surface in
+                        let selected = draft.surface == surface
+                        Button {
+                            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                                draft.surface = surface
+                            }
+                        } label: {
+                            VStack(spacing: 5) {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(surface.fillColor)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(
+                                                selected ? NotatorTokens.accentPrimary : NotatorTokens.borderHairline,
+                                                lineWidth: selected ? 2 : 1
+                                            )
+                                    )
+                                Text(surface.shortName)
+                                    .font(NotatorTokens.Typography.sectionLabel)
+                                    .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(NotatorPressButtonStyle())
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+
+            Divider().overlay(NotatorTokens.borderSubtle)
+
+            // Visual Template 3×2 grid — 1-tap creates note immediately and saves defaultNewNotePreset
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Template")
+                        .font(NotatorTokens.Typography.sectionLabel)
+                        .foregroundStyle(NotatorTokens.inkSecondary)
+                    Spacer()
+                    Text("Tap to create")
+                        .font(NotatorTokens.Typography.metadata)
+                        .foregroundStyle(NotatorTokens.inkMuted)
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                    ForEach(NotatorTokens.PaperTemplate.allCases) { template in
+                        let selected = draft.template == template
+                        Button {
+                            var next = draft
+                            next.template = template
+                            commitAndCreate(next)
+                        } label: {
+                            VStack(spacing: 6) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(NotatorTokens.surfaceControl.opacity(0.6))
+                                    MiniTemplatePreview(
+                                        surface: draft.surface,
+                                        template: template,
+                                        isLandscape: draft.isLandscape
+                                    )
+                                    .aspectRatio(
+                                        draft.isLandscape ? (792.0 / 612.0) : (612.0 / 792.0),
+                                        contentMode: .fit
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(NotatorTokens.borderHairline, lineWidth: 0.75)
+                                    )
+                                    .padding(6)
+                                }
+                                .frame(height: 64)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(
+                                            selected ? NotatorTokens.accentPrimary : NotatorTokens.borderSubtle,
+                                            lineWidth: selected ? 1.8 : 1
+                                        )
+                                )
+
+                                Text(template.displayName)
+                                    .font(NotatorTokens.Typography.sectionLabel)
+                                    .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(NotatorPressButtonStyle(scale: 0.96))
+                        .accessibilityLabel("\(template.displayName) \(draft.surface.displayName)")
+                    }
+                }
+            }
+
+            Divider().overlay(NotatorTokens.borderSubtle)
+
+            // Page Size & Orientation bar: Letter | A4 segmented + compact Portrait | Landscape capsule
+            HStack(spacing: 10) {
+                NotatorSegmentedControl(
+                    options: PageSizePreset.allCases,
+                    selection: $draft.sizePreset,
+                    title: \.displayName
+                )
+
+                HStack(spacing: 2) {
+                    ForEach(PageOrientation.allCases) { orientation in
+                        let selected = draft.orientation == orientation
+                        Button {
+                            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                                draft.orientation = orientation
+                            }
+                        } label: {
+                            Image(systemName: orientation.symbolName)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(selected ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                                .frame(width: 36, height: 36)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(selected ? NotatorTokens.surfacePopover : .clear)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(
+                                                    selected ? NotatorTokens.borderHairline.opacity(0.6) : .clear,
+                                                    lineWidth: 1
+                                                )
+                                        )
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(NotatorPressButtonStyle(scale: 0.96))
+                        .accessibilityLabel(orientation.displayName)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+                .frame(height: 42)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(NotatorTokens.surfaceControl)
+                )
+            }
+        }
+        .padding(18)
+    }
+
+    private func commitAndCreate(_ preset: NewNotePreset) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        store.defaultNewNotePreset = preset
+        onCreate(preset)
+    }
+}
+
 // MARK: - Page Strip, Paper Surface & Template Popover (360pt Claude Card)
 
 struct PageSettingsPopover: View {
@@ -647,8 +946,22 @@ struct PageSettingsPopover: View {
         store.activePage?.template ?? .dotted
     }
 
+    private var activeIsLandscape: Bool {
+        guard let p = store.activePage else { return false }
+        return p.widthPoints > p.heightPoints
+    }
+
+    private static let quickAddTemplates: [(label: String, template: NotatorTokens.PaperTemplate?)] = [
+        ("Same", nil),
+        ("Blank", .blank),
+        ("Dotted", .dotted),
+        ("Ruled", .ruledStandard),
+        ("Grid", .grid),
+        ("Cornell", .cornell),
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Pages & Paper")
                     .font(NotatorTokens.Typography.popoverHeader)
@@ -660,12 +973,15 @@ struct PageSettingsPopover: View {
                     .foregroundStyle(NotatorTokens.inkSecondary)
             }
 
-            // Horizontal page thumbnail strip + Add Page button (68×88pt)
+            // Horizontal orientation-proportional page thumbnail strip + 1-tap Add Same as Current
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .bottom, spacing: 12) {
                     if let nb = store.activeNotebook {
                         ForEach(Array(nb.pages.enumerated()), id: \.element.id) { idx, page in
                             let selected = idx == store.activePageIndex
+                            let isLandscape = page.widthPoints > page.heightPoints
+                            let thumbW: CGFloat = isLandscape ? 88 : 64
+                            let thumbH: CGFloat = isLandscape ? 64 : 88
                             Button {
                                 store.selectPage(at: idx)
                             } label: {
@@ -679,7 +995,7 @@ struct PageSettingsPopover: View {
                                         heightPt: page.heightPoints,
                                         revision: store.thumbnailRevision
                                     )
-                                    .frame(width: 68, height: 88)
+                                    .frame(width: thumbW, height: thumbH)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -697,13 +1013,15 @@ struct PageSettingsPopover: View {
                         }
                     }
 
+                    let addW: CGFloat = activeIsLandscape ? 88 : 64
+                    let addH: CGFloat = activeIsLandscape ? 64 : 88
                     Button {
                         store.addPageToActiveNotebook()
                     } label: {
                         VStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(NotatorTokens.surfaceControl)
-                                .frame(width: 68, height: 88)
+                                .frame(width: addW, height: addH)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(NotatorTokens.borderHairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
@@ -719,15 +1037,53 @@ struct PageSettingsPopover: View {
                         }
                     }
                     .buttonStyle(NotatorPressButtonStyle())
-                    .accessibilityLabel("Add Page")
+                    .accessibilityLabel("Add Page Same as Current")
                 }
                 .padding(.vertical, 2)
             }
 
+            // Compact 1-row Quick Add strip (inherits current surface & page dimensions)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Quick Add")
+                    .font(NotatorTokens.Typography.sectionLabel)
+                    .foregroundStyle(NotatorTokens.inkSecondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Self.quickAddTemplates, id: \.label) { item in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
+                                store.addPageToActiveNotebook(template: item.template)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(NotatorTokens.accentPrimary)
+                                    Text(item.label)
+                                        .font(NotatorTokens.Typography.sectionLabel)
+                                        .foregroundStyle(NotatorTokens.inkPrimary)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 32)
+                                .background(
+                                    Capsule()
+                                        .fill(NotatorTokens.surfaceControl)
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(NotatorTokens.borderSubtle, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(NotatorPressButtonStyle())
+                        }
+                    }
+                }
+            }
+
             Divider().overlay(NotatorTokens.borderSubtle)
 
-            // 4 Paper Surface Swatches (76×44pt, 13pt labels)
-            VStack(alignment: .leading, spacing: 10) {
+            // 4 Paper Surface Swatches (44pt tall)
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Paper Surface")
                     .font(NotatorTokens.Typography.sectionLabel)
                     .foregroundStyle(NotatorTokens.inkSecondary)
@@ -763,8 +1119,8 @@ struct PageSettingsPopover: View {
 
             Divider().overlay(NotatorTokens.borderSubtle)
 
-            // 6 Paper Templates (3-col grid, 44pt tall chips)
-            VStack(alignment: .leading, spacing: 10) {
+            // 6 Paper Templates (shared visual MiniTemplatePreview tiles)
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Template")
                     .font(NotatorTokens.Typography.sectionLabel)
                     .foregroundStyle(NotatorTokens.inkSecondary)
@@ -775,24 +1131,38 @@ struct PageSettingsPopover: View {
                         Button {
                             store.updateActivePageAppearance(template: template)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: template.symbolName)
-                                    .font(.system(size: 13, weight: .medium))
+                            VStack(spacing: 5) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(selected ? NotatorTokens.accentSubtle.opacity(0.6) : NotatorTokens.surfaceControl.opacity(0.6))
+                                    MiniTemplatePreview(
+                                        surface: currentSurface,
+                                        template: template,
+                                        isLandscape: activeIsLandscape
+                                    )
+                                    .aspectRatio(
+                                        activeIsLandscape ? (792.0 / 612.0) : (612.0 / 792.0),
+                                        contentMode: .fit
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(NotatorTokens.borderHairline, lineWidth: 0.75)
+                                    )
+                                    .padding(5)
+                                }
+                                .frame(height: 54)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(selected ? NotatorTokens.accentPrimary : NotatorTokens.borderSubtle, lineWidth: selected ? 1.8 : 1)
+                                )
+
                                 Text(template.displayName)
                                     .font(NotatorTokens.Typography.sectionLabel)
+                                    .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
                                     .lineLimit(1)
                             }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
-                            .background(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .fill(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(selected ? NotatorTokens.accentPrimary : .clear, lineWidth: 1.2)
-                            )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(NotatorPressButtonStyle())
                     }
@@ -803,7 +1173,7 @@ struct PageSettingsPopover: View {
     }
 }
 
-// MARK: - Custom Claude-Grade Anchored Overflow Menu Popover (320pt Card, 48pt Rows)
+// MARK: - Custom Claude-Grade Anchored Overflow Menu Popover (344pt Card, 48pt Rows)
 
 struct OverflowMenuPopover: View {
     @Bindable var store: NotatorStore
@@ -851,11 +1221,19 @@ struct OverflowMenuPopover: View {
             }
 
             menuActionRow(
-                title: "Fit Width",
-                symbol: "arrow.up.left.and.arrow.down.right",
+                title: "Fit Page",
+                symbol: "arrow.down.right.and.arrow.up.left",
                 trailingText: "\(zoomPct)%"
             ) {
-                store.resetZoom()
+                store.resetZoom(animated: true)
+                dismiss()
+            }
+
+            menuActionRow(
+                title: "Fit Width",
+                symbol: "arrow.left.and.right"
+            ) {
+                store.fitPageWidth(animated: true)
                 dismiss()
             }
 
@@ -863,7 +1241,7 @@ struct OverflowMenuPopover: View {
 
             // Writing & Pencil (inline switches that keep the menu open!)
             menuToggleRow(
-                title: "Handwriting Smoothing",
+                title: "Stroke Smoothing",
                 symbol: "scribble.variable",
                 isOn: $store.toolSettings.cleanInk
             )
@@ -990,7 +1368,9 @@ struct OverflowMenuPopover: View {
                     .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .lineLimit(1)
-                Spacer()
+                    .minimumScaleFactor(0.9)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 if let trailingText {
                     Text(trailingText)
                         .font(NotatorTokens.Typography.numericReadout)
@@ -1023,9 +1403,12 @@ struct OverflowMenuPopover: View {
                 .font(NotatorTokens.Typography.menuRow)
                 .foregroundStyle(NotatorTokens.inkPrimary)
                 .lineLimit(1)
-            Spacer()
+                .minimumScaleFactor(0.9)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Toggle("", isOn: isOn)
                 .labelsHidden()
+                .fixedSize()
                 .tint(NotatorTokens.accentPrimary)
         }
         .padding(.horizontal, 14)

@@ -99,6 +99,79 @@ public enum LibraryLayoutMode: String, CaseIterable, Sendable {
     case list
 }
 
+public enum PageSizePreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case letter
+    case a4
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .letter: "Letter"
+        case .a4: "A4"
+        }
+    }
+
+    public var portraitSizePoints: (width: Float, height: Float) {
+        switch self {
+        case .letter: (612.0, 792.0)
+        case .a4: (595.28, 841.89)
+        }
+    }
+}
+
+public enum PageOrientation: String, CaseIterable, Identifiable, Codable, Sendable {
+    case portrait
+    case landscape
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .portrait: "Portrait"
+        case .landscape: "Landscape"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .portrait: "rectangle.portrait"
+        case .landscape: "rectangle"
+        }
+    }
+}
+
+public struct NewNotePreset: Equatable, Codable, Sendable {
+    public var surface: NotatorTokens.PaperSurface
+    public var template: NotatorTokens.PaperTemplate
+    public var sizePreset: PageSizePreset
+    public var orientation: PageOrientation
+
+    public init(
+        surface: NotatorTokens.PaperSurface = .warmAlabaster,
+        template: NotatorTokens.PaperTemplate = .dotted,
+        sizePreset: PageSizePreset = .letter,
+        orientation: PageOrientation = .portrait
+    ) {
+        self.surface = surface
+        self.template = template
+        self.sizePreset = sizePreset
+        self.orientation = orientation
+    }
+
+    public var isLandscape: Bool { orientation == .landscape }
+
+    public var widthPoints: Float {
+        let p = sizePreset.portraitSizePoints
+        return isLandscape ? p.height : p.width
+    }
+
+    public var heightPoints: Float {
+        let p = sizePreset.portraitSizePoints
+        return isLandscape ? p.width : p.height
+    }
+}
+
 /// Active stroke tool configuration mirrored 1:1 to Rust `NotatorBrushConfig`.
 public struct ToolSettings: Equatable, Codable, Sendable {
     public var activeTool: ToolKind = .pen
@@ -345,6 +418,8 @@ public struct NotebookItem: Identifiable, Hashable, Codable, Sendable {
     public var firstPageId: String?
     public var firstPageSurfaceRaw: UInt8
     public var firstPageTemplateRaw: UInt8
+    public var firstPageWidthPt: Float
+    public var firstPageHeightPt: Float
     public var tags: [TagItem]
 
     enum CodingKeys: String, CodingKey {
@@ -358,7 +433,30 @@ public struct NotebookItem: Identifiable, Hashable, Codable, Sendable {
         case firstPageId = "first_page_id"
         case firstPageSurfaceRaw = "first_page_surface"
         case firstPageTemplateRaw = "first_page_template"
+        case firstPageWidthPt = "first_page_width_pt"
+        case firstPageHeightPt = "first_page_height_pt"
         case tags
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.folderId = try c.decodeIfPresent(String.self, forKey: .folderId)
+        self.isPinned = try c.decode(Bool.self, forKey: .isPinned)
+        self.createdAt = try c.decode(Int64.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
+        self.pageCount = try c.decode(Int.self, forKey: .pageCount)
+        self.firstPageId = try c.decodeIfPresent(String.self, forKey: .firstPageId)
+        self.firstPageSurfaceRaw = try c.decode(UInt8.self, forKey: .firstPageSurfaceRaw)
+        self.firstPageTemplateRaw = try c.decode(UInt8.self, forKey: .firstPageTemplateRaw)
+        self.firstPageWidthPt = try c.decodeIfPresent(Float.self, forKey: .firstPageWidthPt) ?? 612.0
+        self.firstPageHeightPt = try c.decodeIfPresent(Float.self, forKey: .firstPageHeightPt) ?? 792.0
+        self.tags = try c.decode([TagItem].self, forKey: .tags)
+    }
+
+    public var isFirstPageLandscape: Bool {
+        firstPageWidthPt > firstPageHeightPt
     }
 
     public var coverSurface: NotatorTokens.PaperSurface {
@@ -391,6 +489,8 @@ public struct NotebookDetail: Codable, Sendable {
     public var firstPageId: String?
     public var firstPageSurfaceRaw: UInt8
     public var firstPageTemplateRaw: UInt8
+    public var firstPageWidthPt: Float
+    public var firstPageHeightPt: Float
     public var tags: [TagItem]
     public var pages: [PageSummary]
 
@@ -405,8 +505,28 @@ public struct NotebookDetail: Codable, Sendable {
         case firstPageId = "first_page_id"
         case firstPageSurfaceRaw = "first_page_surface"
         case firstPageTemplateRaw = "first_page_template"
+        case firstPageWidthPt = "first_page_width_pt"
+        case firstPageHeightPt = "first_page_height_pt"
         case tags
         case pages
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.folderId = try c.decodeIfPresent(String.self, forKey: .folderId)
+        self.isPinned = try c.decode(Bool.self, forKey: .isPinned)
+        self.createdAt = try c.decode(Int64.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
+        self.pageCount = try c.decode(Int.self, forKey: .pageCount)
+        self.firstPageId = try c.decodeIfPresent(String.self, forKey: .firstPageId)
+        self.firstPageSurfaceRaw = try c.decode(UInt8.self, forKey: .firstPageSurfaceRaw)
+        self.firstPageTemplateRaw = try c.decode(UInt8.self, forKey: .firstPageTemplateRaw)
+        self.firstPageWidthPt = try c.decodeIfPresent(Float.self, forKey: .firstPageWidthPt) ?? 612.0
+        self.firstPageHeightPt = try c.decodeIfPresent(Float.self, forKey: .firstPageHeightPt) ?? 792.0
+        self.tags = try c.decode([TagItem].self, forKey: .tags)
+        self.pages = try c.decode([PageSummary].self, forKey: .pages)
     }
 }
 

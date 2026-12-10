@@ -190,13 +190,25 @@ bool  notator_notebook_remove_tag(NotatorEngine *engine, const char *notebook_id
 /* NotebookSummary JSON:
  * {"id":"...","title":"...","folder_id":null|"...", "is_pinned":false,
  *  "created_at":0,"updated_at":0,"page_count":1,"first_page_id":"...",
- *  "first_page_surface":0,"first_page_template":1,"tags":[{"id":"...","name":"..."}]} */
+ *  "first_page_surface":0,"first_page_template":1,
+ *  "first_page_width_pt":612.0,"first_page_height_pt":792.0,
+ *  "tags":[{"id":"...","name":"..."}]} */
 char *notator_notebook_create(
     NotatorEngine       *engine,
     const char          *title,
     const char          *folder_id_nullable,
     NotatorPaperSurface  surface,
     NotatorPaperTemplate template_kind
+);
+
+char *notator_notebook_create_with_size(
+    NotatorEngine       *engine,
+    const char          *title,
+    const char          *folder_id_nullable,
+    NotatorPaperSurface  surface,
+    NotatorPaperTemplate template_kind,
+    float                width_pt,
+    float                height_pt
 );
 
 /* Lists notebooks filtered by optional folder_id, tag_id, pinned_only, and case-insensitive search_query. */
