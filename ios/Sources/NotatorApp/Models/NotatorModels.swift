@@ -433,6 +433,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         activeStrokeWidthMM * 2.83465
     }
 
+    // Mirrors the sweep in NotatorEngine::apply_eraser_at. Rust adds each stroke's half-width.
+    var eraserRadiusPoints: Float { max(activeStrokeWidthPoints * 0.5, 4) }
+
     public mutating func applyPenPreset(at index: Int) {
         guard penPresets.indices.contains(index) else { return }
         let preset = penPresets[index]
@@ -949,15 +952,20 @@ public struct CanvasCamera: Equatable, Sendable {
 /// Live 120Hz Apple Pencil hover state.
 public struct PencilHoverState: Equatable, Sendable {
     public var isVisible: Bool = false
-    public var pagePosition: CGPoint = .zero
     public var viewPosition: CGPoint = .zero
     public var altitude: CGFloat = .pi / 2
     public var azimuth: CGFloat = 0
     public var rollAngle: CGFloat = 0
     public var zOffset: CGFloat = 0
-    public var hasHoveredEraseTarget: Bool = false
+    var isEraserContact = false
 
     public init() {}
+
+    init(eraserContact: CGPoint) {
+        isVisible = true
+        viewPosition = eraserContact
+        isEraserContact = true
+    }
 }
 
 /// Snapshot of scribble-erased stroke vertices for the 140ms ease-out dissolve animation on lift.

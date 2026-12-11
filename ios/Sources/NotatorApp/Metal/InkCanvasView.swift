@@ -371,7 +371,7 @@ final class MetalInkCanvasUIView: UIView {
                     updateRulerVisibility(toolSettings.isRulerVisible)
                 }
                 syncBrushToCore()
-                if hoverState.isVisible {
+                if hoverState.isVisible || eraserContact != nil {
                     requestRedraw()
                 }
             }
@@ -586,6 +586,16 @@ final class MetalInkCanvasUIView: UIView {
 
     // 120Hz hover state & graceful low-latency prediction tracking
     private var hoverState = PencilHoverState()
+    private var eraserContact: CGPoint?
+
+    var cursorState: PencilHoverState {
+        guard toolSettings.activeTool == .eraser else { return hoverState }
+        if let eraserContact {
+            return PencilHoverState(eraserContact: eraserContact)
+        }
+        guard hoverState.isVisible, store?.canPreviewEraser(on: currentPage.id) == true else { return .init() }
+        return hoverState
+    }
     private var lastTouchSamplePagePt: CGPoint = .zero
     private var prevTouchSamplePagePt: CGPoint = .zero
     private var prev2TouchSamplePagePt: CGPoint = .zero
@@ -792,6 +802,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     func tearDownInputLoops() {
+        if eraserContact != nil, let touch = activeStylusTouch {
+            finishActiveStroke(cancelled: true, touch: touch, event: nil)
+        }
+        hoverState = .init()
         if store?.isBenchmarkRunning == true, store?.canvasView === self { store?.cancelBenchmark() }
         lastDisplayLinkTargetTimestamp = 0
         displayLinkProxy?.stop()
@@ -2244,7 +2258,7 @@ final class MetalInkCanvasUIView: UIView {
             deskColor: Color.rgbaFloat(hex: deskHex),
             bridge: bridge,
             dissolvingVertices: dissolvingGroups,
-            hoverState: hoverState,
+            hoverState: cursorState,
             straightedge: straightedge,
             isDarkAppearance: isDark,
             toolSettings: toolSettings,
@@ -3060,6 +3074,7 @@ final class MetalInkCanvasUIView: UIView {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         switch recognizer.state {
         case .began, .changed:
+            guard eraserContact == nil else { return }
             let now = CACurrentMediaTime()
             let rawViewPt = recognizer.location(in: self)
             let rawZ = min(max(recognizer.zOffset, 0.0), 1.0)
@@ -3096,14 +3111,6 @@ final class MetalInkCanvasUIView: UIView {
                 hoverState.rollAngle = rawRoll
             }
 
-            // Multi-page-aware local page coordinate for accurate stroke-eraser hover highlights.
-            let docPt = camera.screenToPage(hoverState.viewPosition)
-            let hoveredLayout = hitTestPageLayout(forDocPoint: docPt) ?? activePageLayout
-            let pagePt = CGPoint(
-                x: docPt.x - hoveredLayout.docFrame.minX,
-                y: docPt.y - hoveredLayout.docFrame.minY
-            )
-            hoverState.pagePosition = pagePt
             lastHoverMoveTime = now
 
             // Pre-warm ProMotion 120Hz before touch-down as Apple Pencil descends within ~5mm of glass!
@@ -3111,23 +3118,10 @@ final class MetalInkCanvasUIView: UIView {
                 keepWarmUntil = max(keepWarmUntil, now + 0.35)
             }
 
-            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke &&
-                hoveredLayout.page.id == currentPage.id
-            {
-                var hitCount = 0
-                let radiusPt = max(toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
-                bridge.withHoverHitVertices(x: Float(pagePt.x), y: Float(pagePt.y), radiusPt: radiusPt) { buf in
-                    hitCount = buf.count
-                }
-                hoverState.hasHoveredEraseTarget = hitCount > 0
-            } else {
-                hoverState.hasHoveredEraseTarget = false
-            }
             requestRedraw()
 
         case .ended, .cancelled, .failed:
             hoverState.isVisible = false
-            hoverState.hasHoveredEraseTarget = false
             requestRedraw()
 
         default:
@@ -3534,6 +3528,9 @@ final class MetalInkCanvasUIView: UIView {
         syncBrushToCore()
 
         let coalescedBegan = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedBegan?.last ?? touch).preciseLocation(in: self)
+        }
         let res: NotatorStrokeUpdateResult
         if let coalesced = coalescedBegan, coalesced.count > 1 {
             _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false))
@@ -3595,6 +3592,9 @@ final class MetalInkCanvasUIView: UIView {
         // Capture full 240Hz coalesced samples (reusing pre-allocated scratch buffer -> 0 heap allocs)
         coalescedScratch.removeAll(keepingCapacity: true)
         let coalescedMoved = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedMoved?.last ?? touch).preciseLocation(in: self)
+        }
         if let coalesced = coalescedMoved, !coalesced.isEmpty {
             for cTouch in coalesced {
                 coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
@@ -3780,6 +3780,7 @@ final class MetalInkCanvasUIView: UIView {
         // Keep ProMotion display link warm for 450ms between letters/words (0% GPU while `!needsRender`).
         keepWarmUntil = now + 0.45
         activeStylusTouch = nil
+        eraserContact = nil
         lastReportedAutoFade = false
 
         if lassoDragMode != .none {

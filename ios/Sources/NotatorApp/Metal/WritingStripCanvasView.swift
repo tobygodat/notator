@@ -89,7 +89,7 @@ final class WritingStripCanvasUIView: UIView {
             if oldValue != toolSettings {
                 panGesture?.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
                 syncBrushToCore()
-                if hoverState.isVisible {
+                if hoverState.isVisible || eraserContact != nil {
                     requestRedraw()
                 }
             }
@@ -126,6 +126,16 @@ final class WritingStripCanvasUIView: UIView {
     private var estimatedScratch: [NotatorInputSample] = []
     private var dissolvingGroups: [DissolvingVertices] = []
     private var hoverState = PencilHoverState()
+    private var eraserContact: CGPoint?
+
+    var cursorState: PencilHoverState {
+        guard toolSettings.activeTool == .eraser else { return hoverState }
+        if let eraserContact {
+            return PencilHoverState(eraserContact: eraserContact)
+        }
+        guard hoverState.isVisible, store?.canPreviewEraser(on: currentPage.id) == true else { return .init() }
+        return hoverState
+    }
 
     // Right-hand auto-advance zone indicator layers (pure CALayers -> zero hit-test interference)
     private let advanceZoneFillLayer = CALayer()
@@ -267,6 +277,7 @@ final class WritingStripCanvasUIView: UIView {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
+            hoverState = .init()
             cancelActiveStrokeIfNeeded()
             cancelTimers()
             stopGlide()
@@ -279,6 +290,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     func tearDown() {
+        hoverState = .init()
         cancelActiveStrokeIfNeeded()
         cancelTimers()
         stopGlide()
@@ -455,6 +467,7 @@ final class WritingStripCanvasUIView: UIView {
         guard activeStylusTouch != nil else { return }
         cancelHoldToSnapTimer()
         activeStylusTouch = nil
+        eraserContact = nil
         _ = bridge.strokeSetPredicted([])
         let dirty = bridge.strokeCancel()
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
@@ -717,7 +730,7 @@ final class WritingStripCanvasUIView: UIView {
             deskColor: Color.rgbaFloat(hex: deskHex),
             bridge: bridge,
             dissolvingVertices: dissolvingGroups,
-            hoverState: hoverState,
+            hoverState: cursorState,
             straightedge: StraightedgeState(isVisible: false),
             isDarkAppearance: isDark,
             toolSettings: toolSettings,
@@ -880,12 +893,10 @@ final class WritingStripCanvasUIView: UIView {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         switch recognizer.state {
         case .began, .changed:
+            guard eraserContact == nil else { return }
             let viewPt = recognizer.location(in: self)
-            let cam = stripState.camera(for: bounds.size)
-            let pagePt = cam.screenToPage(viewPt)
             hoverState.isVisible = true
             hoverState.viewPosition = viewPt
-            hoverState.pagePosition = pagePt
             hoverState.altitude = recognizer.altitudeAngle
             hoverState.azimuth = recognizer.azimuthAngle(in: self)
             hoverState.zOffset = recognizer.zOffset
@@ -895,21 +906,10 @@ final class WritingStripCanvasUIView: UIView {
                 hoverState.rollAngle = 0
             }
 
-            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke {
-                var hitCount = 0
-                let radiusPt = max(toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
-                bridge.withHoverHitVertices(x: Float(pagePt.x), y: Float(pagePt.y), radiusPt: radiusPt) { buf in
-                    hitCount = buf.count
-                }
-                hoverState.hasHoveredEraseTarget = hitCount > 0
-            } else {
-                hoverState.hasHoveredEraseTarget = false
-            }
             requestRedraw()
 
         case .ended, .cancelled, .failed:
             hoverState.isVisible = false
-            hoverState.hasHoveredEraseTarget = false
             requestRedraw()
 
         default:
@@ -988,7 +988,11 @@ final class WritingStripCanvasUIView: UIView {
         syncBrushToCore()
 
         let res: NotatorStrokeUpdateResult
-        if let coalesced = event?.coalescedTouches(for: touch), coalesced.count > 1 {
+        let coalescedBegan = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedBegan?.last ?? touch).preciseLocation(in: self)
+        }
+        if let coalesced = coalescedBegan, coalesced.count > 1 {
             let s0 = makeInputSample(from: coalesced[0], camera: cam, isPredicted: false)
             recordStrokePageX(CGFloat(s0.x))
             _ = bridge.strokeBegin(s0)
@@ -1016,7 +1020,11 @@ final class WritingStripCanvasUIView: UIView {
         let pagePt = cam.screenToPage(touch.preciseLocation(in: self))
 
         coalescedScratch.removeAll(keepingCapacity: true)
-        if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
+        let coalescedMoved = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedMoved?.last ?? touch).preciseLocation(in: self)
+        }
+        if let coalesced = coalescedMoved, !coalesced.isEmpty {
             for cTouch in coalesced {
                 let s = makeInputSample(from: cTouch, camera: cam, isPredicted: false)
                 recordStrokePageX(CGFloat(s.x))
@@ -1098,6 +1106,7 @@ final class WritingStripCanvasUIView: UIView {
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
         cancelHoldToSnapTimer()
         activeStylusTouch = nil
+        eraserContact = nil
         _ = bridge.strokeSetPredicted([])
 
         if cancelled {

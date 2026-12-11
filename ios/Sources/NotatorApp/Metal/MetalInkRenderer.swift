@@ -1179,28 +1179,31 @@ final class MetalInkRenderer {
         }
 
         // Layer 3C: Stroke Eraser hover target highlight
-        if state.hoverState.isVisible &&
-            state.toolSettings.activeTool == .eraser &&
-            state.toolSettings.eraserMode == .stroke
-        {
-            let radiusPt = max(state.toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
-            state.bridge.withHoverHitVertices(
-                x: Float(state.hoverState.pagePosition.x),
-                y: Float(state.hoverState.pagePosition.y),
-                radiusPt: radiusPt
-            ) { hitBuf in
-                guard !hitBuf.isEmpty else { return }
-                encodeVertices(
-                    hitBuf,
-                    pipeline: shaders.inkPipeline,
-                    encoder: encoder,
-                    viewProj: viewProj,
-                    page: activePage,
-                    zoom: zoomF,
-                    opacityScale: 1.0,
-                    overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
-                    arena: &arena
-                )
+        var hasEraseTarget = false
+        if state.hoverState.isVisible, !state.hoverState.isEraserContact,
+           state.toolSettings.activeTool == .eraser, state.toolSettings.eraserMode == .stroke,
+           state.page.id == activePage.id {
+            let point = state.camera.screenToPage(state.hoverState.viewPosition)
+            if activeLayout.docFrame.contains(point) {
+                state.bridge.withHoverHitVertices(
+                    x: Float(point.x - activePageOrigin.x),
+                    y: Float(point.y - activePageOrigin.y),
+                    radiusPt: state.toolSettings.eraserRadiusPoints
+                ) { hitBuf in
+                    guard !hitBuf.isEmpty else { return }
+                    hasEraseTarget = true
+                    encodeVertices(
+                        hitBuf,
+                        pipeline: shaders.inkPipeline,
+                        encoder: encoder,
+                        viewProj: viewProj,
+                        page: activePage,
+                        zoom: zoomF,
+                        opacityScale: 1.0,
+                        overrideColor: SIMD4<Float>(0xD9 / 255.0, 0x77 / 255.0, 0x57 / 255.0, 0.30),
+                        arena: &arena
+                    )
+                }
             }
         }
 
@@ -1224,7 +1227,7 @@ final class MetalInkRenderer {
 
         // Layer 3F: 120Hz Apple Pencil Hover Cursor / Tilted Nib Ellipse / Dashed Eraser Ring
         if state.hoverState.isVisible {
-            encodeHoverCursor(encoder: encoder, state: state, activePage: activePage)
+            encodeHoverCursor(encoder: encoder, state: state, activePage: activePage, hasEraseTarget: hasEraseTarget)
         }
 
         encoder.endEncoding()
@@ -1756,7 +1759,12 @@ final class MetalInkRenderer {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
-    private func encodeHoverCursor(encoder: MTLRenderCommandEncoder, state: FrameState, activePage: PageSummary) {
+    private func encodeHoverCursor(
+        encoder: MTLRenderCommandEncoder,
+        state: FrameState,
+        activePage: PageSummary,
+        hasEraseTarget: Bool
+    ) {
         let hover = state.hoverState
         let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 2.2)
         let tiltFactor = max(0.24, sin(hover.altitude))
@@ -1776,14 +1784,16 @@ final class MetalInkRenderer {
 
         switch state.toolSettings.activeTool {
         case .eraser:
-            rx = Float(max(baseRadius, 9.0))
+            rx = state.toolSettings.eraserRadiusPoints * Float(state.camera.zoom)
             ry = rx
-            cursorKind = 4
+            cursorKind = hover.isEraserContact || rx < 7 ? 0 : 4
             nibRotation = 0
             ringColor = paperIsDark
                 ? SIMD4<Float>(0.95, 0.94, 0.91, 0.88)
                 : SIMD4<Float>(0.22, 0.21, 0.19, 0.85)
-            fillColor = SIMD4<Float>(0.85, 0.47, 0.34, hover.hasHoveredEraseTarget ? 0.24 : 0.06)
+            fillColor = hover.isEraserContact
+                ? .zero
+                : SIMD4<Float>(0.85, 0.47, 0.34, hasEraseTarget ? 0.24 : 0.06)
 
         case .highlighter:
             // Rounded flat chisel rectangle rotated with hand azimuth + Pencil Pro barrel roll.
@@ -1850,7 +1860,7 @@ final class MetalInkRenderer {
             viewportSize: SIMD2<Float>(Float(state.viewSize.width), Float(state.viewSize.height)),
             centerScreen: SIMD2<Float>(Float(hover.viewPosition.x), Float(hover.viewPosition.y)),
             radiiScreen: SIMD2<Float>(rx, ry),
-            shadowOffsetScreen: shadowOffset,
+            shadowOffsetScreen: hover.isEraserContact ? .zero : shadowOffset,
             rotationRad: nibRotation,
             cursorKind: cursorKind,
             zOffset: z,

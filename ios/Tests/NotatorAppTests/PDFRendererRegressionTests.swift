@@ -777,6 +777,62 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertEqual(fixture.renderer.renderOffscreen(into: target, state: frame).dirtyTileCount, 0)
     }
 
+    func testStrokeEraserHoverHighlightsOnlyInkThatContactWouldErase() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        let bridge = fixture.bridge
+        var pen = ToolSettings()
+        pen.penTip = .fineliner
+        pen.activeStrokeWidthMM = 0.8
+        bridge.setBrush(pen.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(bridge: bridge, points: [(240, 125), (320, 125), (400, 125)], tStart: 1)
+
+        var eraser = ToolSettings()
+        eraser.activeTool = .eraser
+        eraser.activeStrokeWidthMM = 2
+        bridge.setBrush(eraser.toCBrushConfig(for: .purePaper))
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: bridge, toolSettings: eraser)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let unmarked = readPixel(target, x: 350, y: 125)
+        XCTAssertLessThan(unmarked.r, 180)
+
+        for y in [133, 128] {
+            let point = CGPoint(x: 300, y: y)
+            frame.hoverState.isVisible = true
+            frame.hoverState.viewPosition = point
+            fixture.renderer.renderOffscreen(into: target, state: frame)
+            // Sample well away from the cursor to isolate the whole-stroke highlight.
+            let highlighted = readPixel(target, x: 350, y: 125).maxChannelDelta(from: unmarked) > 8
+            let contact = bridge.strokeBegin(makeSample(x: 300, y: Float(y), t: 2))
+            let erased = contact.committed_changed != 0
+            _ = bridge.strokeCancel()
+            XCTAssertEqual(erased, y == 128)
+            XCTAssertEqual(highlighted, erased, "Eraser at y=\(y)")
+        }
+
+        // An overlapping contact must not highlight a stroke. A 2 mm eraser has a 4 pt
+        // minimum radius, which should occupy 12 screen points here.
+        frame.camera = CanvasCamera(offset: CGPoint(x: -600, y: -250), zoom: 3)
+        frame.hoverState = .init()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let plainLine = readPixel(target, x: 450, y: 125)
+        let plainPaper = readPixel(target, x: 300, y: 137)
+        frame.hoverState = PencilHoverState(eraserContact: CGPoint(x: 300, y: 125))
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(readPixel(target, x: 450, y: 125), plainLine)
+        XCTAssertGreaterThan(readPixel(target, x: 300, y: 137).maxChannelDelta(from: plainPaper), 40)
+        XCTAssertEqual(readPixel(target, x: 300, y: 144), plainPaper)
+
+        frame.hoverState = .init()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(readPixel(target, x: 300, y: 137), plainPaper)
+    }
+
     func testShortPencilLiftUploadsOnlyNewInkInWarmPaperTile() throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)

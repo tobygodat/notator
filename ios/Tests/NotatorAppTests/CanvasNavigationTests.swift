@@ -119,8 +119,10 @@ final class CanvasNavigationTests: XCTestCase {
 
     private final class Finger: UITouch {
         var point = CGPoint.zero
-        override var type: TouchType { .direct }
+        var kind: TouchType = .direct
+        override var type: TouchType { kind }
         override func location(in view: UIView?) -> CGPoint { point }
+        override func preciseLocation(in view: UIView?) -> CGPoint { point }
     }
 
     private final class PredictionEvent: UIEvent {
@@ -128,6 +130,53 @@ final class CanvasNavigationTests: XCTestCase {
         override func predictedTouches(for touch: UITouch) -> [UITouch]? {
             requests += 1
             return nil
+        }
+    }
+
+    private final class EraserEvent: UIEvent {
+        let latest = Finger()
+        let prediction = Finger()
+        override func coalescedTouches(for touch: UITouch) -> [UITouch]? { [touch, latest] }
+        override func predictedTouches(for touch: UITouch) -> [UITouch]? { [prediction] }
+    }
+
+    func testEraserTracksLatestRealContactUntilCancelLiftOrTeardown() throws {
+        try withNotebook { store in
+            store.toolSettings.activeTool = .eraser
+            store.toolSettings.drawWithFinger = true
+            let view = try canvas(store)
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            store.attachWritingStripView(strip)
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            for surface in [view as UIView, strip] {
+                var cursor: PencilHoverState { surface === view ? view.cursorState : strip.cursorState }
+                let touch = Finger()
+                touch.point = CGPoint(x: 380, y: 90)
+                let event = EraserEvent()
+                event.prediction.point = CGPoint(x: 550, y: 90)
+                for kind in [UITouch.TouchType.direct, .pencil] {
+                    touch.kind = kind
+                    event.latest.point = CGPoint(x: 405, y: 96)
+                    surface.touchesBegan([touch], with: event)
+                    XCTAssertTrue(cursor.isEraserContact)
+                    XCTAssertEqual(cursor.viewPosition, event.latest.point)
+                    event.latest.point.x += 32
+                    surface.touchesMoved([touch], with: event)
+                    XCTAssertEqual(cursor.viewPosition, event.latest.point)
+                    surface.touchesCancelled([touch], with: nil)
+                    XCTAssertFalse(cursor.isVisible)
+
+                    surface.touchesBegan([touch], with: nil)
+                    XCTAssertEqual(cursor.viewPosition, touch.point)
+                    surface.touchesEnded([touch], with: nil)
+                    XCTAssertFalse(cursor.isVisible)
+                }
+                surface.touchesBegan([touch], with: nil)
+                XCTAssertTrue(cursor.isVisible)
+                if surface === view { view.tearDownInputLoops() } else { strip.tearDown() }
+                XCTAssertFalse(cursor.isVisible)
+            }
         }
     }
 

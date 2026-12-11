@@ -563,6 +563,11 @@ public final class NotatorStore {
         }
     }
 
+    func canPreviewEraser(on pageId: String) -> Bool {
+        !isMainCanvasStrokeActive && !isWritingStripStrokeActive &&
+            openedBridgePageId == pageId && activePage?.id == pageId
+    }
+
     /// A scrolling surface can display a new page before the engine has switched to it.
     @discardableResult
     public func commitActivePageOpenIfNeeded(for expectedPageId: String? = nil) -> Bool {
