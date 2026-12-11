@@ -743,16 +743,18 @@ final class WritingStripCanvasUIView: UIView {
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
+            isWriting: activeStylusTouch != nil,
             allowTilePrefetch: false,
             pruneCache: false,
             allowPDFDetailUpgrade: false,
             benchmarkFrameId: -1
         )
-        renderer.render(
+        let metrics = renderer.render(
             into: metalLayer,
             preacquiredDrawable: preacquiredDrawable,
             state: state
         )
+        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles { needsRender = true }
     }
 
     private func syncBrushToCore() {

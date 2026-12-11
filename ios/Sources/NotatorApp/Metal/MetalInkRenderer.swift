@@ -15,6 +15,29 @@ struct PageLayoutFrame: Equatable, Sendable {
     let index: Int
 }
 
+extension Array where Element == PageLayoutFrame {
+    // The page stack is ordered and non-overlapping. Keep both scrolling and
+    // rendering proportional to the visible range, even in a large textbook.
+    func firstPageEnding(atOrAfter y: CGFloat) -> Int {
+        var low = startIndex, high = endIndex
+        while low < high {
+            let mid = low + (high - low) / 2
+            if self[mid].docFrame.maxY < y { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+
+    func nearestPageIndex(toY y: CGFloat) -> Int? {
+        guard !isEmpty else { return nil }
+        let next = firstPageEnding(atOrAfter: y)
+        if next == endIndex { return endIndex - 1 }
+        if next > 0, y - self[next - 1].docFrame.maxY <= self[next].docFrame.minY - y {
+            return next - 1
+        }
+        return next
+    }
+}
+
 /// Demand-driven 3-layer Metal Ink Renderer streaming zero-copy `NotatorInkVertex` buffers
 /// straight from Rust `notator-core`:
 /// - Layer 1: Paper template + Committed 512x512 LRU Tile Cache (dirty-rect re-rasterized only on change)
@@ -81,6 +104,8 @@ final class MetalInkRenderer {
         var vertexUploadBytes: Int?
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
+        var annotationQueries = 0
+        var deferredForGPU = false
         var hasRemainingDirtyTiles: Bool = false
         var nextDrawableWaitUs: Double = 0
         var encodeSubmitUs: Double = 0
@@ -266,6 +291,7 @@ final class MetalInkRenderer {
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
         var lockedTileZoom: CGFloat? = nil
+        var isWriting = false
         var allowTilePrefetch: Bool = false
         var pruneCache: Bool = true
         var allowPDFDetailUpgrade: Bool = true
@@ -348,7 +374,15 @@ final class MetalInkRenderer {
 
         let measureRender = state.benchmarkFrameId >= 0 && onFrameGPUCompleted != nil
         let renderStart = measureRender ? CACurrentMediaTime() : nil
-        inFlightSemaphore.wait()
+        // When both arenas are busy, keep accepting Pencil events. Retry with
+        // the latest ink on the next tick without touching the stamp or cache.
+        if waitUntilCompleted {
+            inFlightSemaphore.wait()
+        } else if inFlightSemaphore.wait(timeout: .now()) == .timedOut {
+            metrics.deferredForGPU = true
+            if state.benchmarkFrameId >= 0 { onFramePresented?(state.benchmarkFrameId, -1) }
+            return metrics
+        }
         if let renderStart { metrics.inFlightWaitMs = (CACurrentMediaTime() - renderStart) * 1000 }
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
@@ -416,7 +450,9 @@ final class MetalInkRenderer {
         // During a zoom gesture one flattened tile covers both layers at the locked LOD.
         var layerActivePaper = state.lockedTileZoom == nil || activeIsHL
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
-        for i in 0..<layouts.count {
+        let start = layouts.firstPageEnding(atOrAfter: visibleDocRect.minY)
+        for i in start..<layouts.endIndex {
+            if layouts[i].docFrame.minY > visibleDocRect.maxY { break }
             if layouts[i].docFrame.intersects(visibleDocRect) {
                 if i < minVisibleIdx { minVisibleIdx = i }
                 if i > maxVisibleIdx { maxVisibleIdx = i }
@@ -639,6 +675,8 @@ final class MetalInkRenderer {
                                       canDeferRefresh(existingHL) {
                                 hasRemainingDirtyTiles = true
                                 visibleUnderlayTilesScratch.append(existingHL)
+                            } else if usePDF && tileCache.isEmptyAnnotation(hlKey) {
+                                // No highlighter texture needed.
                             } else if !usePDF {
                                 if let tile = tileCache.tile(for: hlKey, pageRect: tileRect) {
                                     let wasRendered = tile.hasRenderedContent
@@ -656,11 +694,16 @@ final class MetalInkRenderer {
                             } else {
                                 let wasRendered = tileCache.existingTile(for: hlKey)?.hasRenderedContent ?? false
                                 var hasHL = false
+                                metrics.annotationQueries += 1
                                 state.bridge.withPageRectVertices(
                                     pageId: layout.page.id,
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_HIGHLIGHTER
                                 ) { hlBuf in
+                                    guard hlBuf.count >= 3 else {
+                                        tileCache.noteEmptyAnnotation(hlKey)
+                                        return
+                                    }
                                     guard let crop = annotationPixelBounds(hlBuf, in: tileRect),
                                           let tile = tileCache.tile(for: hlKey, pageRect: tileRect, pixelCrop: crop)
                                     else { return }
@@ -698,15 +741,19 @@ final class MetalInkRenderer {
                                       !refreshedPaperUnderlay && canDeferRefresh(existingInk) {
                                 hasRemainingDirtyTiles = true
                                 visibleTilesScratch.append(existingInk)
-                            } else {
+                            } else if !usePDF || !tileCache.isEmptyAnnotation(inkKey) {
                                 let wasRendered = tileCache.existingTile(for: inkKey)?.hasRenderedContent ?? false
                                 var hasInk = false
+                                metrics.annotationQueries += 1
                                 state.bridge.withPageRectVertices(
                                     pageId: layout.page.id,
                                     rect: queryRect,
                                     pass: NOTATOR_PASS_INK
                                 ) { inkBuf in
-                                    guard inkBuf.count >= 3 else { return }
+                                    guard inkBuf.count >= 3 else {
+                                        if usePDF { tileCache.noteEmptyAnnotation(inkKey) }
+                                        return
+                                    }
                                     // A paper tile reserves room for new pen stamps anywhere in the cell.
                                     let crop = usePDF ? annotationPixelBounds(inkBuf, in: tileRect) : nil
                                     guard (!usePDF || crop != nil),
@@ -808,19 +855,21 @@ final class MetalInkRenderer {
                 }
             }
 
-            // Always enqueue offscreen neighbor PDF base textures asynchronously on the background worker
-            // (0 ms main-thread cost) so scrolling onto the next page is instant and hitch-free.
-            let neighborPDFStart = max(0, minVisibleIdx - 1)
-            let neighborPDFEnd = min(layouts.count - 1, maxVisibleIdx + 1)
-            for idx in neighborPDFStart...neighborPDFEnd where idx < minVisibleIdx || idx > maxVisibleIdx {
-                let page = layouts[idx].page
-                if page.hasPDFBackground {
-                    _ = pdfTextureCache.baseTexture(for: page, priority: 2)
+            // Keep the current page sharp while the Pencil is down. Resume
+            // speculative work at lift, or immediately on pan.
+            if !state.isWriting {
+                let neighborPDFStart = max(0, minVisibleIdx - 1)
+                let neighborPDFEnd = min(layouts.count - 1, maxVisibleIdx + 1)
+                for idx in neighborPDFStart...neighborPDFEnd where idx < minVisibleIdx || idx > maxVisibleIdx {
+                    let page = layouts[idx].page
+                    if page.hasPDFBackground {
+                        _ = pdfTextureCache.baseTexture(for: page, priority: 2)
+                    }
                 }
-            }
-            let aheadIdx = state.scrollDirectionHint >= 0 ? (maxVisibleIdx + 2) : (minVisibleIdx - 2)
-            if layouts.indices.contains(aheadIdx), layouts[aheadIdx].page.hasPDFBackground {
-                _ = pdfTextureCache.baseTexture(for: layouts[aheadIdx].page, priority: 3)
+                let aheadIdx = state.scrollDirectionHint >= 0 ? (maxVisibleIdx + 2) : (minVisibleIdx - 2)
+                if layouts.indices.contains(aheadIdx), layouts[aheadIdx].page.hasPDFBackground {
+                    _ = pdfTextureCache.baseTexture(for: layouts[aheadIdx].page, priority: 3)
+                }
             }
 
             // On clean frames (0 visible dirty tiles) outside active strokes/pinches, opportunistically

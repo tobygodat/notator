@@ -1009,10 +1009,9 @@ final class MetalInkCanvasUIView: UIView {
 
     private func hitTestPageLayout(forDocPoint docPt: CGPoint) -> PageLayoutFrame? {
         guard !pageLayouts.isEmpty else { return nil }
-        for layout in pageLayouts {
-            if layout.docFrame.contains(docPt) {
-                return layout
-            }
+        let candidate = pageLayouts.firstPageEnding(atOrAfter: docPt.y)
+        if candidate < pageLayouts.endIndex, pageLayouts[candidate].docFrame.contains(docPt) {
+            return pageLayouts[candidate]
         }
         // Nearest page by clamped Euclidean distance when touching in the gap or margin
         var best = pageLayouts[0]
@@ -1039,24 +1038,8 @@ final class MetalInkCanvasUIView: UIView {
         guard pageLayouts.count > 1, bounds.height > 10 else { return }
 
         let centerDocY = camera.screenToPage(CGPoint(x: bounds.midX, y: bounds.midY)).y
-        var targetIndex = activePageIndexInStack
-        var bestDist = CGFloat.greatestFiniteMagnitude
-
-        for layout in pageLayouts {
-            let f = layout.docFrame
-            if centerDocY >= f.minY && centerDocY <= f.maxY {
-                targetIndex = layout.index
-                bestDist = 0
-                break
-            }
-            let dist = centerDocY < f.minY ? (f.minY - centerDocY) : (centerDocY - f.maxY)
-            if dist < bestDist {
-                bestDist = dist
-                targetIndex = layout.index
-            }
-        }
-
-        guard targetIndex != activePageIndexInStack, pageLayouts.indices.contains(targetIndex) else { return }
+        guard let targetIndex = pageLayouts.nearestPageIndex(toY: centerDocY),
+              targetIndex != activePageIndexInStack else { return }
         activePageIndexInStack = targetIndex
         currentPage = pageLayouts[targetIndex].page
         let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
@@ -2281,6 +2264,7 @@ final class MetalInkCanvasUIView: UIView {
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
+            isWriting: isStrokeActive,
             allowTilePrefetch: !isStrokeActive && !isCameraMoving,
             pruneCache: store?.isScratchPaper != true,
             allowPDFDetailUpgrade: !isCameraMoving && !isStrokeActive,
@@ -2295,7 +2279,12 @@ final class MetalInkCanvasUIView: UIView {
             acquireDrawable: acquireDrawable,
             state: state
         )
-        if metrics.hasRemainingDirtyTiles {
+        if metrics.deferredForGPU {
+            pendingFastStampRect = fastStampRect
+            pendingFastStampPageId = fastStampPageId
+            if isBenchmarkActive { benchmarkDrawableMisses += 1 }
+        }
+        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles {
             needsRender = true
         }
         if writingStripTargetPageRect != nil {

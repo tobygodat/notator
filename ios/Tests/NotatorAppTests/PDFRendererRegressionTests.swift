@@ -2,6 +2,7 @@ import CNotatorCore
 import CoreGraphics
 import Foundation
 import Metal
+import QuartzCore
 import XCTest
 @testable import NotatorApp
 
@@ -19,6 +20,53 @@ final class PDFRendererRegressionTests: XCTestCase {
                 max(abs(Int(g) - Int(other.g)), abs(Int(b) - Int(other.b)))
             )
         }
+    }
+
+    func testLongPageStackFindsVisibleRowsAndKeepsGapTiesOnPreviousPage() throws {
+        let fixture = try makeFixture(device: requireMetalDevice())
+        defer { fixture.cleanup() }
+        let layouts = (0..<2000).map { index in
+            PageLayoutFrame(page: fixture.page0, docFrame: CGRect(
+                x: 0, y: index * 816, width: 612, height: 792
+            ), index: index)
+        }
+        XCTAssertEqual(layouts.nearestPageIndex(toY: -120), 0)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 792), 0)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 804), 0)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 805), 1)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 816 * 1700 + 100), 1700)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 816 * 3000), 1999)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 816 * 3000), layouts.endIndex)
+    }
+
+    func testBusyGPUDefersCanvasWithoutConsumingTheNextDrawable() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        let event = try XCTUnwrap(device.makeSharedEvent())
+        let blocker = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
+        let frame = makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        let layer = CAMetalLayer()
+        var acquisitions = 0
+        blocker.encodeWaitForEvent(event, value: 1)
+        blocker.commit()
+        defer { event.signaledValue = 1 }
+        // Safety release if a regression reintroduces a blocking main-thread wait.
+        nonisolated(unsafe) let gate = event
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { gate.signaledValue = 1 }
+        for id in 0..<3 {
+            let result = renderer.render(into: layer, acquireDrawable: {
+                acquisitions += 1
+                return nil
+            }, state: frame)
+            XCTAssertEqual(result.deferredForGPU, id == 2)
+        }
+        XCTAssertEqual(acquisitions, 2)
+        event.signaledValue = 1
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        let recovered = renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertFalse(recovered.deferredForGPU)
     }
 
     // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
@@ -72,6 +120,13 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         XCTAssertEqual(penMetrics.dirtyTileCount, 1)
         XCTAssertEqual(fixture.renderer.tileCache.tileCount, 1)
+        XCTAssertGreaterThan(penMetrics.annotationQueries, 1)
+        let repeated = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: penSettings)
+        )
+        XCTAssertEqual(repeated.annotationQueries, 0)
+        XCTAssertEqual(repeated.dirtyTileCount, 0)
 
         // 4. Warm overlapping Yellow Highlighters -> 0 PDF rasterizations, non-compounding + black text preserved.
         var hlSettings = ToolSettings()
