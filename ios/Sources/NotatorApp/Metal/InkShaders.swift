@@ -1004,6 +1004,11 @@ final class InkShaderLibrary {
     };
 
     inline float hoverShapeSDF(float2 p, float2 r, uint kind) {
+        // The ellipse approximation saturates at the radius. For a sub-point
+        // eraser that would paint the entire cursor quad as part of the ring.
+        if (kind == 0u && r.x == r.y) {
+            return length(p) - r.x;
+        }
         if (kind == 3u) {
             // Rounded flat chisel rectangle for Highlighter
             float corner = min(r.x, r.y) * 0.42;
@@ -1041,7 +1046,7 @@ final class InkShaderLibrary {
                                       constant HoverCursorUniforms& u [[buffer(0)]]) {
         float c = cos(-u.rotationRad);
         float s = sin(-u.rotationRad);
-        float2 r = max(u.radiiScreen, float2(2.0));
+        float2 r = max(u.radiiScreen, float2(u.cursorKind == 0u ? 0.01 : 2.0));
         float z = clamp(u.zOffset, 0.0, 1.0);
         // Stronger focus & contrast as Pencil descends toward the glass (`z -> 0`)
         float proximity = 1.0 - z * 0.48;

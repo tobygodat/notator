@@ -2353,7 +2353,10 @@ final class MetalInkCanvasUIView: UIView {
 
         // Single finger tap wakes auto-faded floating chrome (or clears lasso) without stealing finger-draw dots
         singleFingerWakeTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
-        singleFingerWakeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        singleFingerWakeTap.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
         // A finger tap can also be an ink dot. Let the canvas finish that stroke.
         singleFingerWakeTap.cancelsTouchesInView = false
         singleFingerWakeTap.delaysTouchesEnded = false
@@ -2389,7 +2392,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func shouldAcceptDoubleTap() -> Bool {
-        guard !toolSettings.drawWithFinger,
+        guard !toolSettings.drawWithFinger, store?.spaceInsertionPageID == nil,
               activeStylusTouch == nil,
               rulerTouches.isEmpty,
               bridge.lassoSelectedCount() == 0
@@ -3061,6 +3064,11 @@ final class MetalInkCanvasUIView: UIView {
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
         guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
+        if let store, store.spaceInsertionPageID != nil {
+            let point = screenToActivePage(recognizer.location(in: self))
+            store.insertSpace(at: point, on: currentPage.id)
+            return
+        }
         if didStartFingerStrokeForCurrentTap {
             didStartFingerStrokeForCurrentTap = false
             return
@@ -3364,6 +3372,9 @@ final class MetalInkCanvasUIView: UIView {
         if isCameraPhysicsActive {
             stopCameraPhysics()
         }
+
+        // Wait for a completed tap. Panning or lifting a palm must never move ink.
+        if store?.spaceInsertionPageID != nil { return }
 
         // 1. Direct finger touches on the visible straightedge take priority for ruler drag/rotate
         //    (independently of Apple Pencil so left hand can position ruler while Pencil draws along it).
@@ -3735,7 +3746,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
-        defer { recoverOutOfBoundsIfIdle() }
+        defer {
+            store?.finishTemporaryEraserStroke()
+            recoverOutOfBoundsIfIdle()
+        }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
@@ -3984,9 +3998,10 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // Never allow touch gesture recognizers to intercept Apple Pencil touches
+        // Only an explicit one-shot command may consume a Pencil tap.
         if touch.type == .pencil {
-            return gestureRecognizer is UIHoverGestureRecognizer
+            return gestureRecognizer is UIHoverGestureRecognizer ||
+                (gestureRecognizer === singleFingerWakeTap && store?.spaceInsertionPageID != nil)
         }
 
         // Never allow finger gestures while an Apple Pencil stroke is actively drawing
@@ -4022,7 +4037,8 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
             }
 
             // When "Draw with Finger" is ON, don't let single-finger wake tap interfere with drawing dots
-            if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger {
+            if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger &&
+                store?.spaceInsertionPageID == nil {
                 return false
             }
 
@@ -4074,7 +4090,8 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
     }
 
     func performPencilAction(_ action: UIPencilPreferredAction, location: CGPoint?) {
-        guard let store, !store.isBenchmarkRunning, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
+        guard let store, !store.isBenchmarkRunning, !store.isUsingTemporaryEraser,
+              activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
         let hoverAnchor = hoverState.isVisible
             ? hoverState.viewPosition
             : (store.writingStripHoverLocation(in: self) ?? CGPoint(x: bounds.midX, y: bounds.midY))

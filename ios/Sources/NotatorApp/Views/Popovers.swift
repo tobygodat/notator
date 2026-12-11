@@ -431,7 +431,18 @@ struct ToolSettingsPopover: View {
             case .eraser:
                 eraserControls
             case .lasso:
-                EmptyView()
+                Button {
+                    store.beginSpaceInsertion()
+                } label: {
+                    Label("Insert Space", systemImage: "arrow.up.and.down")
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.inkPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityHint("Tap a gap to move the ink below it down one line.")
+                .disabled(store.activePage?.hasPDFBackground != false)
             }
         }
         .padding(NotatorTokens.Layout.popoverPadding)
@@ -644,7 +655,34 @@ struct ToolSettingsPopover: View {
             title: \.displayName
         )
 
-        Divider().overlay(NotatorTokens.borderSubtle)
+        if store.toolSettings.eraserMode == .precision {
+            let sizes = store.toolSettings.quickSizePresetsMM
+            HStack(spacing: 8) {
+                ForEach(sizes.prefix(3).indices, id: \.self) { slot in
+                    let selected = store.toolSettings.selectedQuickSizeSlot == slot
+                    Button {
+                        store.toolSettings.selectedQuickSizeSlot = slot
+                    } label: {
+                        Text(String(format: "%.1f mm", sizes[slot]))
+                            .font(NotatorTokens.Typography.numericReadout)
+                            .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl,
+                                        in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(NotatorPressButtonStyle())
+                    .overlay {
+                        if selected && differentiateWithoutColor {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
+                        }
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        } else {
+            Divider().overlay(NotatorTokens.borderSubtle)
+        }
 
         Toggle("Auto-Deselect", isOn: $store.toolSettings.eraserAutoDeselect)
             .font(NotatorTokens.Typography.menuRow)
@@ -819,7 +857,9 @@ struct SizeSliderPopover: View {
                     } else {
                         Color(.sRGB, red: Double(rgba.x), green: Double(rgba.y), blue: Double(rgba.z), opacity: Double(rgba.w))
                     }
-                    let baseWidth = min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
+                    let baseWidth = store.toolSettings.activeTool == .eraser
+                        ? CGFloat(store.toolSettings.eraserRadiusPoints * 2)
+                        : min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
                     let isFountain = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .fountain
                     let isBrush = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .brush
                     let isHighlighter = store.toolSettings.activeTool == .highlighter

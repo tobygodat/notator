@@ -662,6 +662,12 @@ public final class NotatorBridge {
         return notator_redo(engine)
     }
 
+    func insertSpace(on page: PageSummary, at y: Float) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        let lineHeight = Float(WritingStripPageMetrics.metrics(for: page).lineHeight)
+        return page.id.withCString { notator_page_insert_space(engine, $0, y, lineHeight, page.heightPoints) }
+    }
+
     public func clearPage() -> NotatorRect {
         guard let engine else { return Self.emptyRect }
         return notator_page_clear(engine)

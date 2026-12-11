@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Single calm draggable floating pen dock (58pt height, 29pt radius, Bottom-Center default).
 /// Uses `AnyLayout` to preserve view identity and drag velocity across edge snaps,
@@ -127,6 +128,7 @@ struct FloatingPenDock: View {
 
     private func toolButton(_ tool: ToolKind) -> some View {
         let isActive = store.toolSettings.activeTool == tool
+        let cancelSpace = tool == .lasso && store.spaceInsertionPageID != nil
         let showRulerDot = isActive && store.toolSettings.isRulerVisible && (tool == .pen || tool == .pencil || tool == .highlighter)
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
@@ -150,7 +152,7 @@ struct FloatingPenDock: View {
                             enabled: !reduceMotion
                         ))
                 }
-                Image(systemName: tool.symbolName)
+                Image(systemName: cancelSpace ? "xmark" : tool.symbolName)
                     .font(.system(size: 19, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
 
@@ -165,8 +167,15 @@ struct FloatingPenDock: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorPressButtonStyle())
+        .overlay {
+            if tool == .eraser {
+                EraserDockTarget(store: store, reduceMotion: reduceMotion)
+                    .accessibilityHidden(true)
+            }
+        }
         .popoverAnchor(.tool(tool))
-        .accessibilityLabel(tool.displayName)
+        .accessibilityLabel(cancelSpace ? "Cancel Insert Space" : tool.displayName)
+        .accessibilityHint(tool == .eraser ? "Hold with one finger to erase with Apple Pencil until you release." : "")
         .accessibilityValue(showRulerDot ? "Straightedge active" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
@@ -280,6 +289,7 @@ struct FloatingPenDock: View {
     private var dockRepositionGesture: some Gesture {
         DragGesture(minimumDistance: 16, coordinateSpace: .named("NotatorChrome"))
             .onChanged { value in
+                guard !store.isUsingTemporaryEraser else { return }
                 if store.activePopover != .none {
                     withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
                         store.activePopover = .none
@@ -288,6 +298,7 @@ struct FloatingPenDock: View {
                 dragOffset = value.translation
             }
             .onEnded { value in
+                guard dragOffset != .zero else { return }
                 let projectedX = value.location.x + NotatorTokens.Motion.project(velocity: value.velocity.width)
                 let projectedY = value.location.y + NotatorTokens.Motion.project(velocity: value.velocity.height)
 
@@ -309,5 +320,76 @@ struct FloatingPenDock: View {
                     dragOffset = .zero
                 }
             }
+    }
+}
+
+// Keep the hold local to the 44 pt dock target. UIKit can distinguish a finger
+// from Pencil and reject palm-sized contacts before starting the hold timer.
+struct EraserDockTarget: UIViewRepresentable {
+    let store: NotatorStore
+    let reduceMotion: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap))
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:)))
+        hold.minimumPressDuration = 0.28
+        hold.allowableMovement = 12
+        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tap.delegate = context.coordinator
+        hold.delegate = context.coordinator
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
+        return view
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(store: store, reduceMotion: reduceMotion) }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.reduceMotion = reduceMotion
+    }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.store.endTemporaryEraser()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let store: NotatorStore
+        var reduceMotion: Bool
+
+        init(store: NotatorStore, reduceMotion: Bool) {
+            self.store = store
+            self.reduceMotion = reduceMotion
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard touch.type != .direct || touch.majorRadius <= 26 else { return false }
+            if gestureRecognizer is UILongPressGestureRecognizer {
+                return [.pen, .pencil, .highlighter].contains(store.toolSettings.activeTool)
+            }
+            return true
+        }
+
+        @objc func tap() {
+            guard !store.isMainCanvasStrokeActive, !store.isWritingStripStrokeActive else { return }
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                store.selectTool(.eraser)
+            }
+        }
+
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                switch gesture.state {
+                case .began:
+                    store.beginTemporaryEraser()
+                    if store.isUsingTemporaryEraser { UISelectionFeedbackGenerator().selectionChanged() }
+                case .ended, .failed, .cancelled:
+                    store.endTemporaryEraser()
+                default:
+                    break
+                }
+            }
+        }
     }
 }

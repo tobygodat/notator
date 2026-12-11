@@ -330,6 +330,21 @@ impl PageDocument {
         self.strokes.push(committed);
     }
 
+    fn translate_strokes(&mut self, ids: &[u64], dx: f32, dy: f32) -> NotatorRect {
+        let mut dirty = NotatorRect::EMPTY;
+        for id in ids {
+            if let Some(&idx) = self.stroke_index_by_id.get(id)
+                && let Some(st) = self.strokes.get_mut(idx)
+            {
+                dirty = dirty.union(st.bounds);
+                st.translate(dx, dy);
+                dirty = dirty.union(st.bounds);
+                self.spatial.insert(st.id, st.bounds);
+            }
+        }
+        dirty
+    }
+
     fn rebuild_stroke_index(&mut self) {
         self.stroke_index_by_id.clear();
         self.stroke_index_by_id.reserve(self.strokes.len());
@@ -1780,11 +1795,11 @@ impl NotatorEngine {
             start: std::mem::replace(&mut gesture.last_center, (x, y)),
             end: (x, y),
         };
-        let radius = (self.brush.width_pt * 0.5).max(4.0);
+        let is_precision = self.brush.tool == NotatorToolKind::EraserPrecision;
+        let radius = (self.brush.width_pt * 0.5).max(if is_precision { 0.1 } else { 4.0 });
         page.spatial
             .query_rect_into(sweep.bounds(radius + 4.0), &mut self.spatial_scratch_ids);
         let highlighter_only = self.brush.eraser_highlighter_only != 0;
-        let is_precision = self.brush.tool == NotatorToolKind::EraserPrecision;
         let mut cuts = Vec::new();
         for id in &self.spatial_scratch_ids {
             let Some(&idx) = page.stroke_index_by_id.get(id) else {
@@ -2072,17 +2087,7 @@ impl NotatorEngine {
         if self.lasso.selected_ids.is_empty() {
             return NotatorRect::EMPTY;
         }
-        let mut dirty = NotatorRect::EMPTY;
-        for id in &self.lasso.selected_ids {
-            if let Some(&idx) = page.stroke_index_by_id.get(id)
-                && let Some(st) = page.strokes.get_mut(idx)
-            {
-                dirty = dirty.union(st.bounds);
-                st.translate(dx, dy);
-                dirty = dirty.union(st.bounds);
-                page.spatial.insert(st.id, st.bounds);
-            }
-        }
+        let dirty = page.translate_strokes(&self.lasso.selected_ids, dx, dy);
         for p in &mut self.lasso.outline {
             p.x += dx;
             p.y += dy;
@@ -2550,16 +2555,7 @@ impl NotatorEngine {
                 }
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                for id in ids {
-                    if let Some(&idx) = page.stroke_index_by_id.get(id)
-                        && let Some(st) = page.strokes.get_mut(idx)
-                    {
-                        dirty = dirty.union(st.bounds);
-                        st.translate(-*dx, -*dy);
-                        dirty = dirty.union(st.bounds);
-                        page.spatial.insert(st.id, st.bounds);
-                    }
-                }
+                dirty = page.translate_strokes(ids, -*dx, -*dy);
             }
             UndoCommand::ClearPage(prev) => {
                 page.strokes = prev.clone();
@@ -2633,16 +2629,7 @@ impl NotatorEngine {
                 }
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                for id in ids {
-                    if let Some(&idx) = page.stroke_index_by_id.get(id)
-                        && let Some(st) = page.strokes.get_mut(idx)
-                    {
-                        dirty = dirty.union(st.bounds);
-                        st.translate(*dx, *dy);
-                        dirty = dirty.union(st.bounds);
-                        page.spatial.insert(st.id, st.bounds);
-                    }
-                }
+                dirty = page.translate_strokes(ids, *dx, *dy);
             }
             UndoCommand::ClearPage(_) => {
                 for st in &page.strokes {
@@ -2656,6 +2643,51 @@ impl NotatorEngine {
         page.undo_stack.push(cmd);
         page.dirty = true;
         dirty
+    }
+
+    pub fn insert_space(
+        &mut self,
+        page_id: &str,
+        y: f32,
+        dy: f32,
+        page_height: f32,
+    ) -> Result<NotatorRect, &'static str> {
+        self.clear_error();
+        if self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+            || self.lasso.pending_dx != 0.0
+            || self.lasso.pending_dy != 0.0
+        {
+            return Err("Finish the current gesture first.");
+        }
+        let page = self.page.as_mut().filter(|p| p.page_id == page_id).ok_or("Page changed.")?;
+        if !page_height.is_finite() || !(0.0..page_height).contains(&y) || !dy.is_finite() || dy <= 0.0 {
+            return Err("Choose a gap on the page.");
+        }
+
+        // Check the entire cut before moving any ink. A stroke straddling the cut
+        // could otherwise separate part of a letter or a diagram from its neighbors.
+        let mut ids = Vec::new();
+        for st in &page.strokes {
+            if st.bounds.max_y < y {
+                continue;
+            }
+            if st.bounds.min_y <= y {
+                return Err("Choose a gap between lines.");
+            }
+            if st.bounds.max_y + dy > page_height {
+                return Err("No room at the bottom of the page.");
+            }
+            ids.push(st.id);
+        }
+        if ids.is_empty() {
+            return Err("No ink below this point.");
+        }
+        let dirty = page.translate_strokes(&ids, 0.0, dy);
+        page.push_undo(UndoCommand::TransformStrokes { ids, dx: 0.0, dy });
+        self.lasso_clear();
+        Ok(dirty)
     }
 
     pub fn page_clear(&mut self) -> NotatorRect {
@@ -2871,6 +2903,84 @@ mod tests {
         // 4. PDF vector export JSON
         let export_json = engine.export_page_strokes_json(&nb.first_page_id).unwrap();
         assert!(export_json.contains("\"is_highlighter\":true"));
+    }
+
+    #[test]
+    fn fine_precision_eraser_spares_adjacent_letter_and_cuts_only_the_nib_width() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Fine", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 1.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(20.0, 60.0), (80.0, 60.0)], 0.01);
+        draw_stroke(&mut engine, &[(50.0, 61.0)], 0.01);
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserPrecision,
+            width_pt: 0.6,
+            ..Default::default()
+        });
+        let hit = draw_stroke(&mut engine, &[(50.0, 60.0)], 0.01);
+        assert_eq!(hit.committed_changed, 1);
+        let strokes = &engine.page.as_ref().unwrap().strokes;
+        assert_eq!(strokes.len(), 3, "adjacent dot was erased");
+        assert!((strokes[0].points.last().unwrap().x - 49.2).abs() < 0.001);
+        assert!((strokes[1].points[0].x - 50.8).abs() < 0.001);
+        assert_eq!(strokes[2].points[0].y, 61.0);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 2);
+    }
+
+    #[test]
+    fn insert_space_moves_only_whole_strokes_and_refuses_partial_edits() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Space", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        let id = &nb.first_page_id;
+        engine.open_page(id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(30.0, 100.0), (32.0, 120.0)], 0.01);
+        draw_stroke(&mut engine, &[(24.0, 40.0)], 0.01);
+        draw_stroke(&mut engine, &[(50.0, 752.0)], 0.01);
+        engine.save_active_page().unwrap();
+        let original = engine.page.as_ref().unwrap().encode_blob();
+        let undo_count = engine.page.as_ref().unwrap().undo_stack.len();
+        for (y, dy) in [(110.0, 28.0), (80.0, 40.0), (780.0, 1.0), (-1.0, 28.0),
+                         (80.0, -1.0), (f32::NAN, 28.0), (80.0, f32::INFINITY)] {
+            assert!(engine.insert_space(id, y, dy, 792.0).is_err());
+        }
+        assert!(engine.insert_space("stale", 80.0, 28.0, 792.0).is_err());
+        let page = engine.page.as_ref().unwrap();
+        assert_eq!(page.encode_blob(), original);
+        assert_eq!(page.undo_stack.len(), undo_count);
+        assert!(!page.dirty);
+
+        let dirty = engine.insert_space(id, 80.0, 28.0, 792.0).unwrap();
+        assert!(dirty.min_y < 100.0 && dirty.max_y > 780.0);
+        let page = engine.page.as_ref().unwrap();
+        assert!(page.dirty);
+        assert_eq!(page.undo_stack.len(), undo_count + 1);
+        assert_eq!(page.strokes[0].points[0].y, 128.0);
+        assert_eq!(page.strokes[1].points[0].y, 40.0);
+        assert_eq!(page.strokes[2].points[0].y, 780.0);
+        let moved = page.encode_blob();
+        assert!(!engine.hover_hit_vertices(50.0, 780.0, 4.0).is_empty());
+        assert!(engine.hover_hit_vertices(50.0, 752.0, 4.0).is_empty());
+        engine.undo();
+        assert_eq!(engine.page.as_ref().unwrap().encode_blob(), original);
+        engine.redo();
+        assert_eq!(engine.page.as_ref().unwrap().encode_blob(), moved);
     }
 
     #[test]

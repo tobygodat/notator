@@ -1458,6 +1458,33 @@ pub unsafe extern "C" fn notator_redo(engine: *mut NotatorEngine) -> NotatorRect
 }
 
 /// # Safety
+/// Non-null pointers must be valid for the call; page_id must be NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_insert_space(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    y: f32,
+    dy: f32,
+    page_height: f32,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        let Some(page_id) = (unsafe { cstr_to_str(page_id) }) else {
+            return NotatorRect::EMPTY;
+        };
+        match engine.insert_space(page_id, y, dy, page_height) {
+            Ok(rect) => rect,
+            Err(message) => {
+                engine.set_error(message.to_owned());
+                NotatorRect::EMPTY
+            }
+        }
+    })
+}
+
+/// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_clear(engine: *mut NotatorEngine) -> NotatorRect {

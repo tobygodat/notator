@@ -78,14 +78,42 @@ public final class NotatorStore {
     // MARK: - Active Editor State
 
     public var activeNotebook: NotebookDetail? = nil
-    public var activePageIndex: Int = 0
     private(set) var scratchPaper: NotatorStore?
     @ObservationIgnored private weak var scratchOwner: NotatorStore?
     var isScratchPaper: Bool { scratchOwner != nil }
-    public var toolSettings = ToolSettings() {
+    public var activePageIndex: Int = 0 {
         didSet {
-            guard !isBenchmarkRunning, toolSettings != oldValue else { return }
-            if toolSettings.activeTool != oldValue.activeTool {
+            if activePageIndex != oldValue { spaceInsertionPageID = nil }
+        }
+    }
+
+    private enum EraserHold { case idle, held, finishingStroke }
+    private var eraserHold = EraserHold.idle
+    var isUsingTemporaryEraser: Bool { eraserHold != .idle }
+    private(set) var spaceInsertionPageID: String?
+
+    // A held tool is a temporary input override. Keep preferences and Pencil
+    // double-tap history independent of the finger resting on the dock.
+    public var toolSettings: ToolSettings {
+        get {
+            guard isUsingTemporaryEraser else { return savedToolSettings }
+            var settings = savedToolSettings
+            settings.activeTool = .eraser
+            settings.drawWithFinger = false
+            settings.eraserAutoDeselect = false
+            return settings
+        }
+        set {
+            guard !isUsingTemporaryEraser else { return }
+            savedToolSettings = newValue
+        }
+    }
+
+    private var savedToolSettings = ToolSettings() {
+        didSet {
+            guard !isBenchmarkRunning, savedToolSettings != oldValue else { return }
+            if savedToolSettings.activeTool != oldValue.activeTool {
+                spaceInsertionPageID = nil
                 previousTool = oldValue.activeTool
             }
             if let scratchOwner {
@@ -147,7 +175,11 @@ public final class NotatorStore {
     public var activePopover: ActiveCanvasPopover = .none
     public var focusMode: Bool = false
     public var isChromeAutoFaded: Bool = false
-    public var whisperToastText: String? = nil
+    private var transientWhisper: String?
+    public var whisperToastText: String? {
+        get { transientWhisper ?? (spaceInsertionPageID == nil ? nil : "Tap between lines to insert space") }
+        set { transientWhisper = newValue }
+    }
 
     // Pencil Pro Squeeze radial/mini-palette
     public var isSqueezePaletteVisible: Bool = false
@@ -270,7 +302,7 @@ public final class NotatorStore {
     }
 
     func openScratchPaper() {
-        guard let id = activeNotebook?.id, scratchPaper == nil, !isScratchPaper, !isBenchmarkRunning,
+        guard let id = activeNotebook?.id, scratchPaper == nil, !isScratchPaper, !isBenchmarkRunning, !isUsingTemporaryEraser,
               !isMainCanvasStrokeActive, !isWritingStripStrokeActive else { return }
         let database = scratchDirectory(for: id).appendingPathComponent("paper.sqlite")
         let paper = NotatorStore(scratchFor: self, database: database)
@@ -374,7 +406,7 @@ public final class NotatorStore {
 
     private func persistToolSettings() {
         settingsWrite = nil
-        guard !isBenchmarkRunning, let data = try? PropertyListEncoder().encode(toolSettings) else { return }
+        guard !isBenchmarkRunning, let data = try? PropertyListEncoder().encode(savedToolSettings) else { return }
         defaults.set(data, forKey: Self.toolsKey)
     }
 
@@ -481,6 +513,8 @@ public final class NotatorStore {
 
     public func openNotebook(id: String) {
         guard closeScratchPaper() else { return }
+        spaceInsertionPageID = nil
+        endTemporaryEraser()
         writingStripView?.cancelActiveStrokeIfNeeded()
         rememberCanvasPosition()
         flushPendingPageSave(force: true)
@@ -502,6 +536,8 @@ public final class NotatorStore {
 
     public func closeActiveNotebookToLibrary() {
         guard closeScratchPaper() else { return }
+        spaceInsertionPageID = nil
+        endTemporaryEraser()
         if isBenchmarkRunning { cancelBenchmark() }
         writingStripView?.cancelActiveStrokeIfNeeded()
         cancelPencilLatencyRecording()
@@ -942,12 +978,84 @@ public final class NotatorStore {
 
     // MARK: - Tool Selection, Undo / Redo & Gestures
 
+    func beginTemporaryEraser() {
+        guard !isBenchmarkRunning, !isUsingTemporaryEraser, !isWritingStripStrokeActive,
+              scratchPaper?.isMainCanvasStrokeActive != true,
+              canvasView?.hasActiveTouch == false, activePopover == .none,
+              !isSqueezePaletteVisible, activePage != nil,
+              [.pen, .pencil, .highlighter].contains(savedToolSettings.activeTool) else { return }
+        setEraserHold(.held)
+    }
+
+    func endTemporaryEraser() {
+        guard isUsingTemporaryEraser else { return }
+        if isMainCanvasStrokeActive || isWritingStripStrokeActive || scratchPaper?.isMainCanvasStrokeActive == true {
+            eraserHold = .finishingStroke
+        } else {
+            setEraserHold(.idle)
+        }
+    }
+
+    func finishTemporaryEraserStroke() {
+        if let scratchOwner {
+            scratchOwner.finishTemporaryEraserStroke()
+            return
+        }
+        if eraserHold == .finishingStroke { endTemporaryEraser() }
+    }
+
+    private func setEraserHold(_ state: EraserHold) {
+        eraserHold = state
+        scratchPaper?.setEraserHold(state)
+        // The next Pencil event can arrive before SwiftUI updates either surface.
+        canvasView?.toolSettings = toolSettings
+        writingStripView?.toolSettings = toolSettings
+        syncBrush()
+    }
+
+    func beginSpaceInsertion() {
+        guard toolSettings.activeTool == .lasso, let page = activePage, !page.hasPDFBackground,
+              commitActivePageOpenIfNeeded(for: page.id) else { return }
+        activePopover = .none
+        bridge.lassoClear()
+        lassoSelectedCount = 0
+        lassoSelectionScreenRect = nil
+        canvasView?.requestRedraw()
+        writingStripView?.requestRedraw()
+        transientWhisper = nil
+        spaceInsertionPageID = page.id
+    }
+
+    func insertSpace(at point: CGPoint, on pageID: String) {
+        guard let expected = spaceInsertionPageID else { return }
+        spaceInsertionPageID = nil
+        guard expected == pageID, let page = activePage, page.id == expected,
+              !page.hasPDFBackground, (0..<CGFloat(page.canvasWidthPoints)).contains(point.x),
+              (0..<CGFloat(page.heightPoints)).contains(point.y) else { return }
+        guard commitActivePageOpenIfNeeded(for: expected) else { return }
+        let dirty = bridge.insertSpace(on: page, at: Float(point.y))
+        guard !dirty.isEmpty else {
+            showWhisper(bridge.lastError() ?? "Couldn’t insert space.")
+            return
+        }
+        canvasView?.invalidateDirtyRect(dirty, pageId: expected)
+        writingStripView?.requestRedraw()
+        refreshUndoRedoState()
+        scheduleDebouncedPageSave()
+        selectTool(toolSettings.previousDrawingTool)
+    }
+
     public func selectTool(_ tool: ToolKind) {
+        guard !isUsingTemporaryEraser else { return }
+        if spaceInsertionPageID != nil {
+            spaceInsertionPageID = nil
+            if tool == .lasso { return }
+        }
         if toolSettings.activeTool == tool {
             // Tap already-active tool -> toggle compact anchored popover (zero extra chrome rows)
             if case .toolSettings(let openTool) = activePopover, openTool == tool {
                 activePopover = .none
-            } else if tool != .lasso {
+            } else {
                 activePopover = .toolSettings(tool)
             }
             return
@@ -967,6 +1075,7 @@ public final class NotatorStore {
     }
 
     public func toggleToolAndEraser() {
+        guard !isUsingTemporaryEraser else { return }
         if toolSettings.activeTool == .eraser {
             toolSettings.activeTool = toolSettings.previousDrawingTool
         } else {
@@ -985,7 +1094,7 @@ public final class NotatorStore {
     }
 
     public func selectQuickColorSlot(_ slot: Int) {
-        guard (0..<3).contains(slot) else { return }
+        guard !isUsingTemporaryEraser, (0..<3).contains(slot) else { return }
         let isAlreadySelected = toolSettings.selectedQuickColorSlot == slot
         if isAlreadySelected && toolSettings.activeTool != .eraser && toolSettings.activeTool != .lasso {
             if case .colorPalette(let openSlot) = activePopover, openSlot == slot {
@@ -1022,7 +1131,7 @@ public final class NotatorStore {
     }
 
     public func selectQuickSizeSlot(_ slot: Int) {
-        guard (0..<3).contains(slot) else { return }
+        guard !isUsingTemporaryEraser, (0..<3).contains(slot) else { return }
         if toolSettings.selectedQuickSizeSlot == slot {
             if case .sizeSlider(let openSlot) = activePopover, openSlot == slot {
                 activePopover = .none
@@ -1131,6 +1240,7 @@ public final class NotatorStore {
     }
 
     func handleWritingStripStrokeBegan() {
+        spaceInsertionPageID = nil
         isWritingStripStrokeActive = true
         canvasView?.setStrokeActive(true)
         canvasView?.requestRedraw()
@@ -1154,6 +1264,7 @@ public final class NotatorStore {
 
     func handleWritingStripStrokeEnded(dirtyRect: NotatorRect, committedChanged: Bool, pageId: String) {
         isWritingStripStrokeActive = false
+        finishTemporaryEraserStroke()
         canvasView?.setStrokeActive(false)
         if committedChanged {
             canvasView?.commitStrokeDirtyRect(dirtyRect, canFastStamp: false, pageId: pageId)
@@ -1170,6 +1281,7 @@ public final class NotatorStore {
 
     func handleWritingStripStrokeCancelled(dirtyRect: NotatorRect, pageId: String) {
         isWritingStripStrokeActive = false
+        finishTemporaryEraserStroke()
         canvasView?.setStrokeActive(false)
         canvasView?.invalidateDirtyRect(dirtyRect, pageId: pageId)
         resumePendingPageSaveIfNeeded()
@@ -1316,6 +1428,8 @@ public final class NotatorStore {
         for name in lifecycleNotifications {
             let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.spaceInsertionPageID = nil
+                    self?.endTemporaryEraser()
                     self?.saveWorkspacePreferences()
                     self?.flushPendingPageSave(force: true)
                 }
@@ -1769,11 +1883,11 @@ public final class NotatorStore {
 
     public func showWhisper(_ text: String) {
         whisperDismissTask?.cancel()
-        whisperToastText = text
+        transientWhisper = text
         whisperDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard let self, !Task.isCancelled else { return }
-            self.whisperToastText = nil
+            self.transientWhisper = nil
         }
     }
 }

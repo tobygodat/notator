@@ -855,6 +855,31 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertEqual(fixture.renderer.renderOffscreen(into: target, state: frame).dirtyTileCount, 0)
     }
 
+    func testFinePrecisionCursorNeverInflatesToAWholeStrokeEraser() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        paper.template = .blank
+        var eraser = ToolSettings()
+        eraser.activeTool = .eraser
+        eraser.eraserMode = .precision
+        eraser.activeStrokeWidthMM = 0.2
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: fixture.bridge, toolSettings: eraser)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let paperPixel = readPixel(target, x: 300, y: 124)
+        let near = readPixel(target, x: 302, y: 124)
+        let far = readPixel(target, x: 308, y: 124)
+        frame.hoverState = PencilHoverState(eraserContact: CGPoint(x: 300.5, y: 124.5))
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertGreaterThan(readPixel(target, x: 300, y: 124).maxChannelDelta(from: paperPixel), 50)
+        XCTAssertLessThan(readPixel(target, x: 302, y: 124).maxChannelDelta(from: near), 16)
+        XCTAssertEqual(readPixel(target, x: 308, y: 124), far)
+    }
+
     func testStrokeEraserHoverHighlightsOnlyInkThatContactWouldErase() throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)

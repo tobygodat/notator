@@ -410,6 +410,10 @@ bool        notator_can_redo(const NotatorEngine *engine);
 NotatorRect notator_undo(NotatorEngine *engine);
 NotatorRect notator_redo(NotatorEngine *engine);
 
+// Moves whole strokes below y by dy. Returns an empty rect if the edit cannot fit.
+NotatorRect notator_page_insert_space(
+    NotatorEngine *engine, const char *page_id, float y, float dy, float page_height
+);
 NotatorRect notator_page_clear(NotatorEngine *engine);
 uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
 uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
