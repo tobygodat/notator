@@ -761,7 +761,7 @@ fn rebuild_cum_len_slice(pts: &[(f32, f32)], cum: &mut [f32]) -> f32 {
 }
 
 #[inline]
-fn signed_turn_angle(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f32> {
+fn turn_components(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<(f32, f32)> {
     let dx0 = p.0 - pb.0;
     let dy0 = p.1 - pb.1;
     let d0 = (dx0 * dx0 + dy0 * dy0).sqrt();
@@ -773,6 +773,16 @@ fn signed_turn_angle(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f3
     }
     let cross = (dx0 * dy1 - dy0 * dx1) / (d0 * d1);
     let dot = ((dx0 * dx1 + dy0 * dy1) / (d0 * d1)).clamp(-1.0, 1.0);
+    Some((cross, dot))
+}
+
+#[inline]
+fn loop_turn(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f32> {
+    let (cross, dot) = turn_components(pb, p, pf)?;
+    // Straight legs cannot pass the loop test. Avoid atan2 for these on every sample.
+    if dot >= 0.12_f32.cos() {
+        return None;
+    }
     Some(cross.atan2(dot))
 }
 
@@ -832,10 +842,9 @@ fn smooth_polyline_in_buffers(
         }
         let psb = eval_at_arc_len(raw_xy, cum, si - ds, &mut sb);
         let psf = eval_at_arc_len(raw_xy, cum, si + ds, &mut sf);
-        let Some(ang_s) = signed_turn_angle(psb, raw_xy[i], psf) else {
+        let Some((_, cos_s)) = turn_components(psb, raw_xy[i], psf) else {
             continue;
         };
-        let cos_s = ang_s.cos();
         if cos_s < 0.35 {
             is_corner[i] = true;
             continue;
@@ -845,8 +854,8 @@ fn smooth_polyline_in_buffers(
             if dm >= 0.90 {
                 let pmb = eval_at_arc_len(raw_xy, cum, si - dm, &mut mb);
                 let pmf = eval_at_arc_len(raw_xy, cum, si + dm, &mut mf);
-                if let Some(ang_m) = signed_turn_angle(pmb, raw_xy[i], pmf)
-                    && ang_m.cos() < 0.74
+                if let Some((_, cos_m)) = turn_components(pmb, raw_xy[i], pmf)
+                    && cos_m < 0.74
                 {
                     is_corner[i] = true;
                 }
@@ -934,11 +943,10 @@ fn smooth_polyline_in_buffers(
             let pf1 = eval_at_arc_len(buf_a, cum, si + r_span, &mut cf1);
             let pf2 = eval_at_arc_len(buf_a, cum, si + 2.0 * r_span, &mut cf2);
             let p = buf_a[i];
-            if let (Some(ab), Some(ac), Some(af)) = (
-                signed_turn_angle(pb2, pb1, p),
-                signed_turn_angle(pb1, p, pf1),
-                signed_turn_angle(p, pf1, pf2),
-            ) {
+            if let Some(ac) = loop_turn(pb1, p, pf1)
+                && let Some(ab) = loop_turn(pb2, pb1, p)
+                && let Some(af) = loop_turn(p, pf1, pf2)
+            {
                 let same_sign =
                     (ab > 0.12 && ac > 0.12 && af > 0.12) || (ab < -0.12 && ac < -0.12 && af < -0.12);
                 if same_sign {

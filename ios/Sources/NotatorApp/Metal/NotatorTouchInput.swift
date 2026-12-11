@@ -76,3 +76,54 @@ public enum NotatorTouchInput {
         )
     }
 }
+
+/// Keeps predicted ink ephemeral. Both canvases use the last real samples,
+/// including coalesced ones, so changing display rate cannot change the reach.
+struct PencilPrediction {
+    private var previous: NotatorInputSample?
+    private var latest: NotatorInputSample?
+    private var canBridge = true
+
+    mutating func begin(_ sample: NotatorInputSample) {
+        previous = nil
+        latest = sample
+        canBridge = true
+    }
+
+    mutating func record(_ sample: NotatorInputSample) {
+        previous = latest
+        latest = sample
+    }
+
+    /// One missing UIKit prediction may be bridged on a steady, brisk run.
+    /// Never extend a dot, a decelerating stroke, a reversal, or an old packet.
+    mutating func bridgeGap(
+        after samples: [NotatorInputSample], zoom: CGFloat, hasPrediction: Bool
+    ) -> NotatorInputSample? {
+        var first = previous
+        for sample in samples {
+            first = previous
+            record(sample)
+        }
+        defer { canBridge = hasPrediction }
+        guard !hasPrediction, canBridge, !samples.isEmpty,
+              let a = first, let b = previous, var c = latest else { return nil }
+        let dt = Float(c.timestamp - b.timestamp)
+        let prior = Float(b.timestamp - a.timestamp)
+        guard (0.001...0.012).contains(dt), (0.001...0.012).contains(prior) else { return nil }
+        let scale = Float(zoom)
+        let dx = c.x - b.x, dy = c.y - b.y
+        let px = b.x - a.x, py = b.y - a.y
+        let step = hypot(dx, dy), last = hypot(px, py)
+        guard step * scale > 1.0, last * scale > 0.6,
+              step * prior >= last * dt * 0.72,
+              dx * px + dy * py > 0.92 * step * last else { return nil }
+        let reach = min(0.48, 2.2 / (scale * step))
+        c.x += dx * reach
+        c.y += dy * reach
+        c.timestamp += Double(dt * reach)
+        c.estimation_id = 0
+        c.is_predicted = 1
+        return c
+    }
+}

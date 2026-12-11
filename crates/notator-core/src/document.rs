@@ -199,6 +199,34 @@ impl RawTailXY {
         }
     }
 
+    /// Confirm two straight legs on either side of a turn. An isolated spike
+    /// or a slowly curving loop should keep its normal stabilization.
+    #[inline]
+    fn confirmed_corner(&self, zoom: f32) -> Option<(f32, f32)> {
+        if self.len < 5 {
+            return None;
+        }
+        let xy = |age| self.buf[(self.next + RAW_TAIL_CAP - 1 - age) % RAW_TAIL_CAP];
+        let delta = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0, a.1 - b.1);
+        let dot = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
+        let corner = xy(2);
+        let into = delta(corner, xy(3));
+        let out = delta(xy(1), corner);
+        let in_sq = dot(into, into);
+        let out_sq = dot(out, out);
+        if dot(into, out) > 0.25 * (in_sq * out_sq).sqrt()
+            || in_sq.min(out_sq) * zoom * zoom < 0.16
+        {
+            return None;
+        }
+        let aligned = |a, b| {
+            let d = dot(a, b);
+            d > 0.0 && d * d > 0.85 * dot(a, a) * dot(b, b)
+        };
+        (aligned(into, delta(xy(3), xy(4))) && aligned(out, delta(xy(0), xy(1))))
+            .then_some(corner)
+    }
+
     fn copy_chronological(&self, out: &mut [(f32, f32); RAW_TAIL_CAP]) -> usize {
         if self.len == 0 {
             return 0;
@@ -1156,19 +1184,28 @@ impl NotatorEngine {
                 let mut segment_dirty = prev_pred_bounds;
                 let style = active.style;
                 let old_raw_len = active.points.len();
+                let stabilize = active.smoothing > 1e-3 && style.tool.is_ink_tool() && !style.tool.is_highlighter();
+                let mut rebuild_from = old_raw_len;
                 for &s in samples {
                     active.raw_tail.push((s.x, s.y));
                     let pt = active.filter.filter_sample(s);
                     segment_dirty.include_point(pt.x, pt.y);
                     active.points.push(pt);
                     active.raw_points.push(pt);
+                    if stabilize && let Some((x, y)) = active.raw_tail.confirmed_corner(active.filter.zoom) {
+                        let idx = active.points.len() - 3;
+                        let anchor = &mut active.raw_points[idx];
+                        anchor.x += (x - anchor.x) * 0.85;
+                        anchor.y += (y - anchor.y) * 0.85;
+                        active.points[idx].x = anchor.x;
+                        active.points[idx].y = anchor.y;
+                        segment_dirty.include_point(anchor.x, anchor.y);
+                        rebuild_from = rebuild_from.min(idx);
+                    }
                 }
 
                 // Smooth before tessellating so we never build a tail just to replace it.
-                let tail_dirty = if active.smoothing > 1e-3
-                    && active.points.len() >= 7
-                    && style.tool.is_ink_tool()
-                    && !style.tool.is_highlighter()
+                if stabilize && active.points.len() >= 7
                     && let Some(first_changed) = smooth_window_at_zoom(
                         &mut active.points,
                         &active.raw_points,
@@ -1182,9 +1219,10 @@ impl NotatorEngine {
                         segment_dirty.include_point(p.x, p.y);
                     }
                     // A large batch can start before the smoothing window.
-                    active
-                        .tess
-                        .rebuild_from_raw_index(&active.points, first_changed.min(old_raw_len))
+                    rebuild_from = rebuild_from.min(first_changed);
+                }
+                let tail_dirty = if rebuild_from < old_raw_len {
+                    active.tess.rebuild_from_raw_index(&active.points, rebuild_from)
                 } else {
                     active.tess.append_points(&active.points, old_raw_len)
                 };
@@ -3163,6 +3201,31 @@ mod tests {
         ]);
         assert_eq!(res_mixed.active_changed, 1);
         assert_eq!(res_mixed.committed_changed, 1);
+    }
+
+    #[test]
+    fn stabilizer_preserves_confirmed_turns_without_replaying_jitter() {
+        for zoom in [1.0, 2.6, 4.0] {
+            let mut engine = NotatorEngine::new(":memory:").unwrap();
+            engine.set_brush(NotatorBrushConfig { smoothing: 0.35, ..Default::default() });
+            let sample = |i: usize| NotatorInputSample {
+                x: (i.min(16) as f32) / zoom,
+                y: (i.saturating_sub(16) as f32 + if i == 8 { 0.5 } else { 0.0 }) / zoom,
+                timestamp: i as f64 / 240.0,
+                ..Default::default()
+            };
+            engine.stroke_begin_at_zoom(sample(0), zoom);
+            for i in 1..=32 {
+                engine.stroke_append(&[sample(i)]);
+                let active = engine.active_ink.as_ref().unwrap();
+                let fresh = tessellate_stroke(&active.points, active.style, false);
+                assert_eq!(active.tess.vertices(), fresh.vertices);
+            }
+            let points = &engine.active_ink.as_ref().unwrap().points;
+            assert!(points[8].y * zoom < 0.34);
+            let distance = (points[16].x * zoom - 16.0).hypot(points[16].y * zoom);
+            assert!(distance < 0.3, "right angle missed by {distance} at {zoom}x");
+        }
     }
 
     #[test]

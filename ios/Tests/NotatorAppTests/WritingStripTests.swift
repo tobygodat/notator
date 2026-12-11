@@ -139,6 +139,31 @@ final class WritingStripTests: XCTestCase {
         XCTAssertEqual(nextLineOrigin.y, startOrigin.y + CGFloat(page.template.spacingPoints), accuracy: 0.1)
     }
 
+    func testLastWindowUsesRemainingPaperAndNeverWrapsOntoWrittenLine() {
+        var state = WritingStripState(
+            pageSize: CGSize(width: 612, height: 792), template: .ruledStandard,
+            hasPDFBackground: false, windowOrigin: .zero
+        )
+        for size in [CGSize(width: 780, height: 180), CGSize(width: 1700, height: 180)] {
+            let end = state.maxOrigin(for: size)
+            state.windowOrigin = CGPoint(x: end.x, y: 80)
+            let trigger = state.advanceZoneStartPageX(for: size)
+            XCTAssertGreaterThan(trigger, 560)
+            XCTAssertEqual(state.evaluateAutoAdvance(
+                strokeMinPageX: 500, strokeMaxPageX: 540, stripViewSize: size
+            ), .none)
+            guard case .nextLine = state.evaluateAutoAdvance(
+                strokeMinPageX: 560, strokeMaxPageX: trigger, stripViewSize: size
+            ) else { return XCTFail("Expected return near the ruled margin") }
+            for y in [end.y - 2, end.y] {
+                state.windowOrigin.y = y
+                XCTAssertEqual(state.evaluateAutoAdvance(
+                    strokeMinPageX: 560, strokeMaxPageX: 590, stripViewSize: size
+                ), .none)
+            }
+        }
+    }
+
     func testAutoAdvanceDisabledAndPDFCustomColumnPreserved() {
         let pdfPage = PageSummary(
             id: "p-pdf",

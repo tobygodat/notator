@@ -566,6 +566,7 @@ final class MetalInkCanvasUIView: UIView {
     private var holdSnapWorkItem: DispatchWorkItem?
     private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
+    private var prediction = PencilPrediction()
     private var predictedScratch: [NotatorInputSample] = []
     private var estimatedScratch: [NotatorInputSample] = []
     private var lastReportedAutoFade: Bool = false
@@ -596,13 +597,6 @@ final class MetalInkCanvasUIView: UIView {
         guard hoverState.isVisible, store?.canPreviewEraser(on: currentPage.id) == true else { return .init() }
         return hoverState
     }
-    private var lastTouchSamplePagePt: CGPoint = .zero
-    private var prevTouchSamplePagePt: CGPoint = .zero
-    private var prev2TouchSamplePagePt: CGPoint = .zero
-    private var hasLastTouchSample: Bool = false
-    private var touchSampleCount: Int = 0
-    private var consecutiveEmptyPredictedFrames: Int = 0
-
     // Haptics (pre-prepared for frame-aligned tactile response)
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let softImpact = UIImpactFeedbackGenerator(style: .soft)
@@ -3512,18 +3506,6 @@ final class MetalInkCanvasUIView: UIView {
 
         lastStylusViewPoint = viewPt
         lastStylusMoveTime = activeStrokeStartTime
-        let initPagePt = screenToActivePage(
-            activeRulerSnapEdge != .none
-                ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
-                : viewPt
-        )
-        lastTouchSamplePagePt = initPagePt
-        prevTouchSamplePagePt = initPagePt
-        prev2TouchSamplePagePt = initPagePt
-        hasLastTouchSample = true
-        touchSampleCount = 1
-        consecutiveEmptyPredictedFrames = 0
-
         setStrokeActive(true)
         syncBrushToCore()
 
@@ -3533,14 +3515,19 @@ final class MetalInkCanvasUIView: UIView {
         }
         let res: NotatorStrokeUpdateResult
         if let coalesced = coalescedBegan, coalesced.count > 1 {
-            _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false), zoom: camera.zoom)
+            let s0 = makeInputSample(from: coalesced[0], isPredicted: false)
+            prediction.begin(s0)
+            _ = bridge.strokeBegin(s0, zoom: camera.zoom)
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
-                coalescedScratch.append(makeInputSample(from: coalesced[idx], isPredicted: false))
+                let s = makeInputSample(from: coalesced[idx], isPredicted: false)
+                prediction.record(s)
+                coalescedScratch.append(s)
             }
             res = bridge.strokeAppend(coalescedScratch)
         } else {
             let sample = makeInputSample(from: touch, isPredicted: false)
+            prediction.begin(sample)
             res = bridge.strokeBegin(sample, zoom: camera.zoom)
         }
         if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
@@ -3603,13 +3590,6 @@ final class MetalInkCanvasUIView: UIView {
             coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
         let res = bridge.strokeAppend(coalescedScratch)
-        if let lastSample = coalescedScratch.last {
-            prev2TouchSamplePagePt = prevTouchSamplePagePt
-            prevTouchSamplePagePt = hasLastTouchSample ? lastTouchSamplePagePt : CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
-            lastTouchSamplePagePt = CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
-            hasLastTouchSample = true
-            touchSampleCount += 1
-        }
 
         if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
             if touch.type == .pencil {
@@ -3624,51 +3604,22 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
 
-        // Low-latency ephemeral predicted touches ("Reduce Latency"):
-        // Uses UIKit predicted touches when enabled, plus a calm 1-frame velocity-damped bridge
-        // ONLY on steady straight/gentle runs (`dot > 0.90`) so sharp corners (`w`/`v`/`z`) never overshoot.
         predictedScratch.removeAll(keepingCapacity: true)
         if toolSettings.reduceLatency {
-            if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-                consecutiveEmptyPredictedFrames = 0
+            if let predicted = event?.predictedTouches(for: touch) {
                 for pTouch in predicted {
+                    guard pTouch.timestamp - touch.timestamp <= 1.0 / 60.0,
+                          predictedScratch.count < 8 else { break }
                     predictedScratch.append(makeInputSample(from: pTouch, isPredicted: true))
                 }
-                _ = bridge.strokeSetPredicted(predictedScratch)
-            } else if consecutiveEmptyPredictedFrames == 0,
-                      touchSampleCount >= 3,
-                      let tail = coalescedScratch.last
-            {
-                consecutiveEmptyPredictedFrames = 1
-                let dx = lastTouchSamplePagePt.x - prevTouchSamplePagePt.x
-                let dy = lastTouchSamplePagePt.y - prevTouchSamplePagePt.y
-                let step = hypot(dx, dy)
-                let pdx = prevTouchSamplePagePt.x - prev2TouchSamplePagePt.x
-                let pdy = prevTouchSamplePagePt.y - prev2TouchSamplePagePt.y
-                let prevStep = hypot(pdx, pdy)
-                let aligned = (step > 2.2 && prevStep > 1.0) &&
-                    ((dx * pdx + dy * pdy) / (step * prevStep) > 0.90)
-                if aligned {
-                    let reach = min(step * 0.25, 2.2)
-                    let scale = reach / step
-                    var synth = tail
-                    synth.x += Float(dx * scale)
-                    synth.y += Float(dy * scale)
-                    synth.timestamp += (1.0 / 240.0)
-                    synth.estimation_id = 0
-                    synth.is_predicted = 1
-                    predictedScratch.append(synth)
-                    _ = bridge.strokeSetPredicted(predictedScratch)
-                } else {
-                    _ = bridge.strokeSetPredicted([])
-                }
-            } else {
-                consecutiveEmptyPredictedFrames += 1
-                _ = bridge.strokeSetPredicted([])
             }
-        } else {
-            _ = bridge.strokeSetPredicted([])
+            if let fallback = prediction.bridgeGap(
+                after: coalescedScratch, zoom: camera.zoom, hasPrediction: !predictedScratch.isEmpty
+            ) {
+                predictedScratch.append(fallback)
+            }
         }
+        _ = bridge.strokeSetPredicted(predictedScratch)
 
         // Track movement in screen points for zoom-independent 350ms Hold-to-Snap stationary detector
         let dist = hypot(viewPt.x - lastStylusViewPoint.x, viewPt.y - lastStylusViewPoint.y)
