@@ -456,6 +456,8 @@ impl StrokePoint {
 /// Stored brush style persisted with each committed stroke.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeStyle {
+    /// Additional quarter-steps above 1× at capture. Zero preserves legacy geometry.
+    pub density: u8,
     pub tool: NotatorToolKind,
     pub width_pt: f32,
     pub color: [f32; 4],
@@ -463,9 +465,16 @@ pub struct StrokeStyle {
     pub tilt_sensitivity: f32,
 }
 
+impl StrokeStyle {
+    pub fn capture_scale(self) -> f32 {
+        1.0 + f32::from(self.density) * 0.25
+    }
+}
+
 impl From<NotatorBrushConfig> for StrokeStyle {
     fn from(b: NotatorBrushConfig) -> Self {
         Self {
+            density: 0,
             tool: b.tool,
             width_pt: b.width_pt.clamp(0.25, 128.0),
             color: [

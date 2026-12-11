@@ -3533,7 +3533,7 @@ final class MetalInkCanvasUIView: UIView {
         }
         let res: NotatorStrokeUpdateResult
         if let coalesced = coalescedBegan, coalesced.count > 1 {
-            _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false))
+            _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false), zoom: camera.zoom)
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
                 coalescedScratch.append(makeInputSample(from: coalesced[idx], isPredicted: false))
@@ -3541,7 +3541,7 @@ final class MetalInkCanvasUIView: UIView {
             res = bridge.strokeAppend(coalescedScratch)
         } else {
             let sample = makeInputSample(from: touch, isPredicted: false)
-            res = bridge.strokeBegin(sample)
+            res = bridge.strokeBegin(sample, zoom: camera.zoom)
         }
         if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
             if touch.type == .pencil {

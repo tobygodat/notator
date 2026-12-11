@@ -149,6 +149,7 @@ impl QuantizedStyle {
 
     fn to_style(self) -> StrokeStyle {
         StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::from_u32(self.tool as u32)
                 .unwrap_or(NotatorToolKind::FountainPen),
             width_pt: self.width_q as f32 / 16.0,
@@ -243,7 +244,9 @@ fn encode_strokes_impl<S: StrokeEncodeView>(strokes: &[S]) -> Vec<u8> {
             let r0 = quantize_angle(first.roll_angle);
 
             // Detect per-stroke constant telemetry so uniform altitude/azimuth/roll takes 0 extra bytes.
-            let mut flags = 0u8;
+            // Legacy NTR3 readers mask bits 0..2. Keep zoom per stroke, outside the
+            // shared style palette, without changing record length.
+            let mut flags = stroke.style().density.min(31) << 3;
             let alt_varies = points[1..]
                 .iter()
                 .any(|p| quantize_altitude(p.altitude) != a0);
@@ -440,7 +443,7 @@ pub fn decode_page_strokes(blob: &[u8]) -> Result<Vec<StoredStroke>, String> {
     for _ in 0..stroke_count {
         let id = cur.read_u64()?;
         let style_idx = read_uvarint(&mut cur)? as usize;
-        let style = *style_table
+        let mut style = *style_table
             .get(style_idx)
             .ok_or_else(|| "invalid style index in stroke blob".to_string())?;
         let pt_count = read_uvarint(&mut cur)? as usize;
@@ -450,6 +453,7 @@ pub fn decode_page_strokes(blob: &[u8]) -> Result<Vec<StoredStroke>, String> {
             let start_x = cur.read_i32()?;
             let start_y = cur.read_i32()?;
             let flags = cur.read_u8()?;
+            style.density = flags >> 3;
             let f0 = cur.read_u8()?;
             let a0 = cur.read_u8()?;
             let az0 = cur.read_u8()?;
@@ -611,6 +615,7 @@ mod tests {
             strokes.push(StoredStroke {
                 id: s + 1,
                 style: StrokeStyle {
+                    density: (s % 32) as u8,
                     tool: NotatorToolKind::FountainPen,
                     width_pt: 2.2,
                     color: [0.102, 0.098, 0.094, 1.0],
@@ -639,6 +644,7 @@ mod tests {
         for (orig, dec) in strokes.iter().zip(decoded.iter()) {
             assert_eq!(orig.id, dec.id);
             assert_eq!(orig.style.tool, dec.style.tool);
+            assert_eq!(orig.style.density, dec.style.density);
             assert_eq!(orig.points.len(), dec.points.len());
             for (op, dp) in orig.points.iter().zip(dec.points.iter()) {
                 assert!((op.x - dp.x).abs() <= 0.06, "x drift: {} vs {}", op.x, dp.x);

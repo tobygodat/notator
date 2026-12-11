@@ -865,6 +865,22 @@ pub unsafe extern "C" fn notator_stroke_begin(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_stroke_begin_at_zoom(
+    engine: *mut NotatorEngine,
+    sample: NotatorInputSample,
+    zoom: f32,
+) -> NotatorStrokeUpdateResult {
+    guarded(NotatorStrokeUpdateResult::default(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorStrokeUpdateResult::default();
+        };
+        engine.stroke_begin_at_zoom(sample, zoom)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_stroke_append(
     engine: *mut NotatorEngine,
     samples: *const NotatorInputSample,

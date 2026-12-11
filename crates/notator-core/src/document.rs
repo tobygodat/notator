@@ -1006,6 +1006,10 @@ impl NotatorEngine {
     }
 
     pub fn stroke_begin(&mut self, sample: NotatorInputSample) -> NotatorStrokeUpdateResult {
+        self.stroke_begin_at_zoom(sample, 1.0)
+    }
+
+    pub fn stroke_begin_at_zoom(&mut self, sample: NotatorInputSample, zoom: f32) -> NotatorStrokeUpdateResult {
         let rollback_dirty = self.rollback_active_eraser();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
@@ -1045,7 +1049,9 @@ impl NotatorEngine {
                 }
             }
             _ => {
-                let style = StrokeStyle::from(self.brush);
+                let mut style = StrokeStyle::from(self.brush);
+                let zoom = if zoom.is_finite() { zoom.clamp(0.1, 8.75) } else { 1.0 };
+                style.density = ((zoom - 1.0) * 4.0).round() as u8;
                 let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
                 let mut filter = StrokeFilter::new(smoothing);
                 let pt = filter.filter_sample(sample);

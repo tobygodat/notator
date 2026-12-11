@@ -373,9 +373,9 @@ public final class NotatorBridge {
         notator_set_brush(engine, config)
     }
 
-    public func strokeBegin(_ sample: NotatorInputSample) -> NotatorStrokeUpdateResult {
+    public func strokeBegin(_ sample: NotatorInputSample, zoom: CGFloat = 1) -> NotatorStrokeUpdateResult {
         guard let engine else { return Self.emptyUpdateResult }
-        return notator_stroke_begin(engine, sample)
+        return notator_stroke_begin_at_zoom(engine, sample, Float(zoom))
     }
 
     public func strokeAppend(_ samples: [NotatorInputSample]) -> NotatorStrokeUpdateResult {

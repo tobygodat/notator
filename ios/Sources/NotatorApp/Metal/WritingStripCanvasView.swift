@@ -518,7 +518,7 @@ final class WritingStripCanvasUIView: UIView {
             )
         }
 
-        _ = bridge.strokeBegin(makeSample(viewPoints[0], idx: 0))
+        _ = bridge.strokeBegin(makeSample(viewPoints[0], idx: 0), zoom: cam.zoom)
         if viewPoints.count > 1 {
             var tail: [NotatorInputSample] = []
             tail.reserveCapacity(viewPoints.count - 1)
@@ -995,7 +995,7 @@ final class WritingStripCanvasUIView: UIView {
         if let coalesced = coalescedBegan, coalesced.count > 1 {
             let s0 = makeInputSample(from: coalesced[0], camera: cam, isPredicted: false)
             recordStrokePageX(CGFloat(s0.x))
-            _ = bridge.strokeBegin(s0)
+            _ = bridge.strokeBegin(s0, zoom: cam.zoom)
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
                 let s = makeInputSample(from: coalesced[idx], camera: cam, isPredicted: false)
@@ -1006,7 +1006,7 @@ final class WritingStripCanvasUIView: UIView {
         } else {
             let sample = makeInputSample(from: touch, camera: cam, isPredicted: false)
             recordStrokePageX(CGFloat(sample.x))
-            res = bridge.strokeBegin(sample)
+            res = bridge.strokeBegin(sample, zoom: cam.zoom)
         }
 
         handleStrokeUpdate(res)

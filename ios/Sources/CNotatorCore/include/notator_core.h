@@ -283,6 +283,7 @@ char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
 void notator_set_brush(NotatorEngine *engine, NotatorBrushConfig brush);
 
 NotatorStrokeUpdateResult notator_stroke_begin(NotatorEngine *engine, NotatorInputSample sample);
+NotatorStrokeUpdateResult notator_stroke_begin_at_zoom(NotatorEngine *engine, NotatorInputSample sample, float zoom);
 
 NotatorStrokeUpdateResult notator_stroke_append(
     NotatorEngine            *engine,

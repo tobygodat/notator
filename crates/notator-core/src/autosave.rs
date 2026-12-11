@@ -718,6 +718,7 @@ mod tests {
         SnapshotStroke {
             id,
             style: StrokeStyle {
+                density: 0,
                 tool: NotatorToolKind::FountainPen,
                 width_pt: 2.0,
                 color: [0.1, 0.1, 0.1, 1.0],

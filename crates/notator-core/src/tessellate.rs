@@ -1460,6 +1460,7 @@ mod tests {
         ];
         for tool in tools {
             let style = StrokeStyle {
+                density: 0,
                 tool,
                 width_pt: if tool == NotatorToolKind::Highlighter {
                     16.0
@@ -1496,6 +1497,7 @@ mod tests {
 
         // Fountain pen pressure variance: heavy pressure wider than light pressure.
         let fp_style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::FountainPen,
             width_pt: 3.0,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1508,6 +1510,7 @@ mod tests {
 
         // Pencil tilt widens shading swath.
         let pencil_style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::Pencil,
             width_pt: 2.5,
             color: [0.2, 0.2, 0.2, 1.0],
@@ -1532,6 +1535,7 @@ mod tests {
 
         for tool in tools {
             let style = StrokeStyle {
+                density: 0,
                 tool,
                 width_pt: if tool == NotatorToolKind::Highlighter {
                     16.0
@@ -1596,6 +1600,7 @@ mod tests {
     #[test]
     fn predicted_tail_has_zero_overlap_no_start_cap_and_exact_join() {
         let style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::FountainPen,
             width_pt: 3.0,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1645,6 +1650,7 @@ mod tests {
     #[test]
     fn sharp_hairpin_corners_emit_bounded_round_joins_with_incremental_parity() {
         let style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::Ballpoint,
             width_pt: 2.5,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1721,6 +1727,7 @@ mod tests {
 
         for tool in tools {
             let style = StrokeStyle {
+                density: 0,
                 tool,
                 width_pt: 4.0,
                 color: [0.1, 0.1, 0.1, 1.0],
@@ -1827,6 +1834,7 @@ mod tests {
     #[test]
     fn predicted_tail_into_reuses_scratch_and_matches_allocating_helper() {
         let style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::FountainPen,
             width_pt: 3.0,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1877,6 +1885,7 @@ mod tests {
         // 1. Ballpoint stays 100% opaque at realistic light/normal Apple Pencil force (0.12..0.25)
         //    so overlapping letter loops never double-blend into dark knots.
         let bp_style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::Ballpoint,
             width_pt: 2.27,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1891,6 +1900,7 @@ mod tests {
 
         // 2. FountainPen is immune to noisy upright azimuth jitter, while responding cleanly to Pencil Pro roll.
         let fp_style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::FountainPen,
             width_pt: 2.4,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1918,6 +1928,7 @@ mod tests {
     #[test]
     fn analytic_circular_sdf_uvs_and_spatial_width_smoothing_hold() {
         let style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::FountainPen,
             width_pt: 2.6,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1952,6 +1963,7 @@ mod tests {
     #[test]
     fn brush_pen_pressure_dynamics_and_incremental_parity_hold() {
         let style = StrokeStyle {
+            density: 0,
             tool: NotatorToolKind::BrushPen,
             width_pt: 2.6,
             color: [0.1, 0.1, 0.1, 1.0],
