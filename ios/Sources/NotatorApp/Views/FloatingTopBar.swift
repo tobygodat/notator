@@ -51,7 +51,7 @@ struct FloatingTopBar: View {
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .focused($titleFieldFocused)
                     .submitLabel(.done)
-                    .frame(minWidth: 150, maxWidth: isCompactWidth ? 180 : 320)
+                    .frame(minWidth: isCompactWidth ? 44 : 150, maxWidth: isCompactWidth ? 180 : 320)
                     .padding(.horizontal, 10)
                     .onSubmit { commitInlineRename() }
                     .onChange(of: titleFieldFocused) { _, focused in
