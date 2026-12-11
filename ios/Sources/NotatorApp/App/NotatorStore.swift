@@ -22,6 +22,12 @@ public enum ActiveCanvasPopover: Equatable, Sendable {
     }
 }
 
+struct NotebookShortcut: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let template: UInt8
+}
+
 struct CanvasInputLoopIdentity: Hashable, Sendable {
     let mode: CanvasInputLoopMode
     let generation: Int
@@ -52,6 +58,8 @@ public final class NotatorStore {
     private static let toolsKey = "notator.tools.v1"
     private static let dockKey = "notator.dockEdge"
     private static let notebookKey = "notator.lastNotebook"
+    private static let recentIDsKey = "notator.recentNotebookIDs"
+    private static let recentLimit = 6
     private static func positionKey(_ id: String) -> String { "notator.position.\(id)" }
 
     public let bridge: NotatorBridge
@@ -67,6 +75,13 @@ public final class NotatorStore {
     public var folders: [FolderItem] = []
     public var tags: [TagItem] = []
     public var notebooks: [NotebookItem] = []
+    private var recentLinks: [NotebookShortcut] = []
+
+    var notebookShortcuts: ArraySlice<NotebookShortcut> {
+        let activeID = activeNotebook?.id
+        return recentLinks.filter { $0.id != activeID }.prefix(Self.recentLimit - 1)
+    }
+
     public var allNotebooksCount: Int = 0
     public var pinnedNotebooksCount: Int = 0
     public var recentNotebooksCount: Int = 0
@@ -437,12 +452,40 @@ public final class NotatorStore {
         tags = bridge.listTags()
 
         let all = bridge.listNotebooks()
+        if !isBenchmarkRunning && !isScratchPaper { refreshRecentLinks(from: all) }
         allNotebooksCount = all.count
         pinnedNotebooksCount = all.filter(\.isPinned).count
         let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
         recentNotebooksCount = all.filter { $0.updatedAt >= weekAgo }.count
 
         applyCurrentFilter()
+    }
+
+    // Build this small title-menu snapshot on library changes, never while laying out the canvas.
+    private func refreshRecentLinks(from all: [NotebookItem]) {
+        let ids = defaults.stringArray(forKey: Self.recentIDsKey) ?? []
+        var items = ids.prefix(Self.recentLimit).compactMap { id in all.first { $0.id == id } }
+        for item in all {
+            guard items.count < Self.recentLimit else { break }
+            if !items.contains(where: { $0.id == item.id }) { items.append(item) }
+        }
+        recentLinks = items.map { NotebookShortcut(id: $0.id, title: $0.title, template: $0.firstPageTemplateRaw) }
+    }
+
+    private func rememberNotebook(_ notebook: NotebookDetail) {
+        recentLinks.removeAll { $0.id == notebook.id }
+        let link = NotebookShortcut(id: notebook.id, title: notebook.title, template: notebook.firstPageTemplateRaw)
+        recentLinks.insert(link, at: 0)
+        if recentLinks.count > Self.recentLimit { recentLinks.removeLast() }
+        defaults.set(recentLinks.map(\.id), forKey: Self.recentIDsKey)
+    }
+
+    func switchNotebook(to id: String) {
+        guard !isBenchmarkRunning, !isImportingPDF, !isPencilLatencyRecording, !isPencilLatencyFinalizing,
+              !isMainCanvasStrokeActive, !isWritingStripStrokeActive,
+              scratchPaper?.isMainCanvasStrokeActive != true, !isUsingTemporaryEraser,
+              notebookShortcuts.contains(where: { $0.id == id }) else { return }
+        openNotebook(id: id)
     }
 
     public func applyCurrentFilter() {
@@ -522,7 +565,11 @@ public final class NotatorStore {
         let lastPageID = position(for: id)?.pageID
         activeNotebook = detail
         activePageIndex = detail.pages.firstIndex { $0.id == lastPageID } ?? 0
-        if !isBenchmarkRunning && !isScratchPaper { defaults.set(id, forKey: Self.notebookKey) }
+        if !isBenchmarkRunning && !isScratchPaper {
+            defaults.set(id, forKey: Self.notebookKey)
+            rememberNotebook(detail)
+        }
+        setChromeAutoFaded(false)
         activePopover = .none
         isSqueezePaletteVisible = false
         lassoSelectedCount = 0
@@ -545,6 +592,7 @@ public final class NotatorStore {
         flushPendingPageSave(force: true)
         markThumbnailsDirty(pageId: activePage?.id)
         activeNotebook = nil
+        restoreWritingControls()
         openedBridgePageId = nil
         activePopover = .none
         isSqueezePaletteVisible = false
@@ -603,6 +651,7 @@ public final class NotatorStore {
                 isWritingStripStrokeActive = false
                 canvasView?.updateWritingStripTargetRect(nil, pageId: nil)
                 activeNotebook = nil
+                restoreWritingControls()
             }
             reloadLibrary()
         }
@@ -1600,10 +1649,21 @@ public final class NotatorStore {
             activePopover = .none
             return
         }
-        if isChromeAutoFaded {
-            isChromeAutoFaded = false
-        } else if focusMode {
-            focusMode = false
+        restoreWritingControls()
+    }
+
+    func restoreWritingControls() {
+        setChromeAutoFaded(false)
+        if focusMode { focusMode = false }
+    }
+
+    /// Suspended only while chrome is faded. Wait through brief pen lifts between letters.
+    func restoreChromeAfterWriting() async {
+        while isChromeAutoFaded {
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            guard !isMainCanvasStrokeActive, !isWritingStripStrokeActive,
+                  !hasPendingPageSave, CACurrentMediaTime() - lastPageSaveCompletedTime > 0.65 else { continue }
+            setChromeAutoFaded(false)
         }
     }
 

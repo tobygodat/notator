@@ -183,6 +183,7 @@ struct EditorCanvasScreen: View {
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
 
@@ -193,6 +194,7 @@ struct EditorCanvasScreen: View {
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
@@ -217,7 +219,7 @@ struct EditorCanvasScreen: View {
                             Spacer()
                             Button {
                                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
-                                    store.focusMode = false
+                                    store.restoreWritingControls()
                                 }
                             } label: {
                                 Image(systemName: "eye")
@@ -227,7 +229,9 @@ struct EditorCanvasScreen: View {
                                     .floatingPillSurface(cornerRadius: 24)
                             }
                             .buttonStyle(NotatorPressButtonStyle())
-                            .opacity(0.75)
+                            .opacity(store.isChromeAutoFaded ? 0 : 0.75)
+                            .allowsHitTesting(!store.isChromeAutoFaded)
+                            .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                             .padding(.top, NotatorTokens.Layout.chromeInset)
                             .padding(.trailing, NotatorTokens.Layout.chromeInset)
                             .accessibilityLabel("Exit Focus Mode")
@@ -345,7 +349,7 @@ struct EditorCanvasScreen: View {
                 }
 
                 // 9. Quiet Floating Zoom Pill (shows when off 100% Fit Page, auto-fades after 2.2s)
-                if isZoomPillVisible && !store.focusMode && abs(store.currentRelativeZoom - 1.0) > 0.03 {
+                if isZoomPillVisible && !store.focusMode && !store.isChromeAutoFaded && abs(store.currentRelativeZoom - 1.0) > 0.03 {
                     VStack {
                         HStack {
                             Spacer()
@@ -378,6 +382,15 @@ struct EditorCanvasScreen: View {
             .coordinateSpace(name: "NotatorChrome")
             .animation(.easeOut(duration: 0.15), value: store.scratchPaper != nil)
             .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
+            .task(id: store.isChromeAutoFaded) {
+                await store.restoreChromeAfterWriting()
+            }
+            .onChange(of: store.focusMode) { _, focused in
+                if focused {
+                    store.dismissPopoverIfNeeded()
+                    store.columnVisibility = .detailOnly
+                }
+            }
             .onChange(of: store.currentRelativeZoom) { _, newZoom in
                 updateZoomPillVisibility(relativeZoom: newZoom, interacting: store.isZoomInteracting)
             }
