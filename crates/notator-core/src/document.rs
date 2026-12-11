@@ -7,8 +7,8 @@ use serde::Serialize;
 use crate::autosave::{BackgroundPageWriter, PageSaveJob};
 use crate::codec::{SnapshotStroke, StoredStroke, decode_page_strokes, encode_page_snapshot};
 use crate::filter::{
-    StrokeFilter, catch_up_endpoint_to_raw_tail, corrected_dynamics, patch_estimated_point, smooth_committed_points,
-    smooth_committed_points_against_anchor, smooth_trailing_window, trim_endpoint_hooks_detailed,
+    StrokeFilter, catch_up_at_zoom, corrected_dynamics, patch_estimated_point,
+    smooth_window_at_zoom, trim_hooks_at_zoom,
 };
 use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
 use crate::shape::{
@@ -1054,6 +1054,7 @@ impl NotatorEngine {
                 style.density = ((zoom - 1.0) * 4.0).round() as u8;
                 let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
                 let mut filter = StrokeFilter::new(smoothing);
+                filter.zoom = zoom;
                 let pt = filter.filter_sample(sample);
                 let mut points = Vec::with_capacity(64);
                 points.push(pt);
@@ -1168,10 +1169,12 @@ impl NotatorEngine {
                     && active.points.len() >= 7
                     && style.tool.is_ink_tool()
                     && !style.tool.is_highlighter()
-                    && let Some(first_changed) = smooth_trailing_window(
+                    && let Some(first_changed) = smooth_window_at_zoom(
                         &mut active.points,
                         &active.raw_points,
                         active.smoothing,
+                        active.filter.zoom,
+                        false,
                     )
                 {
                     active.live_smoothed = true;
@@ -1287,7 +1290,7 @@ impl NotatorEngine {
                 let dx = pt.x - prev_pos.0;
                 let dy = pt.y - prev_pos.1;
                 let d = (dx * dx + dy * dy).sqrt();
-                if d > 0.3 {
+                if d * active.filter.zoom > 0.3 {
                     tip_tan = Some((dx / d, dy / d));
                 }
                 prev_pos = (pt.x, pt.y);
@@ -1628,44 +1631,37 @@ impl NotatorEngine {
             };
         }
 
-        // Normal stroke commit: suppress involuntary Apple Pencil landing/lift hooks,
-        // apply subtle corner-preserving Clean Ink polish when smoothing is enabled,
-        // and finalize into a committed stroke.
+        // Only correct the endpoints at lift. Re-polishing the settled body here
+        // moved letters after the nib left the screen and allocated six full-stroke buffers.
         let id = page.alloc_id();
         let snapped_kind = active
             .snapped
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
         let mut points = active.points;
-        let raw_points = active.raw_points;
-        let live_smoothed = active.live_smoothed;
+        let zoom = active.filter.zoom;
         let mut needs_retess = false;
         if snapped_kind == NotatorShapeKind::None && active.style.tool.is_ink_tool() {
             let is_highlighter = active.style.tool.is_highlighter();
             let trim = if !is_highlighter {
-                trim_endpoint_hooks_detailed(&mut points)
+                trim_hooks_at_zoom(&mut points, zoom)
             } else {
                 Default::default()
             };
             if trim.any() {
                 needs_retess = true;
             }
+            if active.live_smoothed && !trim.any() {
+                needs_retess |= smooth_window_at_zoom(
+                    &mut points, &active.raw_points, active.smoothing, zoom, true,
+                ).is_some();
+            }
             if !trim.tail && active.smoothing > 1e-3 && points.len() >= 2 {
                 let mut raw_buf = [(0.0f32, 0.0f32); RAW_TAIL_CAP];
                 let raw_len = active.raw_tail.copy_chronological(&mut raw_buf);
-                if catch_up_endpoint_to_raw_tail(&mut points, &raw_buf[..raw_len], !is_highlighter) {
+                if catch_up_at_zoom(&mut points, &raw_buf[..raw_len], !is_highlighter, zoom) {
                     needs_retess = true;
                 }
-            }
-            if !is_highlighter && active.smoothing > 1e-3 {
-                let polished = if live_smoothed && !trim.any() && raw_points.len() == points.len() {
-                    smooth_committed_points_against_anchor(&mut points, &raw_points, active.smoothing)
-                } else if live_smoothed {
-                    smooth_committed_points(&mut points, active.smoothing * 0.45)
-                } else {
-                    smooth_committed_points(&mut points, active.smoothing)
-                };
-                needs_retess |= polished;
             }
         }
         let mut finalized = if needs_retess {

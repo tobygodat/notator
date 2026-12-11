@@ -1,9 +1,8 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::spline::{
-    CLEAN_MIN_DIST_PT, SplineSample, dedup_control_points_incremental,
-    make_initial_sample, recompute_tangents_range, resample_catmull_rom,
-    resample_catmull_rom_adaptive, resample_segment_into,
+    CLEAN_MIN_DIST_PT, SplineSample, dedup_at_scale,
+    make_initial_sample, recompute_tangents_range, resample_at_scale, resample_segment_into,
 };
 use crate::types::{NotatorInkVertex, NotatorRect, NotatorToolKind, StrokePoint, StrokeStyle};
 
@@ -700,7 +699,7 @@ impl IncrementalTessellator {
     pub fn reset_and_rebuild(&mut self, raw_points: &[StrokePoint]) {
         self.clean.clear();
         self.clean_raw_indices.clear();
-        dedup_control_points_incremental(raw_points, 0, &mut self.clean, &mut self.clean_raw_indices);
+        dedup_at_scale(raw_points, 0, &mut self.clean, &mut self.clean_raw_indices, self.style.capture_scale());
         self.rebuild_from_segment(0, false);
     }
 
@@ -714,11 +713,12 @@ impl IncrementalTessellator {
             None
         };
         let old_bounds = self.bounds;
-        let added = dedup_control_points_incremental(
+        let added = dedup_at_scale(
             raw_points,
             old_raw_len,
             &mut self.clean,
             &mut self.clean_raw_indices,
+            self.style.capture_scale(),
         );
         if added == 0 {
             if self.clean.len() == 1 && self.clean.first().copied() != prev_first {
@@ -758,11 +758,12 @@ impl IncrementalTessellator {
         };
         self.clean.truncate(keep_clean);
         self.clean_raw_indices.truncate(keep_clean);
-        dedup_control_points_incremental(
+        dedup_at_scale(
             raw_points,
             start_raw,
             &mut self.clean,
             &mut self.clean_raw_indices,
+            self.style.capture_scale(),
         );
         if self.clean.len() <= 1 {
             return self.rebuild_from_segment(0, false);
@@ -1080,7 +1081,7 @@ pub fn tessellate_stroke(
     style: StrokeStyle,
     is_finished: bool,
 ) -> TessellatedStroke {
-    let samples = resample_catmull_rom_adaptive(points);
+    let samples = resample_at_scale(points, None, style.capture_scale());
     tessellate_samples(&samples, style, is_finished)
 }
 
@@ -1223,7 +1224,7 @@ pub(crate) fn tessellate_predicted_tail_into(
     let join_clean_idx = scratch.local_clean.len();
     scratch.local_clean.push(anchor.last_clean);
 
-    let min_d2 = CLEAN_MIN_DIST_PT * CLEAN_MIN_DIST_PT;
+    let min_d2 = (CLEAN_MIN_DIST_PT / style.capture_scale()).powi(2);
     for &p in predicted {
         let prev = *scratch.local_clean.last().unwrap();
         let dx = p.x - prev.x;
@@ -1354,7 +1355,7 @@ pub fn tessellate_predicted_tail(
 
 /// Computes the exact rendered width at each stroke point (used for vector PDF export).
 pub fn compute_pdf_point_widths(points: &[StrokePoint], style: StrokeStyle) -> Vec<(f32, f32, f32)> {
-    let samples = resample_catmull_rom(points, 1.5);
+    let samples = resample_at_scale(points, Some(1.5), style.capture_scale());
     let total_len = samples.last().map_or(0.0, |s| s.arc_len);
     let mut prev_base_hw: Option<f32> = None;
     let mut prev_arc = 0.0f32;
