@@ -15,7 +15,7 @@ use crate::shape::{
     ShapeSnapOptions, SnappedShape, adjust_snapped_shape_with_options, fit_shape_with_options,
 };
 use crate::spatial::{
-    SpatialIndex, point_in_polygon, polyline_hits_circle, split_stroke_by_eraser,
+    EraserSweep, SpatialIndex, point_in_polygon, polyline_hits_circle,
 };
 use crate::storage::{
     FolderInfo, NotebookDetail, NotebookSummary, PageInfo, Storage, TagInfo, is_in_memory_db_path,
@@ -230,6 +230,7 @@ struct ActiveInkStroke {
 }
 
 struct ActiveEraserGesture {
+    last_center: (f32, f32),
     removed: Vec<(usize, CommittedStroke)>,
     added_ids: Vec<u64>,
     original_index_by_id: Option<HashMap<u64, usize>>,
@@ -1003,6 +1004,7 @@ impl NotatorEngine {
                     .as_ref()
                     .map_or((false, 1), |p| (p.dirty, p.next_stroke_id));
                 self.active_eraser = Some(ActiveEraserGesture {
+                    last_center: (sample.x, sample.y),
                     removed: Vec::new(),
                     added_ids: Vec::new(),
                     original_index_by_id: None,
@@ -1716,130 +1718,76 @@ impl NotatorEngine {
     }
 
     fn apply_eraser_at(&mut self, x: f32, y: f32) -> NotatorRect {
-        if self.active_eraser.is_none() {
+        let (Some(gesture), Some(page)) = (&mut self.active_eraser, &mut self.page) else {
             return NotatorRect::EMPTY;
-        }
-        let Some(ref mut page) = self.page else {
-            return NotatorRect::EMPTY;
+        };
+        let sweep = EraserSweep {
+            start: std::mem::replace(&mut gesture.last_center, (x, y)),
+            end: (x, y),
         };
         let radius = (self.brush.width_pt * 0.5).max(4.0);
         page.spatial
-            .query_point_into(x, y, radius + 4.0, &mut self.spatial_scratch_ids);
-        if self.spatial_scratch_ids.is_empty() {
-            return NotatorRect::EMPTY;
-        }
-
+            .query_rect_into(sweep.bounds(radius + 4.0), &mut self.spatial_scratch_ids);
         let highlighter_only = self.brush.eraser_highlighter_only != 0;
-        let mut any_hit = false;
-        for &cand_id in &self.spatial_scratch_ids {
-            if let Some(&idx) = page.stroke_index_by_id.get(&cand_id)
-                && let Some(st) = page.strokes.get(idx)
-            {
-                if highlighter_only && !st.style.tool.is_highlighter() {
-                    continue;
-                }
-                let hit_r = radius + st.style.width_pt * 0.5;
-                if polyline_hits_circle(&st.points, x, y, hit_r) {
-                    any_hit = true;
-                    break;
-                }
-            }
-        }
-        if !any_hit {
-            return NotatorRect::EMPTY;
-        }
-
-        if let Some(ref mut g) = self.active_eraser
-            && g.original_index_by_id.is_none()
-        {
-            g.original_index_by_id = Some(page.stroke_index_by_id.clone());
-        }
-        let candidate_set: HashSet<u64> = self.spatial_scratch_ids.iter().copied().collect();
         let is_precision = self.brush.tool == NotatorToolKind::EraserPrecision;
-
-        let mut dirty = NotatorRect::EMPTY;
-        let mut new_strokes = Vec::with_capacity(page.strokes.len());
-        let mut added_ids_now = Vec::new();
-        let mut removed_now = Vec::new();
-
-        let old_strokes = std::mem::take(&mut page.strokes);
-        for (idx, st) in old_strokes.into_iter().enumerate() {
-            if !candidate_set.contains(&st.id) || (highlighter_only && !st.style.tool.is_highlighter()) {
-                new_strokes.push(st);
+        let mut cuts = Vec::new();
+        for id in &self.spatial_scratch_ids {
+            let Some(&idx) = page.stroke_index_by_id.get(id) else {
+                continue;
+            };
+            let st = &page.strokes[idx];
+            if highlighter_only && !st.style.tool.is_highlighter() {
                 continue;
             }
-            let hit_r = radius + st.style.width_pt * 0.5;
+            let hit_radius = radius + st.style.width_pt * 0.5;
+            if !sweep.hits(&st.points, hit_radius) {
+                continue;
+            }
             if is_precision {
-                if let Some(fragments) = split_stroke_by_eraser(&st.points, x, y, hit_r) {
-                    dirty = dirty.union(st.bounds);
-                    page.spatial.remove(st.id);
-                    let style = st.style;
-                    // Track only pre-gesture strokes (at their true pre-gesture index) in removed history.
-                    let was_temp = self
-                        .active_eraser
-                        .as_ref()
-                        .is_some_and(|g| g.added_ids.contains(&st.id));
-                    if was_temp {
-                        if let Some(ref mut g) = self.active_eraser {
-                            g.added_ids.retain(|&id| id != st.id);
-                        }
-                    } else {
-                        let orig_idx = self
-                            .active_eraser
-                            .as_ref()
-                            .and_then(|g| g.original_index_by_id.as_ref())
-                            .and_then(|m| m.get(&st.id).copied())
-                            .unwrap_or(idx);
-                        removed_now.push((orig_idx, st));
-                    }
-                    for frag in fragments {
-                        let new_id = page.alloc_id();
-                        let sub = CommittedStroke::new(new_id, style, frag);
-                        page.spatial.insert(sub.id, sub.bounds);
-                        dirty = dirty.union(sub.bounds);
-                        added_ids_now.push(sub.id);
-                        new_strokes.push(sub);
-                    }
-                } else {
-                    new_strokes.push(st);
-                }
-            } else if polyline_hits_circle(&st.points, x, y, hit_r) {
-                dirty = dirty.union(st.bounds);
-                page.spatial.remove(st.id);
-                let was_temp = self
-                    .active_eraser
-                    .as_ref()
-                    .is_some_and(|g| g.added_ids.contains(&st.id));
-                if was_temp {
-                    if let Some(ref mut g) = self.active_eraser {
-                        g.added_ids.retain(|&id| id != st.id);
-                    }
-                } else {
-                    let orig_idx = self
-                        .active_eraser
-                        .as_ref()
-                        .and_then(|g| g.original_index_by_id.as_ref())
-                        .and_then(|m| m.get(&st.id).copied())
-                        .unwrap_or(idx);
-                    removed_now.push((orig_idx, st));
+                if let Some(fragments) = sweep.split(&st.points, hit_radius) {
+                    cuts.push((idx, fragments));
                 }
             } else {
-                new_strokes.push(st);
+                cuts.push((idx, Vec::new()));
             }
         }
+        if cuts.is_empty() {
+            return NotatorRect::EMPTY;
+        }
 
+        let original = gesture
+            .original_index_by_id
+            .get_or_insert_with(|| page.stroke_index_by_id.clone());
+        cuts.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut cuts = cuts.into_iter().peekable();
+        let mut dirty = NotatorRect::EMPTY;
+        let mut new_strokes = Vec::with_capacity(page.strokes.len());
+        for (idx, st) in std::mem::take(&mut page.strokes).into_iter().enumerate() {
+            let Some((_, fragments)) = cuts.next_if(|(cut_idx, _)| *cut_idx == idx) else {
+                new_strokes.push(st);
+                continue;
+            };
+            dirty = dirty.union(st.bounds);
+            page.spatial.remove(st.id);
+            let style = st.style;
+            // Only original strokes belong in undo history, even when we cut a fragment again.
+            if let Some(&original_index) = original.get(&st.id) {
+                gesture.removed.push((original_index, st));
+            } else {
+                gesture.added_ids.retain(|&id| id != st.id);
+            }
+            for points in fragments {
+                let fragment = CommittedStroke::new(page.alloc_id(), style, points);
+                page.spatial.insert(fragment.id, fragment.bounds);
+                dirty = dirty.union(fragment.bounds);
+                gesture.added_ids.push(fragment.id);
+                new_strokes.push(fragment);
+            }
+        }
         page.strokes = new_strokes;
-        if !dirty.is_empty() {
-            page.rebuild_stroke_index();
-        }
-        if let Some(ref mut g) = self.active_eraser {
-            g.removed.extend(removed_now);
-            g.added_ids.extend(added_ids_now);
-            g.dirty_rect = g.dirty_rect.union(dirty);
-        }
-        if !dirty.is_empty() {
-            page.dirty = true;
-        }
+        page.rebuild_stroke_index();
+        gesture.dirty_rect = gesture.dirty_rect.union(dirty);
+        page.dirty = true;
         dirty
     }
 
@@ -2891,14 +2839,37 @@ mod tests {
         draw_stroke(&mut engine, &line, 0.005);
         assert_eq!(engine.page_stroke_count(), 1);
 
+        // Neither end of this sweep touches the line. The path crosses it between samples.
+        let sweep = [(70.0, 50.0), (70.0, 70.0)];
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserStroke,
+            width_pt: 14.0,
+            ..Default::default()
+        });
+        let miss = draw_stroke(&mut engine, &[(70.0, 40.0), (70.0, 51.9)], 0.01);
+        assert_eq!(miss.committed_changed, 0);
+        assert!(miss.dirty_rect.is_empty());
+        let hit = draw_stroke(&mut engine, &sweep, 0.01);
+        assert_eq!(hit.committed_changed, 1, "stroke eraser skipped the crossing");
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 1);
+        engine.redo();
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.undo();
+
         // Precision erase through the middle (x=70, y=60) splits into 2 strokes.
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserPrecision,
             width_pt: 14.0,
             ..Default::default()
         });
-        draw_stroke(&mut engine, &[(70.0, 55.0), (70.0, 65.0)], 0.01);
+        let cut = draw_stroke(&mut engine, &sweep, 0.01);
+        assert_eq!(cut.committed_changed, 1);
         assert_eq!(engine.page_stroke_count(), 2);
+        let fragments = &engine.page.as_ref().unwrap().strokes;
+        assert!((fragments[0].points.last().unwrap().x - 62.0).abs() < 0.001);
+        assert!((fragments[1].points[0].x - 78.0).abs() < 0.001);
 
         // Lasso around left fragment and translate it.
         engine.set_brush(NotatorBrushConfig {
@@ -2919,6 +2890,42 @@ mod tests {
         engine.undo();
         engine.undo();
         assert_eq!(engine.page_stroke_count(), 1);
+    }
+
+    #[test]
+    fn eraser_sweeps_across_grid_cells_cut_sparse_ink_and_dots() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Sweep", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(20.0, 60.0), (520.0, 60.0)], 0.01);
+        draw_stroke(&mut engine, &[(74.0, 100.0)], 0.01);
+        draw_stroke(&mut engine, &[(78.1, 100.0)], 0.01);
+
+        for tool in [NotatorToolKind::EraserStroke, NotatorToolKind::EraserPrecision] {
+            engine.set_brush(NotatorBrushConfig { tool, width_pt: 14.0, ..Default::default() });
+            let result = draw_stroke(&mut engine, &[(70.0, -80.0), (70.0, 260.0)], 0.01);
+            assert_eq!(result.committed_changed, 1, "{tool:?} missed the sparse crossing");
+            let strokes = &engine.page.as_ref().unwrap().strokes;
+            assert_eq!(strokes.last().unwrap().points[0].x, 78.1);
+            if tool == NotatorToolKind::EraserPrecision {
+                assert_eq!(strokes.len(), 3);
+                assert!((strokes[0].points.last().unwrap().x - 62.0).abs() < 0.001);
+                assert!((strokes[1].points[0].x - 78.0).abs() < 0.001);
+            } else {
+                assert_eq!(strokes.len(), 1);
+            }
+            engine.undo();
+            assert_eq!(engine.page_stroke_count(), 3);
+            assert_eq!(engine.page.as_ref().unwrap().strokes[1].points[0].x, 74.0);
+        }
     }
 
     #[test]
@@ -3020,8 +3027,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!engine.hover_hit_vertices(70.0, 100.0, 10.0).is_empty());
-        engine.stroke_begin(NotatorInputSample { x: 70.0, y: 100.0, timestamp: 0.2, ..Default::default() });
-        engine.stroke_end();
+        draw_stroke(&mut engine, &[(70.0, 78.0), (70.0, 122.0)], 0.01);
 
         // Highlighter was erased; pen stroke remains untouched and is ignored by hover hit.
         assert_eq!(engine.page_stroke_count(), 1);
@@ -3954,6 +3960,21 @@ mod tests {
         let orig_redo_len = engine.page.as_ref().unwrap().redo_stack.len();
         assert_eq!(orig_ids.len(), 4);
 
+        for tool in [NotatorToolKind::EraserStroke, NotatorToolKind::EraserPrecision] {
+            engine.set_brush(NotatorBrushConfig { tool, width_pt: 14.0, ..Default::default() });
+            let sample = |x, y| NotatorInputSample { x, y, ..Default::default() };
+            engine.stroke_begin(sample(60.0, 20.0));
+            engine.stroke_append(&[sample(60.0, 30.0)]);
+            let crossed = engine.stroke_append(&[sample(60.0, 50.0)]);
+            assert_eq!(crossed.committed_changed, 1, "{tool:?} missed across batches");
+            assert!(!crossed.dirty_rect.is_empty());
+            assert!(!engine.stroke_cancel().is_empty());
+            let page = engine.page.as_ref().unwrap();
+            assert!(page.strokes.iter().map(|st| st.id).eq(orig_ids.iter().copied()));
+            assert_eq!(page.undo_stack.len(), orig_undo_len);
+            assert_eq!(page.redo_stack.len(), orig_redo_len);
+        }
+
         // 1. Stroke Eraser multi-step erase out of order (S2, S0, S1), then cancel!
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserStroke,
@@ -4153,7 +4174,7 @@ mod tests {
         assert_eq!(engine.page_stroke_count(), 1);
         engine.undo();
 
-        // 3. Completed multi-step Precision Eraser splitting S0 then S2.
+        // 3. The sweep from S0 to S2 also splits S1, all in one undo step.
         assert!(engine.save_active_page().unwrap());
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserPrecision,
@@ -4190,7 +4211,7 @@ mod tests {
             .iter()
             .map(|s| s.id)
             .collect();
-        assert_eq!(post_split_ids.len(), 6);
+        assert_eq!(post_split_ids.len(), 7);
 
         // Undo restores exact [S0, S1, S2, S3] z-order; redo restores exact post-split z-order!
         engine.undo();
