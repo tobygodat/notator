@@ -1145,11 +1145,9 @@ impl NotatorEngine {
                     active.points.push(pt);
                     active.raw_points.push(pt);
                 }
-                let tail_dirty = active.tess.append_points(&active.points, old_raw_len);
 
-                // Progressive live trailing-window stabilization ("StreamLine"): smoothly polishes
-                // curves right behind the nib while drawing so pen lift never visibly pops or snaps.
-                if active.smoothing > 1e-3
+                // Smooth before tessellating so we never build a tail just to replace it.
+                let tail_dirty = if active.smoothing > 1e-3
                     && active.points.len() >= 7
                     && style.tool.is_ink_tool()
                     && !style.tool.is_highlighter()
@@ -1160,13 +1158,16 @@ impl NotatorEngine {
                     )
                 {
                     active.live_smoothed = true;
-                    active
-                        .tess
-                        .rebuild_from_raw_index(&active.points, first_changed);
                     for p in &active.points[first_changed..] {
                         segment_dirty.include_point(p.x, p.y);
                     }
-                }
+                    // A large batch can start before the smoothing window.
+                    active
+                        .tess
+                        .rebuild_from_raw_index(&active.points, first_changed.min(old_raw_len))
+                } else {
+                    active.tess.append_points(&active.points, old_raw_len)
+                };
                 let active_count = active.tess.vertices().len() as u32;
                 let active_bounds = active.tess.bounds();
                 let pad = style.width_pt.max(2.0) * 1.8 + 4.0;
@@ -3152,6 +3153,71 @@ mod tests {
         ]);
         assert_eq!(res_mixed.active_changed, 1);
         assert_eq!(res_mixed.committed_changed, 1);
+    }
+
+    #[test]
+    fn live_mesh_matches_fresh_tessellation_after_each_input_batch() {
+        let samples: Vec<_> = (0..320)
+            .map(|i: usize| {
+                // Vary pressure at touchdown and occasionally repeat a position mid-stroke.
+                let t = i.saturating_sub(3 + usize::from(i.is_multiple_of(19))) as f32;
+                NotatorInputSample {
+                    x: 30.0 + t * 1.3 + (i % 3) as f32 * 0.01,
+                    y: 80.0 + 6.0 * (t * 0.24).sin(),
+                    timestamp: i as f64 / 240.0,
+                    force: 0.12 + (i % 11) as f32 * 0.08,
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        for (tool, smoothing) in [
+            (NotatorToolKind::FountainPen, 0.75),
+            (NotatorToolKind::FountainPen, 0.0),
+            (NotatorToolKind::Highlighter, 0.75),
+        ] {
+            let mut engine = NotatorEngine::new(":memory:").unwrap();
+            engine.set_brush(NotatorBrushConfig {
+                tool,
+                smoothing,
+                width_pt: if tool.is_highlighter() { 14.0 } else { 2.5 },
+                ..Default::default()
+            });
+            engine.stroke_begin(samples[0]);
+            let mut cursor = 1;
+            // Include batches larger than the smoothing window.
+            for size in [1, 2, 3, 1, 5, 1, 57, 4, 1, 3].into_iter().cycle() {
+                let end = (cursor + size).min(samples.len());
+                let before = engine.active_vertices().to_vec();
+                let predicted = engine.predicted_vertices().to_vec();
+                let update = engine.stroke_append(&samples[cursor..end]);
+                let active = engine.active_ink.as_ref().unwrap();
+                let fresh = tessellate_stroke(&active.points, active.style, false);
+                let after = engine.active_vertices();
+                assert_eq!(update.active_vertex_count as usize, after.len());
+                assert!(engine.predicted_vertices().is_empty());
+                assert!(after == fresh.vertices, "{tool:?} smoothing={smoothing} at {end}");
+
+                let common = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+                let dirty = update.dirty_rect;
+                for v in before[common..].iter().chain(&after[common..]).chain(&predicted) {
+                    assert!(
+                        (dirty.min_x..=dirty.max_x).contains(&v.x)
+                            && (dirty.min_y..=dirty.max_y).contains(&v.y),
+                        "{tool:?} smoothing={smoothing} at {end}: {v:?} outside {dirty:?}"
+                    );
+                }
+                if end == samples.len() {
+                    assert_eq!(active.live_smoothed, smoothing > 0.0 && !tool.is_highlighter());
+                    break;
+                }
+                cursor = end;
+                if cursor > 5 && size == 1 {
+                    engine.stroke_set_predicted(&samples[cursor..(cursor + 3).min(samples.len())]);
+                    assert!(!engine.predicted_vertices().is_empty());
+                }
+            }
+        }
     }
 
     #[test]
