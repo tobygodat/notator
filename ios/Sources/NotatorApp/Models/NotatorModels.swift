@@ -78,6 +78,7 @@ public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
     public var pressureSensitivity: Float
     public var customInkRGBA8: UInt32?
     public var cleanInk: Bool?
+    public var tipSharpness: Float?
 
     public init(
         id: String,
@@ -284,6 +285,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     // Pen quick presets
     public var penPresets: [PenQuickPreset] = PenQuickPreset.defaults
     public var activePenPresetIndex: Int? = 1
+    var personalPen: PersonalPen?
 
     // Quick color slots on the floating pen dock (remembered independently per tool)
     public var quickInkIndices: [Int] = [0, 1, 2]
@@ -445,6 +447,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         smoothing = min(max(preset.smoothing, 0.0), 1.0)
         pressureDynamics = min(max(preset.pressureSensitivity, 0.0), 1.0)
         cleanInk = preset.cleanInk ?? true
+        if let sharpness = preset.tipSharpness { tipSharpness = min(max(sharpness, 0), 1) }
 
         let clampedSwatch = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
         penInkSwatchIndex = clampedSwatch
@@ -488,6 +491,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         penPresets[index].pressureSensitivity = pressureDynamics
         penPresets[index].customInkRGBA8 = penCustomInkRGBA8
         penPresets[index].cleanInk = cleanInk
+        penPresets[index].tipSharpness = tipSharpness
         activePenPresetIndex = index
     }
 

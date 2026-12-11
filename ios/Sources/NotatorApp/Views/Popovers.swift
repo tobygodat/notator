@@ -395,12 +395,35 @@ struct ToolSettingsPopover: View {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(tool.displayName)
-                .font(NotatorTokens.Typography.popoverHeader)
-                .foregroundStyle(NotatorTokens.inkPrimary)
+    @State private var showingSetup = false
 
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            controls
+            ScrollView { controls }
+        }
+        .sheet(isPresented: $showingSetup) { PersonalPenSetup(store: store) }
+        .onChange(of: store.toolSettings) { _, _ in store.syncBrush() }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(tool.displayName)
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                if tool == .pen {
+                    Spacer()
+                    Button("Personalize") { showingSetup = true }
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.accentText)
+                        .frame(minHeight: 44)
+                }
+            }
+            if tool == .pen || tool == .pencil || tool == .highlighter {
+                InkStylePicker(store: store)
+                Divider().overlay(NotatorTokens.borderSubtle)
+            }
             switch tool {
             case .pen:
                 penControls
@@ -415,13 +438,31 @@ struct ToolSettingsPopover: View {
             }
         }
         .padding(NotatorTokens.Layout.popoverPadding)
-        .onChange(of: store.toolSettings) { _, _ in
-            store.syncBrush()
-        }
     }
 
     @ViewBuilder
     private var penControls: some View {
+        if let profile = store.toolSettings.personalPen {
+            let selected = profile.response == store.toolSettings.penResponse
+            Button {
+                store.toolSettings.usePersonalPen(profile.response)
+                store.syncBrush()
+                store.activePopover = .none
+            } label: {
+                HStack {
+                    Label("My pen", systemImage: "signature")
+                    Spacer()
+                    if selected { Image(systemName: "checkmark") }
+                }
+                .font(NotatorTokens.Typography.menuRow)
+                .foregroundStyle(NotatorTokens.accentText)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+
         if !store.toolSettings.penPresets.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Quick Presets")
