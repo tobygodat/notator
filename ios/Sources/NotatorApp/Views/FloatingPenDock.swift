@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Single calm draggable floating pen dock (58pt height, 29pt radius, Bottom-Center default).
 /// Uses `AnyLayout` to preserve view identity and drag velocity across edge snaps,
@@ -7,26 +8,70 @@ import SwiftUI
 struct FloatingPenDock: View {
     @Bindable var store: NotatorStore
     let containerSize: CGSize
+    let edge: DockEdge
+    let edgePadding: EdgeInsets
+    let stripReserved: CGFloat
+    private let showsPresets: Bool
+    private let showsDividers: Bool
+    private let spacing: CGFloat
+    private let endPadding: CGFloat
+
+    init(store: NotatorStore, containerSize: CGSize) {
+        self.store = store
+        self.containerSize = containerSize
+        stripReserved = WritingStripState.reservedBottomHeight(
+            for: containerSize,
+            isVisible: store.isWritingStripVisible && store.activePage != nil
+        )
+
+        let inset = NotatorTokens.Layout.chromeInset
+        let top = NotatorTokens.Layout.topPillHeight + inset * 2
+        let bottom = inset + stripReserved
+        let sideRoom = containerSize.height - top - bottom
+        let target = NotatorTokens.Layout.minTouchTarget
+        let compactLength = CGFloat(ToolKind.allCases.count + 2) * target
+        let fullLength = compactLength + 4 * target
+
+        // A short window can temporarily displace a side dock without changing the saved edge.
+        edge = !store.dockEdge.isHorizontal && sideRoom < compactLength + 12 ? .bottom : store.dockEdge
+        let axis = edge.isHorizontal ? containerSize.width : sideRoom
+        showsPresets = axis >= fullLength + 12
+        let extra = max(0, axis - (showsPresets ? fullLength : compactLength))
+        let margin = edge.isHorizontal ? min(inset, floor(extra / 4)) : 0
+        edgePadding = EdgeInsets(
+            top: edge == .bottom ? 0 : top,
+            leading: edge == .left ? inset : margin,
+            bottom: edge == .top ? 0 : bottom,
+            trailing: edge == .right ? inset : margin
+        )
+
+        // Compress whitespace and separators before sacrificing any 44pt touch targets.
+        let spare = extra - 2 * margin
+        endPadding = min(10, spare / 2)
+        showsDividers = spare >= 50
+        let gaps: CGFloat = (showsPresets ? 10 : 6) + (showsDividers ? 2 : 0)
+        spacing = min(4, (spare - 2 * endPadding - (showsDividers ? 18 : 0)) / gaps)
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Namespace private var dockNamespace
     @State private var dragOffset: CGSize = .zero
 
-    private var isHorizontal: Bool { store.dockEdge.isHorizontal }
+    private var isHorizontal: Bool { edge.isHorizontal }
     private var currentSurface: NotatorTokens.PaperSurface {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
     var body: some View {
         let layout: AnyLayout = isHorizontal
-            ? AnyLayout(HStackLayout(spacing: 4))
-            : AnyLayout(VStackLayout(spacing: 4))
+            ? AnyLayout(HStackLayout(spacing: spacing))
+            : AnyLayout(VStackLayout(spacing: spacing))
 
         layout {
             dockItems
         }
-        .padding(isHorizontal ? .horizontal : .vertical, 10)
+        .padding(isHorizontal ? .horizontal : .vertical, endPadding)
         .frame(
             width: isHorizontal ? nil : NotatorTokens.Layout.penDockHeight,
             height: isHorizontal ? NotatorTokens.Layout.penDockHeight : nil
@@ -38,24 +83,37 @@ struct FloatingPenDock: View {
 
     @ViewBuilder
     private var dockItems: some View {
-        // 1. Five Core Tools (Pen, Pencil, Highlighter, Eraser, Lasso)
         ForEach(ToolKind.allCases) { tool in
             toolButton(tool)
         }
+        if showsDividers { dockDivider }
 
-        dockDivider
-
-        // 2. Three Quick Color Dots
-        ForEach(0..<3, id: \.self) { slot in
-            quickColorDot(slot: slot)
+        if showsPresets {
+            ForEach(0..<3, id: \.self) { slot in
+                quickColorDot(slot: slot)
+            }
+            if showsDividers { dockDivider }
+            ForEach(0..<3, id: \.self) { slot in
+                quickSizeDot(slot: slot)
+            }
+        } else {
+            quickColorDot(slot: currentColorSlot)
+            if showsDividers { dockDivider }
+            quickSizeDot(slot: min(2, max(0, store.toolSettings.selectedQuickSizeSlot)))
         }
+    }
 
-        dockDivider
+    private var currentColorSlot: Int {
+        if case .colorPalette(let slot) = store.activePopover { return slot }
+        return min(2, max(0, colorSettings.selectedQuickColorSlot))
+    }
 
-        // 3. Three Quick Stroke-Size Dots
-        ForEach(0..<3, id: \.self) { slot in
-            quickSizeDot(slot: slot)
+    private var colorSettings: ToolSettings {
+        var settings = store.toolSettings
+        if !showsPresets && (settings.activeTool == .eraser || settings.activeTool == .lasso) {
+            settings.activeTool = settings.previousDrawingTool == .pencil ? .pencil : .pen
         }
+        return settings
     }
 
     private var dockDivider: some View {
@@ -70,6 +128,7 @@ struct FloatingPenDock: View {
 
     private func toolButton(_ tool: ToolKind) -> some View {
         let isActive = store.toolSettings.activeTool == tool
+        let cancelSpace = tool == .lasso && store.spaceInsertionPageID != nil
         let showRulerDot = isActive && store.toolSettings.isRulerVisible && (tool == .pen || tool == .pencil || tool == .highlighter)
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
@@ -93,7 +152,7 @@ struct FloatingPenDock: View {
                             enabled: !reduceMotion
                         ))
                 }
-                Image(systemName: tool.symbolName)
+                Image(systemName: cancelSpace ? "xmark" : tool.symbolName)
                     .font(.system(size: 19, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
 
@@ -108,38 +167,52 @@ struct FloatingPenDock: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorPressButtonStyle())
+        .overlay {
+            if tool == .eraser {
+                EraserDockTarget(store: store, reduceMotion: reduceMotion)
+                    .accessibilityHidden(true)
+            }
+        }
         .popoverAnchor(.tool(tool))
-        .accessibilityLabel(tool.displayName)
+        .accessibilityLabel(cancelSpace ? "Cancel Insert Space" : tool.displayName)
+        .accessibilityHint(tool == .eraser ? "Hold with one finger to erase with Apple Pencil until you release." : "")
         .accessibilityValue(showRulerDot ? "Straightedge active" : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private func quickColorDot(slot: Int) -> some View {
-        let isHighlighter = store.toolSettings.activeTool == .highlighter
-        let isSelected: Bool
+        let settings = colorSettings
+        let isSelected = !showsPresets || (settings.selectedQuickColorSlot == slot && settings.activeTool != .eraser)
         let dotColor: Color
         let name: String
 
-        if isHighlighter {
-            let swatch = NotatorTokens.highlighterSwatches[min(slot, NotatorTokens.highlighterSwatches.count - 1)]
-            isSelected = store.toolSettings.selectedHighlighterIndex == slot
+        if settings.activeTool == .highlighter {
+            let index = showsPresets ? slot : settings.selectedHighlighterIndex
+            let swatch = NotatorTokens.highlighterSwatches[min(max(index, 0), NotatorTokens.highlighterSwatches.count - 1)]
             dotColor = swatch.color(for: currentSurface)
             name = swatch.name
+        } else if let rgba = settings.customInkRGBA8, !showsPresets || settings.selectedQuickColorSlot == slot {
+            dotColor = Color.fromPackedRGBA8(rgba)
+            name = "Custom Ink"
         } else {
-            let quickIndices = store.toolSettings.quickInkIndices
-            let swatchIdx = quickIndices.indices.contains(slot) ? quickIndices[slot] : 0
-            let swatch = NotatorTokens.inkSwatches[min(max(swatchIdx, 0), NotatorTokens.inkSwatches.count - 1)]
-            let isCustomSlot = store.toolSettings.customInkRGBA8 != nil && store.toolSettings.selectedQuickColorSlot == slot
-            isSelected = store.toolSettings.selectedQuickColorSlot == slot && store.toolSettings.activeTool != .eraser
-            dotColor = isCustomSlot
-                ? Color.fromPackedRGBA8(store.toolSettings.customInkRGBA8 ?? 0x1A1918FF)
-                : swatch.color(for: currentSurface)
-            name = isCustomSlot ? "Custom Ink" : swatch.name
+            let indices = settings.quickInkIndices
+            let index = showsPresets && indices.indices.contains(slot) ? indices[slot] : settings.selectedInkSwatchIndex
+            let swatch = NotatorTokens.inkSwatches[min(max(index, 0), NotatorTokens.inkSwatches.count - 1)]
+            dotColor = swatch.color(for: currentSurface)
+            name = swatch.name
         }
 
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                store.selectQuickColorSlot(slot)
+                if showsPresets {
+                    store.selectQuickColorSlot(slot)
+                } else {
+                    if store.toolSettings.activeTool != settings.activeTool {
+                        store.selectTool(settings.activeTool)
+                    }
+                    // Opening the palette must not reset a custom ink or a non-preset highlight.
+                    store.togglePencilPopover(.colorPalette(slotIndex: slot))
+                }
             }
         } label: {
             ZStack {
@@ -214,8 +287,9 @@ struct FloatingPenDock: View {
     // MARK: - Momentum-Projected Edge Snapping (Bottom / Left / Right / Top)
 
     private var dockRepositionGesture: some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+        DragGesture(minimumDistance: 16, coordinateSpace: .named("NotatorChrome"))
             .onChanged { value in
+                guard !store.isUsingTemporaryEraser else { return }
                 if store.activePopover != .none {
                     withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
                         store.activePopover = .none
@@ -224,16 +298,14 @@ struct FloatingPenDock: View {
                 dragOffset = value.translation
             }
             .onEnded { value in
+                guard dragOffset != .zero else { return }
                 let projectedX = value.location.x + NotatorTokens.Motion.project(velocity: value.velocity.width)
                 let projectedY = value.location.y + NotatorTokens.Motion.project(velocity: value.velocity.height)
 
-                let w = max(containerSize.width, 320)
-                let h = max(containerSize.height, 320)
-
-                let distBottom = abs(h - projectedY)
+                let distBottom = abs(containerSize.height - stripReserved - projectedY)
                 let distTop = abs(projectedY)
                 let distLeft = abs(projectedX)
-                let distRight = abs(w - projectedX)
+                let distRight = abs(containerSize.width - projectedX)
 
                 let candidates: [(DockEdge, CGFloat)] = [
                     (.bottom, distBottom),
@@ -243,10 +315,81 @@ struct FloatingPenDock: View {
                 ]
                 let nextEdge = candidates.min(by: { $0.1 < $1.1 })?.0 ?? .bottom
 
-                withAnimation(NotatorTokens.Motion.dockSnap(reduceMotion: reduceMotion)) {
+                withAnimation(reduceMotion ? nil : NotatorTokens.Motion.dockSnap(reduceMotion: false)) {
                     store.dockEdge = nextEdge
                     dragOffset = .zero
                 }
             }
+    }
+}
+
+// Keep the hold local to the 44 pt dock target. UIKit can distinguish a finger
+// from Pencil and reject palm-sized contacts before starting the hold timer.
+struct EraserDockTarget: UIViewRepresentable {
+    let store: NotatorStore
+    let reduceMotion: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap))
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:)))
+        hold.minimumPressDuration = 0.28
+        hold.allowableMovement = 12
+        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tap.delegate = context.coordinator
+        hold.delegate = context.coordinator
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
+        return view
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(store: store, reduceMotion: reduceMotion) }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.reduceMotion = reduceMotion
+    }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.store.endTemporaryEraser()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let store: NotatorStore
+        var reduceMotion: Bool
+
+        init(store: NotatorStore, reduceMotion: Bool) {
+            self.store = store
+            self.reduceMotion = reduceMotion
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard touch.type != .direct || touch.majorRadius <= 26 else { return false }
+            if gestureRecognizer is UILongPressGestureRecognizer {
+                return [.pen, .pencil, .highlighter].contains(store.toolSettings.activeTool)
+            }
+            return true
+        }
+
+        @objc func tap() {
+            guard !store.isMainCanvasStrokeActive, !store.isWritingStripStrokeActive else { return }
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                store.selectTool(.eraser)
+            }
+        }
+
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                switch gesture.state {
+                case .began:
+                    store.beginTemporaryEraser()
+                    if store.isUsingTemporaryEraser { UISelectionFeedbackGenerator().selectionChanged() }
+                case .ended, .failed, .cancelled:
+                    store.endTemporaryEraser()
+                default:
+                    break
+                }
+            }
+        }
     }
 }

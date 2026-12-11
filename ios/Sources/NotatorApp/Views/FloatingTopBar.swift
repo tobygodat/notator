@@ -9,24 +9,26 @@ struct FloatingTopBar: View {
     var onToggleSidebar: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isEditingTitle: Bool = false
+    @State private var editingNotebookID: String?
     @State private var draftTitle: String = ""
     @FocusState private var titleFieldFocused: Bool
 
     private var isCompactWidth: Bool { availableWidth < 520 }
+    private var isEditingTitle: Bool { editingNotebookID != nil }
 
     private var isOverflowHighlightActive: Bool {
         store.activePopover == .overflowMenu || store.activePopover == .pageInfo(fromOverflow: true)
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: isCompactWidth ? 4 : 12) {
             leftCapsule
             Spacer(minLength: 8)
             rightCapsule
         }
         .padding(.horizontal, NotatorTokens.Layout.chromeInset)
         .padding(.top, NotatorTokens.Layout.chromeInset)
+        .onChange(of: store.activeNotebook?.id) { _, _ in editingNotebookID = nil }
     }
 
     // MARK: - Left Capsule (Sidebar + Editorial Serif Note Title)
@@ -51,7 +53,7 @@ struct FloatingTopBar: View {
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .focused($titleFieldFocused)
                     .submitLabel(.done)
-                    .frame(minWidth: 150, maxWidth: isCompactWidth ? 180 : 320)
+                    .frame(minWidth: isCompactWidth ? 44 : 150, maxWidth: isCompactWidth ? 180 : 320)
                     .padding(.horizontal, 10)
                     .onSubmit { commitInlineRename() }
                     .onChange(of: titleFieldFocused) { _, focused in
@@ -62,7 +64,7 @@ struct FloatingTopBar: View {
             } else {
                 Button {
                     draftTitle = store.activeNotebook?.title ?? ""
-                    isEditingTitle = true
+                    editingNotebookID = store.activeNotebook?.id
                     titleFieldFocused = true
                 } label: {
                     CappedWidthLayout(maxWidth: isCompactWidth ? 168 : 340) {
@@ -72,17 +74,47 @@ struct FloatingTopBar: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: NotatorTokens.Layout.topPillHeight)
+                    .padding(.leading, 8)
+                    .padding(.trailing, store.notebookShortcuts.isEmpty ? 10 : 0)
+                    .frame(minWidth: NotatorTokens.Layout.minTouchTarget, minHeight: NotatorTokens.Layout.topPillHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(NotatorPressButtonStyle(scale: 0.98))
-                .accessibilityLabel("Note Title, tap to rename")
+                .accessibilityLabel(store.activeNotebook?.title ?? "Untitled Note")
+                .accessibilityHint("Rename this notebook")
+                if !store.notebookShortcuts.isEmpty {
+                    recentNotebooks
+                }
             }
         }
         .padding(.trailing, 6)
         .frame(height: NotatorTokens.Layout.topPillHeight)
         .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+    }
+
+    private var recentNotebooks: some View {
+        Menu {
+            Section("Switch Notebook") {
+                ForEach(store.notebookShortcuts) { notebook in
+                    Button {
+                        store.switchNotebook(to: notebook.id)
+                    } label: {
+                        let template = NotatorTokens.PaperTemplate(rawValue: notebook.template)
+                        Label(notebook.title, systemImage: template?.symbolName ?? "book.closed")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(NotatorTokens.inkSecondary)
+                .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
+                .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .disabled(store.isBenchmarkRunning || store.isImportingPDF || store.isPencilLatencyRecording || store.isPencilLatencyFinalizing)
+        .accessibilityLabel("Switch notebooks")
+        .accessibilityHint("Choose a recently opened notebook")
     }
 
     // MARK: - Right Capsule (Undo / Redo | Page Counter | Custom Anchored Overflow Menu)
@@ -202,11 +234,11 @@ struct FloatingTopBar: View {
     }
 
     private func commitInlineRename() {
-        isEditingTitle = false
+        let id = editingNotebookID
+        editingNotebookID = nil
         titleFieldFocused = false
-        if let id = store.activeNotebook?.id {
-            store.renameNotebook(id: id, newTitle: draftTitle)
-        }
+        guard let id, store.activeNotebook?.id == id else { return }
+        store.renameNotebook(id: id, newTitle: draftTitle)
     }
 }
 

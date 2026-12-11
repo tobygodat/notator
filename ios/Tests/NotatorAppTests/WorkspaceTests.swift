@@ -1,8 +1,59 @@
+import SwiftUI
 import UIKit
 import XCTest
 @testable import NotatorApp
 
 final class WorkspaceTests: XCTestCase {
+    @MainActor
+    func testPenDockFitsSplitViewAndLeavesRoomForTheWritingStrip() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("test.sqlite3"))
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        store.toolSettings.penCustomInkRGBA8 = 0xAA5511FF
+        store.toolSettings.selectedHighlighterIndex = 4
+        store.renameNotebook(id: try XCTUnwrap(store.activeNotebook?.id), newTitle: "Differential equations and their applications")
+        for width: CGFloat in [320, 390, 520, 834] {
+            let size = CGSize(width: width, height: 1024)
+            let dock = FloatingPenDock(store: store, containerSize: size)
+            let fitted = UIHostingController(rootView: dock).sizeThatFits(in: size)
+            let insets = dock.edgePadding
+            XCTAssertLessThanOrEqual(fitted.width + insets.leading + insets.trailing, width, "Editor width \(width)")
+            XCTAssertGreaterThanOrEqual(fitted.width, (width >= 520 ? 11 : 7) * 44)
+            XCTAssertEqual(fitted.height, 58)
+            let topBar = FloatingTopBar(store: store, availableWidth: width, onToggleSidebar: {})
+            XCTAssertLessThanOrEqual(UIHostingController(rootView: topBar).sizeThatFits(in: size).width, width)
+            if width == 834 { XCTAssertEqual(fitted.width, 570) }
+        }
+
+        XCTAssertEqual(store.toolSettings.penCustomInkRGBA8, 0xAA5511FF)
+        store.dockEdge = .right
+        store.selectTool(.highlighter)
+        store.setWritingStripVisible(true)
+        for height: CGFloat in [480, 600, 1024] {
+            let size = CGSize(width: 834, height: height)
+            let strip = WritingStripState.reservedBottomHeight(for: size, isVisible: true)
+            let available = height - strip - 3 * NotatorTokens.Layout.chromeInset - NotatorTokens.Layout.topPillHeight
+            let dock = FloatingPenDock(store: store, containerSize: size)
+            let fitted = UIHostingController(rootView: dock).sizeThatFits(in: size)
+            XCTAssertLessThanOrEqual(fitted.height, available)
+            XCTAssertGreaterThanOrEqual(max(fitted.width, fitted.height), 7 * 44)
+            XCTAssertEqual(dock.edge, height >= 600 ? .right : .bottom)
+            XCTAssertEqual(dock.edgePadding.bottom, strip + NotatorTokens.Layout.chromeInset)
+            XCTAssertLessThanOrEqual(fitted.height + dock.edgePadding.top + dock.edgePadding.bottom, height)
+            XCTAssertEqual(fitted.width == 58, height >= 600)
+            XCTAssertEqual(store.dockEdge, .right, "A transient resize must preserve the preferred edge")
+            XCTAssertEqual(store.toolSettings.selectedHighlighterIndex, 4)
+        }
+    }
+
     @MainActor
     func testNotebookAndPenSetupSurviveReopen() throws {
         let suite = UUID().uuidString

@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// `InkCanvasRepresentable.updateUIView`.
 private struct IsolatedInkCanvasHost: View {
     let store: NotatorStore
+    let dockEdge: DockEdge
     let writingStripReservedBottomHeight: CGFloat
     @State private var hostToken = UUID()
 
@@ -16,7 +17,7 @@ private struct IsolatedInkCanvasHost: View {
                     store: store,
                     page: page,
                     toolSettings: store.toolSettings,
-                    dockEdge: store.dockEdge,
+                    dockEdge: dockEdge,
                     writingStripReservedBottomHeight: writingStripReservedBottomHeight,
                     canvasRevision: store.canvasRevision
                 )
@@ -59,22 +60,6 @@ struct EditorCanvasScreen: View {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
-    private func writingStripReservedHeight(for containerSize: CGSize) -> CGFloat {
-        WritingStripState.reservedBottomHeight(
-            for: containerSize,
-            isVisible: store.isWritingStripVisible && store.activePage != nil
-        )
-    }
-
-    private func bottomFloatingPillOffset(for containerSize: CGSize) -> CGFloat {
-        let inset = NotatorTokens.Layout.chromeInset
-        let stripOffset = writingStripReservedHeight(for: containerSize)
-        if store.dockEdge == .bottom {
-            return inset + NotatorTokens.Layout.penDockHeight + 12 + stripOffset
-        }
-        return inset + 8 + stripOffset
-    }
-
     private var chromeOpacity: Double {
         if store.focusMode { return 0.0 }
         if store.isChromeAutoFaded { return 0.22 }
@@ -83,14 +68,24 @@ struct EditorCanvasScreen: View {
 
     var body: some View {
         GeometryReader { geo in
-            let stripReserved = writingStripReservedHeight(for: geo.size)
-            let bottomPillOffset = bottomFloatingPillOffset(for: geo.size)
+            let dock = FloatingPenDock(store: store, containerSize: geo.size)
+            let bottomPillOffset = NotatorTokens.Layout.chromeInset + dock.stripReserved
+                + (dock.edge == .bottom ? NotatorTokens.Layout.penDockHeight + 12 : 8)
             ZStack {
                 // 1. Edge-to-edge 120Hz Metal paper canvas (isolated from chrome state)
+                let split = ScratchPaperLayout(size: geo.size, dock: dock.edge)
                 IsolatedInkCanvasHost(
                     store: store,
-                    writingStripReservedBottomHeight: stripReserved
+                    dockEdge: dock.edge,
+                    writingStripReservedBottomHeight: dock.stripReserved
                 )
+                .padding(.trailing, store.scratchPaper == nil ? 0 : split.trailing)
+                .padding(.bottom, store.scratchPaper == nil ? 0 : split.bottom)
+
+                if let paper = store.scratchPaper {
+                    ScratchPaperPanel(store: store, paper: paper, layout: split)
+                        .transition(.opacity)
+                }
 
                 // 2. Lasso Selection floating action pill (46pt height, 44x44pt buttons + inline recolor strip)
                 if store.lassoSelectedCount > 0, let selRect = store.lassoSelectionScreenRect {
@@ -188,17 +183,18 @@ struct EditorCanvasScreen: View {
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
 
                 // 4. Single Persistent Draggable Edge-Snapping Floating Pen Dock (58pt)
-                ZStack(alignment: store.dockEdge.alignment) {
+                ZStack(alignment: dock.edge.alignment) {
                     Color.clear.allowsHitTesting(false)
-                    FloatingPenDock(store: store, containerSize: geo.size)
-                        .padding(dockEdgePadding(for: geo.size))
+                    dock.padding(dock.edgePadding)
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
@@ -223,7 +219,7 @@ struct EditorCanvasScreen: View {
                             Spacer()
                             Button {
                                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
-                                    store.focusMode = false
+                                    store.restoreWritingControls()
                                 }
                             } label: {
                                 Image(systemName: "eye")
@@ -233,7 +229,9 @@ struct EditorCanvasScreen: View {
                                     .floatingPillSurface(cornerRadius: 24)
                             }
                             .buttonStyle(NotatorPressButtonStyle())
-                            .opacity(0.75)
+                            .opacity(store.isChromeAutoFaded ? 0 : 0.75)
+                            .allowsHitTesting(!store.isChromeAutoFaded)
+                            .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                             .padding(.top, NotatorTokens.Layout.chromeInset)
                             .padding(.trailing, NotatorTokens.Layout.chromeInset)
                             .accessibilityLabel("Exit Focus Mode")
@@ -351,7 +349,7 @@ struct EditorCanvasScreen: View {
                 }
 
                 // 9. Quiet Floating Zoom Pill (shows when off 100% Fit Page, auto-fades after 2.2s)
-                if isZoomPillVisible && !store.focusMode && abs(store.currentRelativeZoom - 1.0) > 0.03 {
+                if isZoomPillVisible && !store.focusMode && !store.isChromeAutoFaded && abs(store.currentRelativeZoom - 1.0) > 0.03 {
                     VStack {
                         HStack {
                             Spacer()
@@ -382,7 +380,17 @@ struct EditorCanvasScreen: View {
                 }
             }
             .coordinateSpace(name: "NotatorChrome")
+            .animation(.easeOut(duration: 0.15), value: store.scratchPaper != nil)
             .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
+            .task(id: store.isChromeAutoFaded) {
+                await store.restoreChromeAfterWriting()
+            }
+            .onChange(of: store.focusMode) { _, focused in
+                if focused {
+                    store.dismissPopoverIfNeeded()
+                    store.columnVisibility = .detailOnly
+                }
+            }
             .onChange(of: store.currentRelativeZoom) { _, newZoom in
                 updateZoomPillVisibility(relativeZoom: newZoom, interacting: store.isZoomInteracting)
             }
@@ -401,6 +409,7 @@ struct EditorCanvasScreen: View {
                 AnchoredPopoverOverlay(
                     store: store,
                     anchors: anchors,
+                    dockEdge: dock.edge,
                     containerSize: geo.size,
                     onExportPDF: { triggerPDFExport() },
                     onImportPDFPages: { isPDFAppendImporterPresented = true }
@@ -468,31 +477,6 @@ struct EditorCanvasScreen: View {
                 }
             )
             .presentationDetents([.large])
-        }
-    }
-
-    private func dockEdgePadding(for containerSize: CGSize) -> EdgeInsets {
-        let inset = NotatorTokens.Layout.chromeInset
-        let stripReserved = writingStripReservedHeight(for: containerSize)
-        switch store.dockEdge {
-        case .bottom:
-            return EdgeInsets(
-                top: 0,
-                leading: inset,
-                bottom: inset + stripReserved,
-                trailing: inset
-            )
-        case .top:
-            return EdgeInsets(
-                top: NotatorTokens.Layout.topPillHeight + inset * 2,
-                leading: inset,
-                bottom: 0,
-                trailing: inset
-            )
-        case .left:
-            return EdgeInsets(top: inset, leading: inset, bottom: inset + stripReserved, trailing: 0)
-        case .right:
-            return EdgeInsets(top: inset, leading: 0, bottom: inset + stripReserved, trailing: inset)
         }
     }
 
@@ -708,6 +692,7 @@ private struct CappedHeightLayout: Layout {
 private struct AnchoredPopoverOverlay: View {
     @Bindable var store: NotatorStore
     let anchors: [PopoverAnchorID: Anchor<CGRect>]
+    let dockEdge: DockEdge
     let containerSize: CGSize
     var onExportPDF: () -> Void
     var onImportPDFPages: () -> Void
@@ -876,7 +861,7 @@ private struct AnchoredPopoverOverlay: View {
         // Dock items are 44pt centered inside the 58pt FloatingPenDock capsule (+7pt capsule overhang).
         let dockHalfExtra = (NotatorTokens.Layout.penDockHeight - NotatorTokens.Layout.minTouchTarget) * 0.5
 
-        switch store.dockEdge {
+        switch dockEdge {
         case .bottom:
             let desiredLeadingX = triggerRect.midX - w * 0.5
             let leadingX = min(max(desiredLeadingX, margin), maxLeadingX)
@@ -960,7 +945,7 @@ private struct AnchoredPopoverOverlay: View {
                 height: NotatorTokens.Layout.topPillHeight
             )
         }
-        switch store.dockEdge {
+        switch dockEdge {
         case .bottom:
             return CGRect(
                 x: size.width * 0.5 - target * 0.5,

@@ -212,60 +212,128 @@ fn lerp_stroke_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
     }
 }
 
-/// Precision Eraser: splits a stroke cleanly around an eraser circle `(ex, ey, radius)`.
-/// Returns `None` if the eraser does not touch the stroke; otherwise returns `Some(fragments)`
-/// where `fragments` may be empty (entire stroke erased) or 1..N clean sub-strokes.
+/// A real eraser movement sweeps a capsule. A stationary touch is its circular special case.
+#[derive(Clone, Copy)]
+pub(crate) struct EraserSweep {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+}
+
+impl EraserSweep {
+    pub fn bounds(self, radius: f32) -> NotatorRect {
+        NotatorRect::from_point(self.start.0, self.start.1, radius)
+            .union(NotatorRect::from_point(self.end.0, self.end.1, radius))
+    }
+
+    pub fn hits(self, points: &[StrokePoint], radius: f32) -> bool {
+        if self.start == self.end {
+            return polyline_hits_circle(points, self.start.0, self.start.1, radius);
+        }
+        if let [dot] = points {
+            return self.contains(dot, radius);
+        }
+        points.windows(2).any(|w| {
+            segments_intersect_or_near(
+                self.start,
+                self.end,
+                (w[0].x, w[0].y),
+                (w[1].x, w[1].y),
+                radius,
+            )
+        })
+    }
+
+    fn contains(self, p: &StrokePoint, r: f32) -> bool {
+        point_segment_dist_sq(p.x, p.y, self.start.0, self.start.1, self.end.0, self.end.1) <= r * r
+    }
+
+    /// In the ink segment's coordinate frame the ink runs along y=0. The extrema of
+    /// the two cap chords and two side intersections bound a single convex interval.
+    fn cut_interval(self, a: StrokePoint, b: StrokePoint, radius: f32) -> Option<(f32, f32)> {
+        let dx = f64::from(b.x) - f64::from(a.x);
+        let dy = f64::from(b.y) - f64::from(a.y);
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            return self.contains(&a, radius).then_some((0.0, 1.0));
+        }
+        let project = |(x, y): (f32, f32)| {
+            let x = f64::from(x) - f64::from(a.x);
+            let y = f64::from(y) - f64::from(a.y);
+            ((x * dx + y * dy) / length, (y * dx - x * dy) / length)
+        };
+        let (x0, y0) = project(self.start);
+        let (x1, y1) = project(self.end);
+        let r = f64::from(radius);
+        let mut left = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        for (x, y) in [(x0, y0), (x1, y1)] {
+            if y.abs() <= r {
+                let half = (r * r - y * y).sqrt();
+                left = left.min(x - half);
+                right = right.max(x + half);
+            }
+        }
+        let (sx, sy) = (x1 - x0, y1 - y0);
+        if sy != 0.0 {
+            let scale = r / sx.hypot(sy);
+            for offset in [-scale, scale] {
+                let t = -(y0 + offset * sx) / sy;
+                if (0.0..=1.0).contains(&t) {
+                    let x = x0 - offset * sy + t * sx;
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+            }
+        }
+        let enter = (left / length).max(0.0) as f32;
+        let exit = (right / length).min(1.0) as f32;
+        (enter < exit).then_some((enter, exit))
+    }
+
+    pub fn split(self, points: &[StrokePoint], radius: f32) -> Option<Vec<Vec<StrokePoint>>> {
+        if let [dot] = points {
+            return self.contains(dot, radius).then(Vec::new);
+        }
+        let mut fragments = Vec::new();
+        let mut current = Vec::new();
+        let mut next = 0;
+        for (i, pair) in points.windows(2).enumerate() {
+            let Some((enter, exit)) = self.cut_interval(pair[0], pair[1], radius) else {
+                continue;
+            };
+            current.extend_from_slice(&points[next..=i]);
+            if enter > 0.0 {
+                current.push(lerp_stroke_point(pair[0], pair[1], enter));
+            }
+            if current.len() >= 2 {
+                fragments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            if exit < 1.0 {
+                current.push(lerp_stroke_point(pair[0], pair[1], exit));
+            }
+            next = i + 1;
+        }
+        if next == 0 {
+            return None;
+        }
+        current.extend_from_slice(&points[next..]);
+        if current.len() >= 2 {
+            fragments.push(current);
+        }
+        Some(fragments)
+    }
+}
+
+/// Precision erase at a single center, including a tap without movement.
 pub fn split_stroke_by_eraser(
     points: &[StrokePoint],
     ex: f32,
     ey: f32,
     radius: f32,
 ) -> Option<Vec<Vec<StrokePoint>>> {
-    if !polyline_hits_circle(points, ex, ey, radius) {
-        return None;
-    }
-    if points.len() == 1 {
-        return Some(Vec::new());
-    }
-
-    // Subdivide long segments slightly so boundary cuts land right at the eraser circumference.
-    let mut dense = Vec::with_capacity(points.len() * 2);
-    dense.push(points[0]);
-    for w in points.windows(2) {
-        let dx = w[1].x - w[0].x;
-        let dy = w[1].y - w[0].y;
-        let d = (dx * dx + dy * dy).sqrt();
-        let steps = (d / (radius * 0.35).clamp(1.0, 4.0)).ceil() as usize;
-        let steps = steps.clamp(1, 32);
-        for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            dense.push(lerp_stroke_point(w[0], w[1], t));
-        }
-    }
-
-    let r2 = radius * radius;
-    let mut fragments: Vec<Vec<StrokePoint>> = Vec::new();
-    let mut current: Vec<StrokePoint> = Vec::new();
-
-    for pt in dense {
-        let dx = pt.x - ex;
-        let dy = pt.y - ey;
-        let inside = dx * dx + dy * dy <= r2;
-        if inside {
-            if current.len() >= 2 {
-                fragments.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        } else {
-            current.push(pt);
-        }
-    }
-    if current.len() >= 2 {
-        fragments.push(current);
-    }
-
-    Some(fragments)
+    EraserSweep { start: (ex, ey), end: (ex, ey) }.split(points, radius)
 }
 
 /// Ray-casting point-in-polygon check for Lasso selection.
@@ -337,6 +405,37 @@ mod tests {
         assert_eq!(split.len(), 2, "expected 2 fragments after middle cut");
         assert!(split[0].last().unwrap().x < 43.0);
         assert!(split[1].first().unwrap().x > 57.0);
+    }
+
+    #[test]
+    fn precision_eraser_clips_diagonal_sides_caps_and_tangents() {
+        let mut ink = mk_line(0.0, 50.0, 100.0, 50.0, 2);
+        ink[0].force = 0.2;
+        ink[1].force = 1.2;
+        let diagonal = EraserSweep { start: (0.0, 0.0), end: (100.0, 100.0) };
+        let split = diagonal.split(&ink, 10.0).unwrap();
+        assert_eq!(split.len(), 2);
+        let low = *split[0].last().unwrap();
+        let high = split[1][0];
+        let reach = 10.0 * std::f32::consts::SQRT_2;
+        assert!((low.x - (50.0 - reach)).abs() < 0.001);
+        assert!((high.x - (50.0 + reach)).abs() < 0.001);
+        assert!((low.force - (0.2 + low.x / 100.0)).abs() < 0.001);
+        assert!((high.timestamp - high.x as f64 / 1000.0).abs() < 1e-6);
+        assert_eq!(split[0][0], ink[0]);
+        assert_eq!(split[1][1], ink[1]);
+
+        let parallel = EraserSweep { start: (70.0, 56.0), end: (30.0, 56.0) };
+        let split = parallel.split(&ink, 10.0).unwrap();
+        assert_eq!(split[0].last().unwrap().x, 22.0);
+        assert_eq!(split[1][0].x, 78.0);
+
+        // A single point of contact removes no length from a precision stroke.
+        assert!(split_stroke_by_eraser(&ink, 50.0, 60.0, 10.0).is_none());
+        let tap = split_stroke_by_eraser(&ink, 50.0, 50.0, 10.0).unwrap();
+        for fragment in tap {
+            assert!(split_stroke_by_eraser(&fragment, 50.0, 50.0, 10.0).is_none());
+        }
     }
 
     #[test]

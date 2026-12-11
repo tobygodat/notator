@@ -10,7 +10,7 @@ final class PageThumbnailCache {
 
     private let cache = NSCache<NSString, UIImage>()
     private var keysByPageId: [String: Set<NSString>] = [:]
-    private var pdfBackgroundByPageId: [String: (assetId: String, pageIndex: Int)?] = [:]
+    private var pageInfoById: [String: PageSummary] = [:]
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
@@ -28,7 +28,7 @@ final class PageThumbnailCache {
     }
 
     func invalidate(pageId: String) {
-        pdfBackgroundByPageId.removeValue(forKey: pageId)
+        pageInfoById.removeValue(forKey: pageId)
         guard let keys = keysByPageId.removeValue(forKey: pageId) else { return }
         for key in keys {
             cache.removeObject(forKey: key)
@@ -38,7 +38,7 @@ final class PageThumbnailCache {
     func invalidateAll() {
         cache.removeAllObjects()
         keysByPageId.removeAll(keepingCapacity: false)
-        pdfBackgroundByPageId.removeAll(keepingCapacity: false)
+        pageInfoById.removeAll(keepingCapacity: false)
     }
 
     func pdfBackground(
@@ -46,19 +46,10 @@ final class PageThumbnailCache {
         pageId: String?
     ) -> (assetId: String, pageIndex: Int)? {
         guard let pageId else { return nil }
-        if let cached = pdfBackgroundByPageId[pageId] {
-            return cached
-        }
-        let resolved: (assetId: String, pageIndex: Int)?
-        if let info = bridge.pageInfo(id: pageId),
-           let assetId = info.pdfAssetId,
-           let pageIndex = info.pdfPageIndex {
-            resolved = (assetId, pageIndex)
-        } else {
-            resolved = nil
-        }
-        pdfBackgroundByPageId[pageId] = resolved
-        return resolved
+        guard let info = pageInfoById[pageId] ?? bridge.pageInfo(id: pageId) else { return nil }
+        pageInfoById[pageId] = info
+        guard let assetId = info.pdfAssetId, let index = info.pdfPageIndex else { return nil }
+        return (assetId, index)
     }
 
     func thumbnail(
@@ -70,6 +61,7 @@ final class PageThumbnailCache {
         heightPt: Float,
         pdfAssetId: String? = nil,
         pdfPageIndex: Int? = nil,
+        rightMargin: Float? = nil,
         revision: Int,
         pointSize: CGSize,
         displayScale: CGFloat
@@ -100,18 +92,21 @@ final class PageThumbnailCache {
         let image = renderer.image { ctx in
             let cg = ctx.cgContext
             let rect = CGRect(origin: .zero, size: size)
-            let scaleX = size.width / CGFloat(max(widthPt, 1))
+            let margin = rightMargin ?? pageId.flatMap { pageInfoById[$0]?.rightMarginPoints } ?? 0
+            let scaleX = size.width / CGFloat(max(widthPt + margin, 1))
             let scaleY = size.height / CGFloat(max(heightPt, 1))
             let uniformScale = min(scaleX, scaleY)
 
             let isPDFPage: Bool
             if let resolvedPDF {
                 isPDFPage = true
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(rect)
                 PDFDocumentStore.shared.drawPDFPage(
                     assetId: resolvedPDF.assetId,
                     pageIndex: resolvedPDF.pageIndex,
                     in: cg,
-                    targetRect: rect
+                    targetRect: CGRect(x: 0, y: 0, width: CGFloat(widthPt) * scaleX, height: size.height)
                 )
             } else {
                 isPDFPage = false
@@ -352,6 +347,7 @@ struct PageVectorThumbnailView: View {
     let heightPt: Float
     var pdfAssetId: String? = nil
     var pdfPageIndex: Int? = nil
+    var rightMargin: Float? = nil
     var revision: Int = 0
 
     @Environment(\.displayScale) private var displayScale
@@ -368,6 +364,7 @@ struct PageVectorThumbnailView: View {
                     heightPt: heightPt,
                     pdfAssetId: pdfAssetId,
                     pdfPageIndex: pdfPageIndex,
+                    rightMargin: rightMargin,
                     revision: revision,
                     pointSize: geo.size,
                     displayScale: displayScale
@@ -395,12 +392,35 @@ struct ToolSettingsPopover: View {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(tool.displayName)
-                .font(NotatorTokens.Typography.popoverHeader)
-                .foregroundStyle(NotatorTokens.inkPrimary)
+    @State private var showingSetup = false
 
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            controls
+            ScrollView { controls }
+        }
+        .sheet(isPresented: $showingSetup) { PersonalPenSetup(store: store) }
+        .onChange(of: store.toolSettings) { _, _ in store.syncBrush() }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(tool.displayName)
+                    .font(NotatorTokens.Typography.popoverHeader)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                if tool == .pen {
+                    Spacer()
+                    Button("Personalize") { showingSetup = true }
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.accentText)
+                        .frame(minHeight: 44)
+                }
+            }
+            if tool == .pen || tool == .pencil || tool == .highlighter {
+                InkStylePicker(store: store)
+                Divider().overlay(NotatorTokens.borderSubtle)
+            }
             switch tool {
             case .pen:
                 penControls
@@ -411,17 +431,46 @@ struct ToolSettingsPopover: View {
             case .eraser:
                 eraserControls
             case .lasso:
-                EmptyView()
+                Button {
+                    store.beginSpaceInsertion()
+                } label: {
+                    Label("Insert Space", systemImage: "arrow.up.and.down")
+                        .font(NotatorTokens.Typography.menuRow)
+                        .foregroundStyle(NotatorTokens.inkPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityHint("Tap a gap to move the ink below it down one line.")
+                .disabled(store.activePage?.hasPDFBackground != false)
             }
         }
         .padding(NotatorTokens.Layout.popoverPadding)
-        .onChange(of: store.toolSettings) { _, _ in
-            store.syncBrush()
-        }
     }
 
     @ViewBuilder
     private var penControls: some View {
+        if let profile = store.toolSettings.personalPen {
+            let selected = profile.response == store.toolSettings.penResponse
+            Button {
+                store.toolSettings.usePersonalPen(profile.response)
+                store.syncBrush()
+                store.activePopover = .none
+            } label: {
+                HStack {
+                    Label("My pen", systemImage: "signature")
+                    Spacer()
+                    if selected { Image(systemName: "checkmark") }
+                }
+                .font(NotatorTokens.Typography.menuRow)
+                .foregroundStyle(NotatorTokens.accentText)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+
         if !store.toolSettings.penPresets.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Quick Presets")
@@ -507,7 +556,7 @@ struct ToolSettingsPopover: View {
             }
         } label: {
             VStack(spacing: 4) {
-                HStack(spacing: 5) {
+                HStack(spacing: 3) {
                     Circle()
                         .fill(dotColor)
                         .frame(width: dotDiameter, height: dotDiameter)
@@ -517,6 +566,7 @@ struct ToolSettingsPopover: View {
                         .font(NotatorTokens.Typography.sectionLabel)
                         .foregroundStyle(isActive ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
 
                 Text(String(format: "%.1f mm", preset.widthMm))
@@ -526,7 +576,7 @@ struct ToolSettingsPopover: View {
             }
             .frame(maxWidth: .infinity)
             .frame(minHeight: 48)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 3)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(isActive ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
@@ -606,7 +656,34 @@ struct ToolSettingsPopover: View {
             title: \.displayName
         )
 
-        Divider().overlay(NotatorTokens.borderSubtle)
+        if store.toolSettings.eraserMode == .precision {
+            let sizes = store.toolSettings.quickSizePresetsMM
+            HStack(spacing: 8) {
+                ForEach(sizes.prefix(3).indices, id: \.self) { slot in
+                    let selected = store.toolSettings.selectedQuickSizeSlot == slot
+                    Button {
+                        store.toolSettings.selectedQuickSizeSlot = slot
+                    } label: {
+                        Text(String(format: "%.1f mm", sizes[slot]))
+                            .font(NotatorTokens.Typography.numericReadout)
+                            .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl,
+                                        in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(NotatorPressButtonStyle())
+                    .overlay {
+                        if selected && differentiateWithoutColor {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
+                        }
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        } else {
+            Divider().overlay(NotatorTokens.borderSubtle)
+        }
 
         Toggle("Auto-Deselect", isOn: $store.toolSettings.eraserAutoDeselect)
             .font(NotatorTokens.Typography.menuRow)
@@ -781,7 +858,9 @@ struct SizeSliderPopover: View {
                     } else {
                         Color(.sRGB, red: Double(rgba.x), green: Double(rgba.y), blue: Double(rgba.z), opacity: Double(rgba.w))
                     }
-                    let baseWidth = min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
+                    let baseWidth = store.toolSettings.activeTool == .eraser
+                        ? CGFloat(store.toolSettings.eraserRadiusPoints * 2)
+                        : min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
                     let isFountain = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .fountain
                     let isBrush = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .brush
                     let isHighlighter = store.toolSettings.activeTool == .highlighter
@@ -1217,7 +1296,7 @@ struct PageSettingsPopover: View {
                     if let nb = store.activeNotebook {
                         ForEach(Array(nb.pages.enumerated()), id: \.element.id) { idx, page in
                             let selected = idx == store.activePageIndex
-                            let isLandscape = page.widthPoints > page.heightPoints
+                            let isLandscape = page.canvasWidthPoints > page.heightPoints
                             let thumbW: CGFloat = isLandscape ? 88 : 64
                             let thumbH: CGFloat = isLandscape ? 64 : 88
                             Button {
@@ -1233,6 +1312,7 @@ struct PageSettingsPopover: View {
                                         heightPt: page.heightPoints,
                                         pdfAssetId: page.pdfAssetId,
                                         pdfPageIndex: page.pdfPageIndex,
+                                        rightMargin: page.rightMarginPoints,
                                         revision: store.thumbnailRevision
                                     )
                                     .frame(width: thumbW, height: thumbH)
@@ -1534,6 +1614,26 @@ struct OverflowMenuPopover: View {
                 dismiss()
                 onImportPDFPages()
             }
+
+            menuActionRow(
+                title: "Scratch Paper",
+                symbol: "rectangle.righthalf.inset.filled",
+                isSelected: store.scratchPaper != nil
+            ) {
+                dismiss()
+                if store.scratchPaper == nil {
+                    store.openScratchPaper()
+                } else {
+                    store.closeScratchPaper()
+                }
+            }
+            .accessibilityHint("Opens a separate writing space saved with this notebook and left out of PDF exports.")
+
+            menuActionRow(title: "Extend Right Margin", symbol: "arrow.right.to.line") {
+                dismiss()
+                store.extendRightMargin()
+            }
+            .accessibilityHint("Adds more writing room to this page, included when you export it.")
 
             menuActionRow(
                 title: "Fit Page",

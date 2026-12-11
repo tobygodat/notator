@@ -148,10 +148,20 @@ pub fn dedup_control_points_incremental(
     clean: &mut Vec<StrokePoint>,
     clean_raw_indices: &mut Vec<usize>,
 ) -> usize {
+    dedup_at_scale(raw_points, start_raw_idx, clean, clean_raw_indices, 1.0)
+}
+
+pub(crate) fn dedup_at_scale(
+    raw_points: &[StrokePoint],
+    start_raw_idx: usize,
+    clean: &mut Vec<StrokePoint>,
+    clean_raw_indices: &mut Vec<usize>,
+    scale: f32,
+) -> usize {
     if raw_points.is_empty() || start_raw_idx >= raw_points.len() {
         return 0;
     }
-    let min_d2 = CLEAN_MIN_DIST_PT * CLEAN_MIN_DIST_PT;
+    let min_d2 = (CLEAN_MIN_DIST_PT / scale).powi(2);
     let mut added = 0usize;
     let mut idx = start_raw_idx;
     if clean.is_empty() {
@@ -438,12 +448,27 @@ pub fn recompute_tangents_range(samples: &mut [SplineSample], start_idx: usize) 
 /// Resamples a sequence of filtered `StrokePoint`s via centripetal Catmull-Rom (`alpha = 0.5`)
 /// using curvature-adaptive arc-length spacing (`0.75 pt` on sharp bends, `2.4 pt` on straight runs).
 pub fn resample_catmull_rom_adaptive(points: &[StrokePoint]) -> Vec<SplineSample> {
+    resample_at_scale(points, None, 1.0)
+}
+
+/// Resamples a sequence of filtered `StrokePoint`s via centripetal Catmull-Rom (`alpha = 0.5`)
+/// at approximately `step_pt` fixed arc-length spacing.
+pub fn resample_catmull_rom(points: &[StrokePoint], step_pt: f32) -> Vec<SplineSample> {
+    resample_at_scale(points, Some(step_pt), 1.0)
+}
+
+pub(crate) fn resample_at_scale(
+    points: &[StrokePoint],
+    step_pt: Option<f32>,
+    scale: f32,
+) -> Vec<SplineSample> {
     if points.is_empty() {
         return Vec::new();
     }
+    let step_pt = step_pt.map(|s| s.clamp(0.2, 8.0));
     let mut clean = Vec::with_capacity(points.len());
     let mut clean_raw = Vec::with_capacity(points.len());
-    dedup_control_points_incremental(points, 0, &mut clean, &mut clean_raw);
+    dedup_at_scale(points, 0, &mut clean, &mut clean_raw, scale);
 
     let mut out = Vec::with_capacity(clean.len() * 2 + 2);
     out.push(make_initial_sample(&clean));
@@ -453,32 +478,7 @@ pub fn resample_catmull_rom_adaptive(points: &[StrokePoint]) -> Vec<SplineSample
 
     let mut cumulative_len = 0.0f32;
     for seg_idx in 0..clean.len() - 1 {
-        resample_segment_into(&clean, seg_idx, None, &mut out, &mut cumulative_len);
-    }
-    recompute_tangents_range(&mut out, 0);
-    out
-}
-
-/// Resamples a sequence of filtered `StrokePoint`s via centripetal Catmull-Rom (`alpha = 0.5`)
-/// at approximately `step_pt` fixed arc-length spacing.
-pub fn resample_catmull_rom(points: &[StrokePoint], step_pt: f32) -> Vec<SplineSample> {
-    if points.is_empty() {
-        return Vec::new();
-    }
-    let step_pt = step_pt.clamp(0.2, 8.0);
-    let mut clean = Vec::with_capacity(points.len());
-    let mut clean_raw = Vec::with_capacity(points.len());
-    dedup_control_points_incremental(points, 0, &mut clean, &mut clean_raw);
-
-    let mut out = Vec::with_capacity(clean.len() * 4);
-    out.push(make_initial_sample(&clean));
-    if clean.len() == 1 {
-        return out;
-    }
-
-    let mut cumulative_len = 0.0f32;
-    for seg_idx in 0..clean.len() - 1 {
-        resample_segment_into(&clean, seg_idx, Some(step_pt), &mut out, &mut cumulative_len);
+        resample_segment_into(&clean, seg_idx, step_pt, &mut out, &mut cumulative_len);
     }
     recompute_tangents_range(&mut out, 0);
     out

@@ -7,15 +7,15 @@ use serde::Serialize;
 use crate::autosave::{BackgroundPageWriter, PageSaveJob};
 use crate::codec::{SnapshotStroke, StoredStroke, decode_page_strokes, encode_page_snapshot};
 use crate::filter::{
-    StrokeFilter, catch_up_endpoint_to_raw_tail, corrected_dynamics, patch_estimated_point, smooth_committed_points,
-    smooth_committed_points_against_anchor, smooth_trailing_window, trim_endpoint_hooks_detailed,
+    StrokeFilter, catch_up_at_zoom, corrected_dynamics, patch_estimated_point,
+    smooth_window_at_zoom, trim_hooks_at_zoom,
 };
 use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
 use crate::shape::{
     ShapeSnapOptions, SnappedShape, adjust_snapped_shape_with_options, fit_shape_with_options,
 };
 use crate::spatial::{
-    SpatialIndex, point_in_polygon, polyline_hits_circle, split_stroke_by_eraser,
+    EraserSweep, SpatialIndex, point_in_polygon, polyline_hits_circle,
 };
 use crate::storage::{
     FolderInfo, NotebookDetail, NotebookSummary, PageInfo, Storage, TagInfo, is_in_memory_db_path,
@@ -199,6 +199,34 @@ impl RawTailXY {
         }
     }
 
+    /// Confirm two straight legs on either side of a turn. An isolated spike
+    /// or a slowly curving loop should keep its normal stabilization.
+    #[inline]
+    fn confirmed_corner(&self, zoom: f32) -> Option<(f32, f32)> {
+        if self.len < 5 {
+            return None;
+        }
+        let xy = |age| self.buf[(self.next + RAW_TAIL_CAP - 1 - age) % RAW_TAIL_CAP];
+        let delta = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0, a.1 - b.1);
+        let dot = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
+        let corner = xy(2);
+        let into = delta(corner, xy(3));
+        let out = delta(xy(1), corner);
+        let in_sq = dot(into, into);
+        let out_sq = dot(out, out);
+        if dot(into, out) > 0.25 * (in_sq * out_sq).sqrt()
+            || in_sq.min(out_sq) * zoom * zoom < 0.16
+        {
+            return None;
+        }
+        let aligned = |a, b| {
+            let d = dot(a, b);
+            d > 0.0 && d * d > 0.85 * dot(a, a) * dot(b, b)
+        };
+        (aligned(into, delta(xy(3), xy(4))) && aligned(out, delta(xy(0), xy(1))))
+            .then_some(corner)
+    }
+
     fn copy_chronological(&self, out: &mut [(f32, f32); RAW_TAIL_CAP]) -> usize {
         if self.len == 0 {
             return 0;
@@ -230,11 +258,11 @@ struct ActiveInkStroke {
 }
 
 struct ActiveEraserGesture {
+    last_center: (f32, f32),
     removed: Vec<(usize, CommittedStroke)>,
     added_ids: Vec<u64>,
     original_index_by_id: Option<HashMap<u64, usize>>,
     dirty_rect: NotatorRect,
-    was_dirty: bool,
     saved_next_stroke_id: u64,
 }
 
@@ -302,6 +330,21 @@ impl PageDocument {
         self.strokes.push(committed);
     }
 
+    fn translate_strokes(&mut self, ids: &[u64], dx: f32, dy: f32) -> NotatorRect {
+        let mut dirty = NotatorRect::EMPTY;
+        for id in ids {
+            if let Some(&idx) = self.stroke_index_by_id.get(id)
+                && let Some(st) = self.strokes.get_mut(idx)
+            {
+                dirty = dirty.union(st.bounds);
+                st.translate(dx, dy);
+                dirty = dirty.union(st.bounds);
+                self.spatial.insert(st.id, st.bounds);
+            }
+        }
+        dirty
+    }
+
     fn rebuild_stroke_index(&mut self) {
         self.stroke_index_by_id.clear();
         self.stroke_index_by_id.reserve(self.strokes.len());
@@ -317,12 +360,28 @@ impl PageDocument {
         }
     }
 
-    fn snapshot_strokes(&self) -> Vec<SnapshotStroke> {
+    fn snapshot_strokes(&self, eraser: Option<&ActiveEraserGesture>) -> Vec<SnapshotStroke> {
+        // A save can land between touches. Reassemble the committed page from the same
+        // originals used for cancellation, without cloning points or changing the preview.
+        if let Some(gesture) = eraser
+            && let Some(order) = &gesture.original_index_by_id
+        {
+            let mut strokes = Vec::with_capacity(order.len());
+            strokes.extend(
+                self.strokes
+                    .iter()
+                    .filter(|s| order.contains_key(&s.id))
+                    .chain(gesture.removed.iter().map(|(_, s)| s))
+                    .map(CommittedStroke::to_snapshot),
+            );
+            strokes.sort_unstable_by_key(|s| order[&s.id]);
+            return strokes;
+        }
         self.strokes.iter().map(CommittedStroke::to_snapshot).collect()
     }
 
     fn encode_blob(&self) -> Vec<u8> {
-        encode_page_snapshot(&self.snapshot_strokes())
+        encode_page_snapshot(&self.snapshot_strokes(None))
     }
 
     const MAX_UNDO_DEPTH: usize = 100;
@@ -375,6 +434,7 @@ struct ExportPage {
     template: u32,
     pdf_asset_id: Option<String>,
     pdf_page_index: Option<i32>,
+    right_margin_pt: f32,
     strokes: Vec<ExportStroke>,
 }
 
@@ -675,6 +735,11 @@ impl NotatorEngine {
         self.storage.delete_page(page_id)
     }
 
+    pub fn extend_right_margin(&mut self, page_id: &str, margin_pt: f32) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.extend_right_margin(page_id, margin_pt)
+    }
+
     pub fn set_page_appearance(
         &mut self,
         page_id: &str,
@@ -722,30 +787,30 @@ impl NotatorEngine {
         writer: Option<&BackgroundPageWriter>,
         next_save_gen: &mut u64,
         page: &mut PageDocument,
-        force_retry_failed: bool,
+        eraser: Option<&ActiveEraserGesture>,
     ) -> Result<bool, String> {
-        let needs_retry = force_retry_failed
-            && page.last_enqueued_gen > 0
+        let needs_retry = page.last_enqueued_gen > 0
             && writer.is_some_and(|w| w.has_failed_generation(&page.page_id, page.last_enqueued_gen));
 
         if !page.dirty && !needs_retry {
             return Ok(true);
         }
 
+        let strokes = page.snapshot_strokes(eraser);
         if let Some(writer) = writer {
             *next_save_gen = next_save_gen.wrapping_add(1).max(1);
             let generation = *next_save_gen;
             let job = PageSaveJob {
                 page_id: page.page_id.clone(),
                 generation,
-                strokes: page.snapshot_strokes(),
+                strokes,
             };
             writer.enqueue(job)?;
             page.dirty = false;
             page.last_enqueued_gen = generation;
             Ok(true)
         } else {
-            let blob = page.encode_blob();
+            let blob = encode_page_snapshot(&strokes);
             let saved = storage.save_page_blob(&page.page_id, &blob)?;
             if saved {
                 page.dirty = false;
@@ -761,7 +826,7 @@ impl NotatorEngine {
                 self.writer.as_ref(),
                 &mut self.next_save_gen,
                 page,
-                true,
+                self.active_eraser.as_ref(),
             )?;
         }
         for neighbor in &mut self.neighbor_pages {
@@ -770,7 +835,7 @@ impl NotatorEngine {
                 self.writer.as_ref(),
                 &mut self.next_save_gen,
                 neighbor,
-                true,
+                None,
             )?;
         }
         Ok(())
@@ -794,7 +859,7 @@ impl NotatorEngine {
                 self.writer.as_ref(),
                 &mut self.next_save_gen,
                 page,
-                true,
+                self.active_eraser.as_ref(),
             )?;
         }
         for neighbor in &mut self.neighbor_pages {
@@ -804,7 +869,7 @@ impl NotatorEngine {
                     self.writer.as_ref(),
                     &mut self.next_save_gen,
                     neighbor,
-                    true,
+                    None,
                 )?;
             }
         }
@@ -838,7 +903,7 @@ impl NotatorEngine {
                 self.writer.as_ref(),
                 &mut self.next_save_gen,
                 &mut evicted,
-                true,
+                None,
             );
         }
     }
@@ -889,7 +954,7 @@ impl NotatorEngine {
             self.writer.as_ref(),
             &mut self.next_save_gen,
             page,
-            true,
+            self.active_eraser.as_ref(),
         )
     }
 
@@ -905,7 +970,7 @@ impl NotatorEngine {
             self.writer.as_ref(),
             &mut self.next_save_gen,
             page,
-            true,
+            self.active_eraser.as_ref(),
         )?;
         if let Some(ref writer) = self.writer {
             let changed = writer.flush_page(&page_id)?;
@@ -952,7 +1017,7 @@ impl NotatorEngine {
 
     fn reset_ephemeral_state(&mut self) {
         self.active_ink = None;
-        self.active_eraser = None;
+        self.rollback_active_eraser();
         self.lasso = LassoState::default();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
@@ -990,6 +1055,10 @@ impl NotatorEngine {
     }
 
     pub fn stroke_begin(&mut self, sample: NotatorInputSample) -> NotatorStrokeUpdateResult {
+        self.stroke_begin_at_zoom(sample, 1.0)
+    }
+
+    pub fn stroke_begin_at_zoom(&mut self, sample: NotatorInputSample, zoom: f32) -> NotatorStrokeUpdateResult {
         let rollback_dirty = self.rollback_active_eraser();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
@@ -998,16 +1067,13 @@ impl NotatorEngine {
         let mut result = match self.brush.tool {
             NotatorToolKind::EraserStroke | NotatorToolKind::EraserPrecision => {
                 self.active_ink = None;
-                let (was_dirty, saved_next_stroke_id) = self
-                    .page
-                    .as_ref()
-                    .map_or((false, 1), |p| (p.dirty, p.next_stroke_id));
+                let saved_next_stroke_id = self.page.as_ref().map_or(1, |p| p.next_stroke_id);
                 self.active_eraser = Some(ActiveEraserGesture {
+                    last_center: (sample.x, sample.y),
                     removed: Vec::new(),
                     added_ids: Vec::new(),
                     original_index_by_id: None,
                     dirty_rect: NotatorRect::EMPTY,
-                    was_dirty,
                     saved_next_stroke_id,
                 });
                 let dirty = self.apply_eraser_at(sample.x, sample.y);
@@ -1032,9 +1098,12 @@ impl NotatorEngine {
                 }
             }
             _ => {
-                let style = StrokeStyle::from(self.brush);
+                let mut style = StrokeStyle::from(self.brush);
+                let zoom = if zoom.is_finite() { zoom.clamp(0.1, 8.75) } else { 1.0 };
+                style.density = ((zoom - 1.0) * 4.0).round() as u8;
                 let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
                 let mut filter = StrokeFilter::new(smoothing);
+                filter.zoom = zoom;
                 let pt = filter.filter_sample(sample);
                 let mut points = Vec::with_capacity(64);
                 points.push(pt);
@@ -1136,35 +1205,48 @@ impl NotatorEngine {
                 let mut segment_dirty = prev_pred_bounds;
                 let style = active.style;
                 let old_raw_len = active.points.len();
+                let stabilize = active.smoothing > 1e-3 && style.tool.is_ink_tool() && !style.tool.is_highlighter();
+                let mut rebuild_from = old_raw_len;
                 for &s in samples {
                     active.raw_tail.push((s.x, s.y));
                     let pt = active.filter.filter_sample(s);
                     segment_dirty.include_point(pt.x, pt.y);
                     active.points.push(pt);
                     active.raw_points.push(pt);
+                    if stabilize && let Some((x, y)) = active.raw_tail.confirmed_corner(active.filter.zoom) {
+                        let idx = active.points.len() - 3;
+                        let anchor = &mut active.raw_points[idx];
+                        anchor.x += (x - anchor.x) * 0.85;
+                        anchor.y += (y - anchor.y) * 0.85;
+                        active.points[idx].x = anchor.x;
+                        active.points[idx].y = anchor.y;
+                        segment_dirty.include_point(anchor.x, anchor.y);
+                        rebuild_from = rebuild_from.min(idx);
+                    }
                 }
-                let tail_dirty = active.tess.append_points(&active.points, old_raw_len);
 
-                // Progressive live trailing-window stabilization ("StreamLine"): smoothly polishes
-                // curves right behind the nib while drawing so pen lift never visibly pops or snaps.
-                if active.smoothing > 1e-3
-                    && active.points.len() >= 7
-                    && style.tool.is_ink_tool()
-                    && !style.tool.is_highlighter()
-                    && let Some(first_changed) = smooth_trailing_window(
+                // Smooth before tessellating so we never build a tail just to replace it.
+                if stabilize && active.points.len() >= 7
+                    && let Some(first_changed) = smooth_window_at_zoom(
                         &mut active.points,
                         &active.raw_points,
                         active.smoothing,
+                        active.filter.zoom,
+                        false,
                     )
                 {
                     active.live_smoothed = true;
-                    active
-                        .tess
-                        .rebuild_from_raw_index(&active.points, first_changed);
                     for p in &active.points[first_changed..] {
                         segment_dirty.include_point(p.x, p.y);
                     }
+                    // A large batch can start before the smoothing window.
+                    rebuild_from = rebuild_from.min(first_changed);
                 }
+                let tail_dirty = if rebuild_from < old_raw_len {
+                    active.tess.rebuild_from_raw_index(&active.points, rebuild_from)
+                } else {
+                    active.tess.append_points(&active.points, old_raw_len)
+                };
                 let active_count = active.tess.vertices().len() as u32;
                 let active_bounds = active.tess.bounds();
                 let pad = style.width_pt.max(2.0) * 1.8 + 4.0;
@@ -1267,7 +1349,7 @@ impl NotatorEngine {
                 let dx = pt.x - prev_pos.0;
                 let dy = pt.y - prev_pos.1;
                 let d = (dx * dx + dy * dy).sqrt();
-                if d > 0.3 {
+                if d * active.filter.zoom > 0.3 {
                     tip_tan = Some((dx / d, dy / d));
                 }
                 prev_pos = (pt.x, pt.y);
@@ -1490,31 +1572,29 @@ impl NotatorEngine {
         if let Some(eraser) = self.active_eraser.take() {
             let mut dirty = pred_dirty.union(eraser.dirty_rect);
             let mut committed_changed = 0u8;
-            if let Some(ref mut page) = self.page {
-                if !eraser.removed.is_empty() || !eraser.added_ids.is_empty() {
-                    let added_set: HashSet<u64> = eraser.added_ids.iter().copied().collect();
-                    let mut added: Vec<(usize, CommittedStroke)> = Vec::new();
-                    for (_, st) in &eraser.removed {
-                        dirty = dirty.union(st.bounds);
-                    }
-                    for (idx, st) in page.strokes.iter().enumerate() {
-                        if added_set.contains(&st.id) {
-                            dirty = dirty.union(st.bounds);
-                            added.push((idx, st.clone()));
-                        }
-                    }
-                    if added.is_empty() {
-                        page.push_undo(UndoCommand::EraseStrokes(eraser.removed));
-                    } else {
-                        page.push_undo(UndoCommand::SplitStrokes {
-                            removed: eraser.removed,
-                            added,
-                        });
-                    }
-                    committed_changed = 1;
-                } else {
-                    page.dirty = eraser.was_dirty;
+            if let Some(ref mut page) = self.page
+                && (!eraser.removed.is_empty() || !eraser.added_ids.is_empty())
+            {
+                let added_set: HashSet<u64> = eraser.added_ids.iter().copied().collect();
+                let mut added: Vec<(usize, CommittedStroke)> = Vec::new();
+                for (_, st) in &eraser.removed {
+                    dirty = dirty.union(st.bounds);
                 }
+                for (idx, st) in page.strokes.iter().enumerate() {
+                    if added_set.contains(&st.id) {
+                        dirty = dirty.union(st.bounds);
+                        added.push((idx, st.clone()));
+                    }
+                }
+                if added.is_empty() {
+                    page.push_undo(UndoCommand::EraseStrokes(eraser.removed));
+                } else {
+                    page.push_undo(UndoCommand::SplitStrokes {
+                        removed: eraser.removed,
+                        added,
+                    });
+                }
+                committed_changed = 1;
             }
             return NotatorStrokeUpdateResult {
                 dirty_rect: dirty,
@@ -1610,44 +1690,37 @@ impl NotatorEngine {
             };
         }
 
-        // Normal stroke commit: suppress involuntary Apple Pencil landing/lift hooks,
-        // apply subtle corner-preserving Clean Ink polish when smoothing is enabled,
-        // and finalize into a committed stroke.
+        // Only correct the endpoints at lift. Re-polishing the settled body here
+        // moved letters after the nib left the screen and allocated six full-stroke buffers.
         let id = page.alloc_id();
         let snapped_kind = active
             .snapped
             .as_ref()
             .map_or(NotatorShapeKind::None, |s| s.kind);
         let mut points = active.points;
-        let raw_points = active.raw_points;
-        let live_smoothed = active.live_smoothed;
+        let zoom = active.filter.zoom;
         let mut needs_retess = false;
         if snapped_kind == NotatorShapeKind::None && active.style.tool.is_ink_tool() {
             let is_highlighter = active.style.tool.is_highlighter();
             let trim = if !is_highlighter {
-                trim_endpoint_hooks_detailed(&mut points)
+                trim_hooks_at_zoom(&mut points, zoom)
             } else {
                 Default::default()
             };
             if trim.any() {
                 needs_retess = true;
             }
+            if active.live_smoothed && !trim.any() {
+                needs_retess |= smooth_window_at_zoom(
+                    &mut points, &active.raw_points, active.smoothing, zoom, true,
+                ).is_some();
+            }
             if !trim.tail && active.smoothing > 1e-3 && points.len() >= 2 {
                 let mut raw_buf = [(0.0f32, 0.0f32); RAW_TAIL_CAP];
                 let raw_len = active.raw_tail.copy_chronological(&mut raw_buf);
-                if catch_up_endpoint_to_raw_tail(&mut points, &raw_buf[..raw_len], !is_highlighter) {
+                if catch_up_at_zoom(&mut points, &raw_buf[..raw_len], !is_highlighter, zoom) {
                     needs_retess = true;
                 }
-            }
-            if !is_highlighter && active.smoothing > 1e-3 {
-                let polished = if live_smoothed && !trim.any() && raw_points.len() == points.len() {
-                    smooth_committed_points_against_anchor(&mut points, &raw_points, active.smoothing)
-                } else if live_smoothed {
-                    smooth_committed_points(&mut points, active.smoothing * 0.45)
-                } else {
-                    smooth_committed_points(&mut points, active.smoothing)
-                };
-                needs_retess |= polished;
             }
         }
         let mut finalized = if needs_retess {
@@ -1696,7 +1769,6 @@ impl NotatorEngine {
                 }
                 page.rebuild_stroke_index();
             }
-            page.dirty = eraser.was_dirty;
             page.next_stroke_id = eraser.saved_next_stroke_id;
         }
         dirty
@@ -1716,130 +1788,76 @@ impl NotatorEngine {
     }
 
     fn apply_eraser_at(&mut self, x: f32, y: f32) -> NotatorRect {
-        if self.active_eraser.is_none() {
-            return NotatorRect::EMPTY;
-        }
-        let Some(ref mut page) = self.page else {
+        let (Some(gesture), Some(page)) = (&mut self.active_eraser, &mut self.page) else {
             return NotatorRect::EMPTY;
         };
-        let radius = (self.brush.width_pt * 0.5).max(4.0);
-        page.spatial
-            .query_point_into(x, y, radius + 4.0, &mut self.spatial_scratch_ids);
-        if self.spatial_scratch_ids.is_empty() {
-            return NotatorRect::EMPTY;
-        }
-
-        let highlighter_only = self.brush.eraser_highlighter_only != 0;
-        let mut any_hit = false;
-        for &cand_id in &self.spatial_scratch_ids {
-            if let Some(&idx) = page.stroke_index_by_id.get(&cand_id)
-                && let Some(st) = page.strokes.get(idx)
-            {
-                if highlighter_only && !st.style.tool.is_highlighter() {
-                    continue;
-                }
-                let hit_r = radius + st.style.width_pt * 0.5;
-                if polyline_hits_circle(&st.points, x, y, hit_r) {
-                    any_hit = true;
-                    break;
-                }
-            }
-        }
-        if !any_hit {
-            return NotatorRect::EMPTY;
-        }
-
-        if let Some(ref mut g) = self.active_eraser
-            && g.original_index_by_id.is_none()
-        {
-            g.original_index_by_id = Some(page.stroke_index_by_id.clone());
-        }
-        let candidate_set: HashSet<u64> = self.spatial_scratch_ids.iter().copied().collect();
+        let sweep = EraserSweep {
+            start: std::mem::replace(&mut gesture.last_center, (x, y)),
+            end: (x, y),
+        };
         let is_precision = self.brush.tool == NotatorToolKind::EraserPrecision;
-
-        let mut dirty = NotatorRect::EMPTY;
-        let mut new_strokes = Vec::with_capacity(page.strokes.len());
-        let mut added_ids_now = Vec::new();
-        let mut removed_now = Vec::new();
-
-        let old_strokes = std::mem::take(&mut page.strokes);
-        for (idx, st) in old_strokes.into_iter().enumerate() {
-            if !candidate_set.contains(&st.id) || (highlighter_only && !st.style.tool.is_highlighter()) {
-                new_strokes.push(st);
+        let radius = (self.brush.width_pt * 0.5).max(if is_precision { 0.1 } else { 4.0 });
+        page.spatial
+            .query_rect_into(sweep.bounds(radius + 4.0), &mut self.spatial_scratch_ids);
+        let highlighter_only = self.brush.eraser_highlighter_only != 0;
+        let mut cuts = Vec::new();
+        for id in &self.spatial_scratch_ids {
+            let Some(&idx) = page.stroke_index_by_id.get(id) else {
+                continue;
+            };
+            let st = &page.strokes[idx];
+            if highlighter_only && !st.style.tool.is_highlighter() {
                 continue;
             }
-            let hit_r = radius + st.style.width_pt * 0.5;
+            let hit_radius = radius + st.style.width_pt * 0.5;
+            if !sweep.hits(&st.points, hit_radius) {
+                continue;
+            }
             if is_precision {
-                if let Some(fragments) = split_stroke_by_eraser(&st.points, x, y, hit_r) {
-                    dirty = dirty.union(st.bounds);
-                    page.spatial.remove(st.id);
-                    let style = st.style;
-                    // Track only pre-gesture strokes (at their true pre-gesture index) in removed history.
-                    let was_temp = self
-                        .active_eraser
-                        .as_ref()
-                        .is_some_and(|g| g.added_ids.contains(&st.id));
-                    if was_temp {
-                        if let Some(ref mut g) = self.active_eraser {
-                            g.added_ids.retain(|&id| id != st.id);
-                        }
-                    } else {
-                        let orig_idx = self
-                            .active_eraser
-                            .as_ref()
-                            .and_then(|g| g.original_index_by_id.as_ref())
-                            .and_then(|m| m.get(&st.id).copied())
-                            .unwrap_or(idx);
-                        removed_now.push((orig_idx, st));
-                    }
-                    for frag in fragments {
-                        let new_id = page.alloc_id();
-                        let sub = CommittedStroke::new(new_id, style, frag);
-                        page.spatial.insert(sub.id, sub.bounds);
-                        dirty = dirty.union(sub.bounds);
-                        added_ids_now.push(sub.id);
-                        new_strokes.push(sub);
-                    }
-                } else {
-                    new_strokes.push(st);
-                }
-            } else if polyline_hits_circle(&st.points, x, y, hit_r) {
-                dirty = dirty.union(st.bounds);
-                page.spatial.remove(st.id);
-                let was_temp = self
-                    .active_eraser
-                    .as_ref()
-                    .is_some_and(|g| g.added_ids.contains(&st.id));
-                if was_temp {
-                    if let Some(ref mut g) = self.active_eraser {
-                        g.added_ids.retain(|&id| id != st.id);
-                    }
-                } else {
-                    let orig_idx = self
-                        .active_eraser
-                        .as_ref()
-                        .and_then(|g| g.original_index_by_id.as_ref())
-                        .and_then(|m| m.get(&st.id).copied())
-                        .unwrap_or(idx);
-                    removed_now.push((orig_idx, st));
+                if let Some(fragments) = sweep.split(&st.points, hit_radius) {
+                    cuts.push((idx, fragments));
                 }
             } else {
-                new_strokes.push(st);
+                cuts.push((idx, Vec::new()));
             }
         }
+        if cuts.is_empty() {
+            return NotatorRect::EMPTY;
+        }
 
+        let original = gesture
+            .original_index_by_id
+            .get_or_insert_with(|| page.stroke_index_by_id.clone());
+        cuts.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut cuts = cuts.into_iter().peekable();
+        let mut dirty = NotatorRect::EMPTY;
+        let mut new_strokes = Vec::with_capacity(page.strokes.len());
+        for (idx, st) in std::mem::take(&mut page.strokes).into_iter().enumerate() {
+            let Some((_, fragments)) = cuts.next_if(|(cut_idx, _)| *cut_idx == idx) else {
+                new_strokes.push(st);
+                continue;
+            };
+            dirty = dirty.union(st.bounds);
+            page.spatial.remove(st.id);
+            let style = st.style;
+            // Only original strokes belong in undo history, even when we cut a fragment again.
+            if let Some(&original_index) = original.get(&st.id) {
+                gesture.removed.push((original_index, st));
+            } else {
+                gesture.added_ids.retain(|&id| id != st.id);
+            }
+            for points in fragments {
+                let fragment = CommittedStroke::new(page.alloc_id(), style, points);
+                page.spatial.insert(fragment.id, fragment.bounds);
+                dirty = dirty.union(fragment.bounds);
+                gesture.added_ids.push(fragment.id);
+                new_strokes.push(fragment);
+            }
+        }
         page.strokes = new_strokes;
-        if !dirty.is_empty() {
-            page.rebuild_stroke_index();
-        }
-        if let Some(ref mut g) = self.active_eraser {
-            g.removed.extend(removed_now);
-            g.added_ids.extend(added_ids_now);
-            g.dirty_rect = g.dirty_rect.union(dirty);
-        }
-        if !dirty.is_empty() {
-            page.dirty = true;
-        }
+        page.rebuild_stroke_index();
+        // Only stroke_end pushes an undo entry and dirties the page for this gesture.
+        gesture.dirty_rect = gesture.dirty_rect.union(dirty);
         dirty
     }
 
@@ -2069,17 +2087,7 @@ impl NotatorEngine {
         if self.lasso.selected_ids.is_empty() {
             return NotatorRect::EMPTY;
         }
-        let mut dirty = NotatorRect::EMPTY;
-        for id in &self.lasso.selected_ids {
-            if let Some(&idx) = page.stroke_index_by_id.get(id)
-                && let Some(st) = page.strokes.get_mut(idx)
-            {
-                dirty = dirty.union(st.bounds);
-                st.translate(dx, dy);
-                dirty = dirty.union(st.bounds);
-                page.spatial.insert(st.id, st.bounds);
-            }
-        }
+        let dirty = page.translate_strokes(&self.lasso.selected_ids, dx, dy);
         for p in &mut self.lasso.outline {
             p.x += dx;
             p.y += dy;
@@ -2547,16 +2555,7 @@ impl NotatorEngine {
                 }
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                for id in ids {
-                    if let Some(&idx) = page.stroke_index_by_id.get(id)
-                        && let Some(st) = page.strokes.get_mut(idx)
-                    {
-                        dirty = dirty.union(st.bounds);
-                        st.translate(-*dx, -*dy);
-                        dirty = dirty.union(st.bounds);
-                        page.spatial.insert(st.id, st.bounds);
-                    }
-                }
+                dirty = page.translate_strokes(ids, -*dx, -*dy);
             }
             UndoCommand::ClearPage(prev) => {
                 page.strokes = prev.clone();
@@ -2630,16 +2629,7 @@ impl NotatorEngine {
                 }
             }
             UndoCommand::TransformStrokes { ids, dx, dy } => {
-                for id in ids {
-                    if let Some(&idx) = page.stroke_index_by_id.get(id)
-                        && let Some(st) = page.strokes.get_mut(idx)
-                    {
-                        dirty = dirty.union(st.bounds);
-                        st.translate(*dx, *dy);
-                        dirty = dirty.union(st.bounds);
-                        page.spatial.insert(st.id, st.bounds);
-                    }
-                }
+                dirty = page.translate_strokes(ids, *dx, *dy);
             }
             UndoCommand::ClearPage(_) => {
                 for st in &page.strokes {
@@ -2653,6 +2643,51 @@ impl NotatorEngine {
         page.undo_stack.push(cmd);
         page.dirty = true;
         dirty
+    }
+
+    pub fn insert_space(
+        &mut self,
+        page_id: &str,
+        y: f32,
+        dy: f32,
+        page_height: f32,
+    ) -> Result<NotatorRect, &'static str> {
+        self.clear_error();
+        if self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+            || self.lasso.pending_dx != 0.0
+            || self.lasso.pending_dy != 0.0
+        {
+            return Err("Finish the current gesture first.");
+        }
+        let page = self.page.as_mut().filter(|p| p.page_id == page_id).ok_or("Page changed.")?;
+        if !page_height.is_finite() || !(0.0..page_height).contains(&y) || !dy.is_finite() || dy <= 0.0 {
+            return Err("Choose a gap on the page.");
+        }
+
+        // Check the entire cut before moving any ink. A stroke straddling the cut
+        // could otherwise separate part of a letter or a diagram from its neighbors.
+        let mut ids = Vec::new();
+        for st in &page.strokes {
+            if st.bounds.max_y < y {
+                continue;
+            }
+            if st.bounds.min_y <= y {
+                return Err("Choose a gap between lines.");
+            }
+            if st.bounds.max_y + dy > page_height {
+                return Err("No room at the bottom of the page.");
+            }
+            ids.push(st.id);
+        }
+        if ids.is_empty() {
+            return Err("No ink below this point.");
+        }
+        let dirty = page.translate_strokes(&ids, 0.0, dy);
+        page.push_undo(UndoCommand::TransformStrokes { ids, dx: 0.0, dy });
+        self.lasso_clear();
+        Ok(dirty)
     }
 
     pub fn page_clear(&mut self) -> NotatorRect {
@@ -2732,6 +2767,7 @@ impl NotatorEngine {
             template: info.template,
             pdf_asset_id: info.pdf_asset_id,
             pdf_page_index: info.pdf_page_index,
+            right_margin_pt: info.right_margin_pt,
             strokes: export_strokes,
         };
         serde_json::to_string(&doc).map_err(|e| format!("json serialize error: {e}"))
@@ -2870,6 +2906,84 @@ mod tests {
     }
 
     #[test]
+    fn fine_precision_eraser_spares_adjacent_letter_and_cuts_only_the_nib_width() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Fine", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 1.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(20.0, 60.0), (80.0, 60.0)], 0.01);
+        draw_stroke(&mut engine, &[(50.0, 61.0)], 0.01);
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserPrecision,
+            width_pt: 0.6,
+            ..Default::default()
+        });
+        let hit = draw_stroke(&mut engine, &[(50.0, 60.0)], 0.01);
+        assert_eq!(hit.committed_changed, 1);
+        let strokes = &engine.page.as_ref().unwrap().strokes;
+        assert_eq!(strokes.len(), 3, "adjacent dot was erased");
+        assert!((strokes[0].points.last().unwrap().x - 49.2).abs() < 0.001);
+        assert!((strokes[1].points[0].x - 50.8).abs() < 0.001);
+        assert_eq!(strokes[2].points[0].y, 61.0);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 2);
+    }
+
+    #[test]
+    fn insert_space_moves_only_whole_strokes_and_refuses_partial_edits() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Space", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        let id = &nb.first_page_id;
+        engine.open_page(id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(30.0, 100.0), (32.0, 120.0)], 0.01);
+        draw_stroke(&mut engine, &[(24.0, 40.0)], 0.01);
+        draw_stroke(&mut engine, &[(50.0, 752.0)], 0.01);
+        engine.save_active_page().unwrap();
+        let original = engine.page.as_ref().unwrap().encode_blob();
+        let undo_count = engine.page.as_ref().unwrap().undo_stack.len();
+        for (y, dy) in [(110.0, 28.0), (80.0, 40.0), (780.0, 1.0), (-1.0, 28.0),
+                         (80.0, -1.0), (f32::NAN, 28.0), (80.0, f32::INFINITY)] {
+            assert!(engine.insert_space(id, y, dy, 792.0).is_err());
+        }
+        assert!(engine.insert_space("stale", 80.0, 28.0, 792.0).is_err());
+        let page = engine.page.as_ref().unwrap();
+        assert_eq!(page.encode_blob(), original);
+        assert_eq!(page.undo_stack.len(), undo_count);
+        assert!(!page.dirty);
+
+        let dirty = engine.insert_space(id, 80.0, 28.0, 792.0).unwrap();
+        assert!(dirty.min_y < 100.0 && dirty.max_y > 780.0);
+        let page = engine.page.as_ref().unwrap();
+        assert!(page.dirty);
+        assert_eq!(page.undo_stack.len(), undo_count + 1);
+        assert_eq!(page.strokes[0].points[0].y, 128.0);
+        assert_eq!(page.strokes[1].points[0].y, 40.0);
+        assert_eq!(page.strokes[2].points[0].y, 780.0);
+        let moved = page.encode_blob();
+        assert!(!engine.hover_hit_vertices(50.0, 780.0, 4.0).is_empty());
+        assert!(engine.hover_hit_vertices(50.0, 752.0, 4.0).is_empty());
+        engine.undo();
+        assert_eq!(engine.page.as_ref().unwrap().encode_blob(), original);
+        engine.redo();
+        assert_eq!(engine.page.as_ref().unwrap().encode_blob(), moved);
+    }
+
+    #[test]
     fn precision_eraser_and_lasso_translate_and_undo() {
         let mut engine = NotatorEngine::new(":memory:").unwrap();
         let nb = engine
@@ -2891,14 +3005,37 @@ mod tests {
         draw_stroke(&mut engine, &line, 0.005);
         assert_eq!(engine.page_stroke_count(), 1);
 
+        // Neither end of this sweep touches the line. The path crosses it between samples.
+        let sweep = [(70.0, 50.0), (70.0, 70.0)];
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserStroke,
+            width_pt: 14.0,
+            ..Default::default()
+        });
+        let miss = draw_stroke(&mut engine, &[(70.0, 40.0), (70.0, 51.9)], 0.01);
+        assert_eq!(miss.committed_changed, 0);
+        assert!(miss.dirty_rect.is_empty());
+        let hit = draw_stroke(&mut engine, &sweep, 0.01);
+        assert_eq!(hit.committed_changed, 1, "stroke eraser skipped the crossing");
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 1);
+        engine.redo();
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.undo();
+
         // Precision erase through the middle (x=70, y=60) splits into 2 strokes.
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserPrecision,
             width_pt: 14.0,
             ..Default::default()
         });
-        draw_stroke(&mut engine, &[(70.0, 55.0), (70.0, 65.0)], 0.01);
+        let cut = draw_stroke(&mut engine, &sweep, 0.01);
+        assert_eq!(cut.committed_changed, 1);
         assert_eq!(engine.page_stroke_count(), 2);
+        let fragments = &engine.page.as_ref().unwrap().strokes;
+        assert!((fragments[0].points.last().unwrap().x - 62.0).abs() < 0.001);
+        assert!((fragments[1].points[0].x - 78.0).abs() < 0.001);
 
         // Lasso around left fragment and translate it.
         engine.set_brush(NotatorBrushConfig {
@@ -2919,6 +3056,42 @@ mod tests {
         engine.undo();
         engine.undo();
         assert_eq!(engine.page_stroke_count(), 1);
+    }
+
+    #[test]
+    fn eraser_sweeps_across_grid_cells_cut_sparse_ink_and_dots() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Sweep", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        draw_stroke(&mut engine, &[(20.0, 60.0), (520.0, 60.0)], 0.01);
+        draw_stroke(&mut engine, &[(74.0, 100.0)], 0.01);
+        draw_stroke(&mut engine, &[(78.1, 100.0)], 0.01);
+
+        for tool in [NotatorToolKind::EraserStroke, NotatorToolKind::EraserPrecision] {
+            engine.set_brush(NotatorBrushConfig { tool, width_pt: 14.0, ..Default::default() });
+            let result = draw_stroke(&mut engine, &[(70.0, -80.0), (70.0, 260.0)], 0.01);
+            assert_eq!(result.committed_changed, 1, "{tool:?} missed the sparse crossing");
+            let strokes = &engine.page.as_ref().unwrap().strokes;
+            assert_eq!(strokes.last().unwrap().points[0].x, 78.1);
+            if tool == NotatorToolKind::EraserPrecision {
+                assert_eq!(strokes.len(), 3);
+                assert!((strokes[0].points.last().unwrap().x - 62.0).abs() < 0.001);
+                assert!((strokes[1].points[0].x - 78.0).abs() < 0.001);
+            } else {
+                assert_eq!(strokes.len(), 1);
+            }
+            engine.undo();
+            assert_eq!(engine.page_stroke_count(), 3);
+            assert_eq!(engine.page.as_ref().unwrap().strokes[1].points[0].x, 74.0);
+        }
     }
 
     #[test]
@@ -3020,8 +3193,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!engine.hover_hit_vertices(70.0, 100.0, 10.0).is_empty());
-        engine.stroke_begin(NotatorInputSample { x: 70.0, y: 100.0, timestamp: 0.2, ..Default::default() });
-        engine.stroke_end();
+        draw_stroke(&mut engine, &[(70.0, 78.0), (70.0, 122.0)], 0.01);
 
         // Highlighter was erased; pen stroke remains untouched and is ignored by hover hit.
         assert_eq!(engine.page_stroke_count(), 1);
@@ -3146,6 +3318,96 @@ mod tests {
         ]);
         assert_eq!(res_mixed.active_changed, 1);
         assert_eq!(res_mixed.committed_changed, 1);
+    }
+
+    #[test]
+    fn stabilizer_preserves_confirmed_turns_without_replaying_jitter() {
+        for zoom in [1.0, 2.6, 4.0] {
+            let mut engine = NotatorEngine::new(":memory:").unwrap();
+            engine.set_brush(NotatorBrushConfig { smoothing: 0.35, ..Default::default() });
+            let sample = |i: usize| NotatorInputSample {
+                x: (i.min(16) as f32) / zoom,
+                y: (i.saturating_sub(16) as f32 + if i == 8 { 0.5 } else { 0.0 }) / zoom,
+                timestamp: i as f64 / 240.0,
+                ..Default::default()
+            };
+            engine.stroke_begin_at_zoom(sample(0), zoom);
+            for i in 1..=32 {
+                engine.stroke_append(&[sample(i)]);
+                let active = engine.active_ink.as_ref().unwrap();
+                let fresh = tessellate_stroke(&active.points, active.style, false);
+                assert_eq!(active.tess.vertices(), fresh.vertices);
+            }
+            let points = &engine.active_ink.as_ref().unwrap().points;
+            assert!(points[8].y * zoom < 0.34);
+            let distance = (points[16].x * zoom - 16.0).hypot(points[16].y * zoom);
+            assert!(distance < 0.3, "right angle missed by {distance} at {zoom}x");
+        }
+    }
+
+    #[test]
+    fn live_mesh_matches_fresh_tessellation_after_each_input_batch() {
+        let samples: Vec<_> = (0..320)
+            .map(|i: usize| {
+                // Vary pressure at touchdown and occasionally repeat a position mid-stroke.
+                let t = i.saturating_sub(3 + usize::from(i.is_multiple_of(19))) as f32;
+                NotatorInputSample {
+                    x: 30.0 + t * 1.3 + (i % 3) as f32 * 0.01,
+                    y: 80.0 + 6.0 * (t * 0.24).sin(),
+                    timestamp: i as f64 / 240.0,
+                    force: 0.12 + (i % 11) as f32 * 0.08,
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        for (tool, smoothing) in [
+            (NotatorToolKind::FountainPen, 0.75),
+            (NotatorToolKind::FountainPen, 0.0),
+            (NotatorToolKind::Highlighter, 0.75),
+        ] {
+            let mut engine = NotatorEngine::new(":memory:").unwrap();
+            engine.set_brush(NotatorBrushConfig {
+                tool,
+                smoothing,
+                width_pt: if tool.is_highlighter() { 14.0 } else { 2.5 },
+                ..Default::default()
+            });
+            engine.stroke_begin(samples[0]);
+            let mut cursor = 1;
+            // Include batches larger than the smoothing window.
+            for size in [1, 2, 3, 1, 5, 1, 57, 4, 1, 3].into_iter().cycle() {
+                let end = (cursor + size).min(samples.len());
+                let before = engine.active_vertices().to_vec();
+                let predicted = engine.predicted_vertices().to_vec();
+                let update = engine.stroke_append(&samples[cursor..end]);
+                let active = engine.active_ink.as_ref().unwrap();
+                let fresh = tessellate_stroke(&active.points, active.style, false);
+                let after = engine.active_vertices();
+                assert_eq!(update.active_vertex_count as usize, after.len());
+                assert!(engine.predicted_vertices().is_empty());
+                assert!(after == fresh.vertices, "{tool:?} smoothing={smoothing} at {end}");
+
+                let common = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+                let dirty = update.dirty_rect;
+                for v in before[common..].iter().chain(&after[common..]).chain(&predicted) {
+                    assert!(
+                        (dirty.min_x..=dirty.max_x).contains(&v.x)
+                            && (dirty.min_y..=dirty.max_y).contains(&v.y),
+                        "{tool:?} smoothing={smoothing} at {end}: {v:?} outside {dirty:?}"
+                    );
+                }
+                if end == samples.len() {
+                    assert_eq!(active.live_smoothed, smoothing > 0.0 && !tool.is_highlighter());
+                    break;
+                }
+                cursor = end;
+                if cursor > 5 && size == 1 {
+                    engine.stroke_set_predicted(&samples[cursor..(cursor + 3).min(samples.len())]);
+                    assert!(!engine.predicted_vertices().is_empty());
+                }
+            }
+        }
     }
 
     #[test]
@@ -3954,6 +4216,21 @@ mod tests {
         let orig_redo_len = engine.page.as_ref().unwrap().redo_stack.len();
         assert_eq!(orig_ids.len(), 4);
 
+        for tool in [NotatorToolKind::EraserStroke, NotatorToolKind::EraserPrecision] {
+            engine.set_brush(NotatorBrushConfig { tool, width_pt: 14.0, ..Default::default() });
+            let sample = |x, y| NotatorInputSample { x, y, ..Default::default() };
+            engine.stroke_begin(sample(60.0, 20.0));
+            engine.stroke_append(&[sample(60.0, 30.0)]);
+            let crossed = engine.stroke_append(&[sample(60.0, 50.0)]);
+            assert_eq!(crossed.committed_changed, 1, "{tool:?} missed across batches");
+            assert!(!crossed.dirty_rect.is_empty());
+            assert!(!engine.stroke_cancel().is_empty());
+            let page = engine.page.as_ref().unwrap();
+            assert!(page.strokes.iter().map(|st| st.id).eq(orig_ids.iter().copied()));
+            assert_eq!(page.undo_stack.len(), orig_undo_len);
+            assert_eq!(page.redo_stack.len(), orig_redo_len);
+        }
+
         // 1. Stroke Eraser multi-step erase out of order (S2, S0, S1), then cancel!
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserStroke,
@@ -4153,7 +4430,7 @@ mod tests {
         assert_eq!(engine.page_stroke_count(), 1);
         engine.undo();
 
-        // 3. Completed multi-step Precision Eraser splitting S0 then S2.
+        // 3. The sweep from S0 to S2 also splits S1, all in one undo step.
         assert!(engine.save_active_page().unwrap());
         engine.set_brush(NotatorBrushConfig {
             tool: NotatorToolKind::EraserPrecision,
@@ -4190,7 +4467,7 @@ mod tests {
             .iter()
             .map(|s| s.id)
             .collect();
-        assert_eq!(post_split_ids.len(), 6);
+        assert_eq!(post_split_ids.len(), 7);
 
         // Undo restores exact [S0, S1, S2, S3] z-order; redo restores exact post-split z-order!
         engine.undo();
@@ -4379,6 +4656,73 @@ mod tests {
         let db_path = dir.join("notator.sqlite");
         let db_str = db_path.to_str().unwrap().to_string();
         (dir, db_str)
+    }
+
+    #[test]
+    fn eraser_flush_keeps_committed_ink_on_cancel_and_page_switch_until_lift() {
+        let (dir, db_str) = make_temp_db_file("eraser_flush");
+        for tool in [NotatorToolKind::EraserStroke, NotatorToolKind::EraserPrecision] {
+            for dirty in [false, true] {
+                let mut engine = NotatorEngine::new(&db_str).unwrap();
+                let surface = NotatorPaperSurface::PurePaper;
+                let template = NotatorPaperTemplate::Blank;
+                let nb = engine.create_notebook("Erase", None, surface, template).unwrap();
+                let pid = nb.first_page_id;
+                let other = engine.add_page(&nb.id, surface, template, 612.0, 792.0).unwrap();
+                engine.open_page(&pid).unwrap();
+                engine.set_brush(NotatorBrushConfig {
+                    tool: NotatorToolKind::Monoline,
+                    width_pt: 2.0,
+                    ..Default::default()
+                });
+                // Erase the last and first strokes in reverse order, leaving the middle one.
+                for y in [40.0, 140.0, 80.0] {
+                    draw_stroke(&mut engine, &[(20.0, y), (120.0, y)], 0.01);
+                }
+                if !dirty {
+                    engine.flush_saves().unwrap();
+                }
+                let reader = Storage::open(&db_str).unwrap();
+                let original = engine.page.as_ref().unwrap().encode_blob();
+                let erase = |engine: &mut NotatorEngine| {
+                    engine.set_brush(NotatorBrushConfig { tool, width_pt: 14.0, ..Default::default() });
+                    let sample = |y| NotatorInputSample { x: 70.0, y, ..Default::default() };
+                    engine.stroke_begin(sample(80.0));
+                    engine.stroke_append(&[sample(40.0)]);
+                    assert_ne!(engine.page_stroke_count(), 3);
+                };
+                erase(&mut engine);
+                engine.flush_saves().unwrap();
+                assert_eq!(reader.load_page_blob(&pid).unwrap(), original, "{tool:?}, dirty={dirty}");
+                assert!(!engine.stroke_cancel().is_empty());
+                assert!(!engine.has_pending_saves());
+                drop(engine);
+
+                let mut engine = NotatorEngine::new(&db_str).unwrap();
+                engine.open_page(&pid).unwrap();
+                assert_eq!(engine.page_stroke_count(), 3);
+                erase(&mut engine);
+                engine.open_page(&other.id).unwrap();
+                engine.open_page(&pid).unwrap();
+                assert_eq!(engine.page_stroke_count(), 3, "page cache kept a preview");
+                assert_eq!(engine.page.as_ref().unwrap().encode_blob(), original);
+
+                erase(&mut engine);
+                assert!(engine.save_active_page().unwrap());
+                assert_eq!(reader.load_page_blob(&pid).unwrap(), original);
+                assert_eq!(engine.stroke_end().committed_changed, 1);
+                assert!(engine.has_pending_saves());
+                let committed = engine.page.as_ref().unwrap().encode_blob();
+                assert_ne!(committed, original);
+                engine.flush_saves().unwrap();
+                assert_eq!(reader.load_page_blob(&pid).unwrap(), committed);
+                engine.undo();
+                assert_eq!(engine.page.as_ref().unwrap().encode_blob(), original);
+                engine.redo();
+                assert_eq!(engine.page.as_ref().unwrap().encode_blob(), committed);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4623,6 +4967,21 @@ mod tests {
         assert!(!engine.has_pending_saves());
         assert_eq!(engine.last_save_error(), None);
 
+        // Synchronous saves must include unsaved ink, but exclude the eraser preview.
+        draw_stroke(&mut engine, &[(10.0, 60.0), (100.0, 60.0)], 0.01);
+        let original = engine.page.as_ref().unwrap().encode_blob();
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::EraserPrecision,
+            width_pt: 14.0,
+            ..Default::default()
+        });
+        engine.stroke_begin(NotatorInputSample { x: 50.0, y: 60.0, ..Default::default() });
+        assert_eq!(engine.page_stroke_count(), 3);
+        assert!(engine.enqueue_active_page_save().unwrap());
+        assert_eq!(engine.storage.load_page_blob(&p1).unwrap(), original);
+        engine.stroke_cancel();
+        assert!(!engine.has_pending_saves());
+
         // Verify both pages persisted to :memory: SQLite.
         let exp0 = engine.export_page_strokes_json(&p0).unwrap();
         let exp1 = engine.export_page_strokes_json(&p1).unwrap();
@@ -4820,8 +5179,17 @@ mod tests {
                 let raw = crate::sqlite::SqliteDb::open(&db_str).unwrap();
                 raw.exec("DROP TRIGGER fail_flush_retry;").unwrap();
             }
+            engine.set_brush(NotatorBrushConfig {
+                tool: NotatorToolKind::EraserStroke,
+                width_pt: 14.0,
+                ..Default::default()
+            });
+            engine.stroke_begin(NotatorInputSample { x: 80.0, y: 40.0, ..Default::default() });
+            assert_eq!(engine.page_stroke_count(), 1);
             engine.flush_saves().unwrap();
             assert_eq!(engine.last_save_error(), None);
+            assert!(!engine.has_pending_saves());
+            engine.stroke_cancel();
             assert!(!engine.has_pending_saves());
             pid
         };

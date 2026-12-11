@@ -259,6 +259,7 @@ bool  notator_page_set_pdf_background(
     int32_t        pdf_page_index
 );
 bool  notator_page_delete(NotatorEngine *engine, const char *page_id);
+bool  notator_page_extend_right_margin(NotatorEngine *engine, const char *page_id, float margin_pt);
 bool  notator_page_set_appearance(
     NotatorEngine       *engine,
     const char          *page_id,
@@ -283,6 +284,7 @@ char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
 void notator_set_brush(NotatorEngine *engine, NotatorBrushConfig brush);
 
 NotatorStrokeUpdateResult notator_stroke_begin(NotatorEngine *engine, NotatorInputSample sample);
+NotatorStrokeUpdateResult notator_stroke_begin_at_zoom(NotatorEngine *engine, NotatorInputSample sample, float zoom);
 
 NotatorStrokeUpdateResult notator_stroke_append(
     NotatorEngine            *engine,
@@ -408,6 +410,10 @@ bool        notator_can_redo(const NotatorEngine *engine);
 NotatorRect notator_undo(NotatorEngine *engine);
 NotatorRect notator_redo(NotatorEngine *engine);
 
+// Moves whole strokes below y by dy. Returns an empty rect if the edit cannot fit.
+NotatorRect notator_page_insert_space(
+    NotatorEngine *engine, const char *page_id, float y, float dy, float page_height
+);
 NotatorRect notator_page_clear(NotatorEngine *engine);
 uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
 uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);

@@ -26,9 +26,11 @@ public final class NotatorBridge {
     private var handle: EngineHandle?
     private var engine: OpaquePointer? { handle?.raw }
     private let decoder = JSONDecoder()
+    let databaseURL: URL
 
     public init(databaseURL: URL? = nil) {
         let url = databaseURL ?? Self.defaultDatabaseURL()
+        self.databaseURL = url
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
@@ -314,6 +316,12 @@ public final class NotatorBridge {
     }
 
     @discardableResult
+    func extendRightMargin(pageId: String, to points: Float) -> Bool {
+        guard let engine else { return false }
+        return pageId.withCString { notator_page_extend_right_margin(engine, $0, points) }
+    }
+
+    @discardableResult
     public func setPageAppearance(
         id: String,
         surface: NotatorTokens.PaperSurface,
@@ -373,9 +381,9 @@ public final class NotatorBridge {
         notator_set_brush(engine, config)
     }
 
-    public func strokeBegin(_ sample: NotatorInputSample) -> NotatorStrokeUpdateResult {
+    public func strokeBegin(_ sample: NotatorInputSample, zoom: CGFloat = 1) -> NotatorStrokeUpdateResult {
         guard let engine else { return Self.emptyUpdateResult }
-        return notator_stroke_begin(engine, sample)
+        return notator_stroke_begin_at_zoom(engine, sample, Float(zoom))
     }
 
     public func strokeAppend(_ samples: [NotatorInputSample]) -> NotatorStrokeUpdateResult {
@@ -652,6 +660,12 @@ public final class NotatorBridge {
     public func redo() -> NotatorRect {
         guard let engine else { return Self.emptyRect }
         return notator_redo(engine)
+    }
+
+    func insertSpace(on page: PageSummary, at y: Float) -> NotatorRect {
+        guard let engine else { return Self.emptyRect }
+        let lineHeight = Float(WritingStripPageMetrics.metrics(for: page).lineHeight)
+        return page.id.withCString { notator_page_insert_space(engine, $0, y, lineHeight, page.heightPoints) }
     }
 
     public func clearPage() -> NotatorRect {

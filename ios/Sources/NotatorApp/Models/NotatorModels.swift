@@ -78,6 +78,7 @@ public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
     public var pressureSensitivity: Float
     public var customInkRGBA8: UInt32?
     public var cleanInk: Bool?
+    public var tipSharpness: Float?
 
     public init(
         id: String,
@@ -284,6 +285,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     // Pen quick presets
     public var penPresets: [PenQuickPreset] = PenQuickPreset.defaults
     public var activePenPresetIndex: Int? = 1
+    var personalPen: PersonalPen?
 
     // Quick color slots on the floating pen dock (remembered independently per tool)
     public var quickInkIndices: [Int] = [0, 1, 2]
@@ -300,13 +302,23 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     public var penSizePresetsMm: [Float] = [0.4, 0.8, 1.5]
     public var pencilSizePresetsMm: [Float] = [0.6, 1.2, 2.2]
     public var highlighterSizePresetsMm: [Float] = [2.8, 4.5, 7.0]
-    public var eraserSizePresetsMm: [Float] = [2.0, 4.5, 9.0]
+    private static let defaultEraserSizes: [Float] = [2.0, 4.5, 9.0]
+    private static let defaultPrecisionSizes: [Float] = [0.2, 1.0, 4.5]
+    public var eraserSizePresetsMm: [Float] = Self.defaultEraserSizes
+    private var precisionEraserSizesMm: [Float]?
+
+    // Old preferences shared custom widths. Keep those until the first independent edit.
+    private var precisionSizes: [Float] {
+        precisionEraserSizesMm ?? (eraserSizePresetsMm == Self.defaultEraserSizes
+            ? Self.defaultPrecisionSizes : eraserSizePresetsMm)
+    }
 
     /// Per-tool remembered quick size slot (`0...2`).
     public var penQuickSizeSlot: Int = 1
     public var pencilQuickSizeSlot: Int = 1
     public var highlighterQuickSizeSlot: Int = 1
     public var eraserQuickSizeSlot: Int = 1
+    private var precisionEraserQuickSizeSlot: Int?
 
     public init() {}
 
@@ -369,6 +381,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penSizePresetsMm
             case .pencil: pencilSizePresetsMm
             case .highlighter: highlighterSizePresetsMm
+            case .eraser where eraserMode == .precision: precisionSizes
             case .eraser: eraserSizePresetsMm
             }
         }
@@ -377,7 +390,10 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penSizePresetsMm = newValue
             case .pencil: pencilSizePresetsMm = newValue
             case .highlighter: highlighterSizePresetsMm = newValue
-            case .eraser: eraserSizePresetsMm = newValue
+            case .eraser where eraserMode == .precision: precisionEraserSizesMm = newValue
+            case .eraser:
+                if precisionEraserSizesMm == nil { precisionEraserSizesMm = precisionSizes }
+                eraserSizePresetsMm = newValue
             }
         }
     }
@@ -389,6 +405,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penQuickSizeSlot
             case .pencil: pencilQuickSizeSlot
             case .highlighter: highlighterQuickSizeSlot
+            case .eraser where eraserMode == .precision: precisionEraserQuickSizeSlot ?? eraserQuickSizeSlot
             case .eraser: eraserQuickSizeSlot
             }
         }
@@ -398,7 +415,10 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penQuickSizeSlot = clamped
             case .pencil: pencilQuickSizeSlot = clamped
             case .highlighter: highlighterQuickSizeSlot = clamped
-            case .eraser: eraserQuickSizeSlot = clamped
+            case .eraser where eraserMode == .precision: precisionEraserQuickSizeSlot = clamped
+            case .eraser:
+                if precisionEraserQuickSizeSlot == nil { precisionEraserQuickSizeSlot = eraserQuickSizeSlot }
+                eraserQuickSizeSlot = clamped
             }
         }
     }
@@ -407,7 +427,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         switch activeTool {
         case .pen, .pencil, .lasso: 0.2...6.0
         case .highlighter: 1.0...12.0
-        case .eraser: 1.0...16.0
+        case .eraser: eraserMode == .precision ? 0.2...16.0 : 1.0...16.0
         }
     }
 
@@ -433,6 +453,11 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         activeStrokeWidthMM * 2.83465
     }
 
+    // Mirrors the sweep in NotatorEngine::apply_eraser_at. Rust adds each stroke's half-width.
+    var eraserRadiusPoints: Float {
+        max(activeStrokeWidthPoints * 0.5, eraserMode == .precision ? 0.1 : 4)
+    }
+
     public mutating func applyPenPreset(at index: Int) {
         guard penPresets.indices.contains(index) else { return }
         let preset = penPresets[index]
@@ -442,6 +467,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         smoothing = min(max(preset.smoothing, 0.0), 1.0)
         pressureDynamics = min(max(preset.pressureSensitivity, 0.0), 1.0)
         cleanInk = preset.cleanInk ?? true
+        if let sharpness = preset.tipSharpness { tipSharpness = min(max(sharpness, 0), 1) }
 
         let clampedSwatch = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
         penInkSwatchIndex = clampedSwatch
@@ -485,6 +511,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         penPresets[index].pressureSensitivity = pressureDynamics
         penPresets[index].customInkRGBA8 = penCustomInkRGBA8
         penPresets[index].cleanInk = cleanInk
+        penPresets[index].tipSharpness = tipSharpness
         activePenPresetIndex = index
     }
 
@@ -623,6 +650,9 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
     public var updatedAt: Int64
     public var pdfAssetId: String? = nil
     public var pdfPageIndex: Int? = nil
+    public var rightMarginPoints: Float = 0
+
+    var canvasWidthPoints: Float { widthPoints + rightMarginPoints }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -635,6 +665,7 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         case updatedAt = "updated_at"
         case pdfAssetId = "pdf_asset_id"
         case pdfPageIndex = "pdf_page_index"
+        case rightMarginPoints = "right_margin_pt"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -687,6 +718,7 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         self.updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
         self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
         self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
+        rightMarginPoints = try c.decodeIfPresent(Float.self, forKey: .rightMarginPoints) ?? 0
     }
 }
 
@@ -848,6 +880,7 @@ public struct ExportPageData: Codable, Sendable {
     public let strokes: [ExportStroke]
     public var pdfAssetId: String? = nil
     public var pdfPageIndex: Int? = nil
+    public var rightMarginPoints: Float = 0
 
     enum CodingKeys: String, CodingKey {
         case pageId = "page_id"
@@ -858,6 +891,7 @@ public struct ExportPageData: Codable, Sendable {
         case strokes
         case pdfAssetId = "pdf_asset_id"
         case pdfPageIndex = "pdf_page_index"
+        case rightMarginPoints = "right_margin_pt"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -902,6 +936,7 @@ public struct ExportPageData: Codable, Sendable {
         self.strokes = try c.decode([ExportStroke].self, forKey: .strokes)
         self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
         self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
+        rightMarginPoints = try c.decodeIfPresent(Float.self, forKey: .rightMarginPoints) ?? 0
     }
 }
 
@@ -949,15 +984,20 @@ public struct CanvasCamera: Equatable, Sendable {
 /// Live 120Hz Apple Pencil hover state.
 public struct PencilHoverState: Equatable, Sendable {
     public var isVisible: Bool = false
-    public var pagePosition: CGPoint = .zero
     public var viewPosition: CGPoint = .zero
     public var altitude: CGFloat = .pi / 2
     public var azimuth: CGFloat = 0
     public var rollAngle: CGFloat = 0
     public var zOffset: CGFloat = 0
-    public var hasHoveredEraseTarget: Bool = false
+    var isEraserContact = false
 
     public init() {}
+
+    init(eraserContact: CGPoint) {
+        isVisible = true
+        viewPosition = eraserContact
+        isEraserContact = true
+    }
 }
 
 /// Snapshot of scribble-erased stroke vertices for the 140ms ease-out dissolve animation on lift.

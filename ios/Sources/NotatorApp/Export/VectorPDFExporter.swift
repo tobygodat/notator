@@ -37,7 +37,7 @@ public enum VectorPDFExporter {
                 let pageRect = CGRect(
                     x: 0,
                     y: 0,
-                    width: CGFloat(page.widthPt),
+                    width: CGFloat(page.widthPt + page.rightMarginPoints),
                     height: CGFloat(page.heightPt)
                 )
                 context.beginPage(withBounds: pageRect, pageInfo: [:])
@@ -47,11 +47,15 @@ public enum VectorPDFExporter {
                 let isPDFPage: Bool
                 if let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex {
                     isPDFPage = true
+                    if page.rightMarginPoints > 0 {
+                        cg.setFillColor(UIColor.white.cgColor)
+                        cg.fill(pageRect)
+                    }
                     PDFDocumentStore.shared.drawPDFPage(
                         assetId: assetId,
                         pageIndex: pdfIdx,
                         in: cg,
-                        targetRect: pageRect
+                        targetRect: CGRect(x: 0, y: 0, width: CGFloat(page.widthPt), height: pageRect.height)
                     )
                 } else {
                     isPDFPage = false

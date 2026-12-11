@@ -16,7 +16,7 @@ public struct WritingStripPageMetrics: Equatable, Sendable {
     public static func metrics(for page: PageSummary) -> WritingStripPageMetrics {
         metrics(
             pageSize: CGSize(
-                width: CGFloat(max(page.widthPoints, 100)),
+                width: CGFloat(max(page.canvasWidthPoints, 100)),
                 height: CGFloat(max(page.heightPoints, 100))
             ),
             template: page.template,
@@ -222,7 +222,7 @@ public struct WritingStripState: Equatable, Sendable {
         savedOrigin: CGPoint? = nil
     ) -> WritingStripState {
         let size = CGSize(
-            width: CGFloat(max(page.widthPoints, 100)),
+            width: CGFloat(max(page.canvasWidthPoints, 100)),
             height: CGFloat(max(page.heightPoints, 100))
         )
         let z = clampedZoom(zoom)
@@ -311,14 +311,21 @@ public struct WritingStripState: Equatable, Sendable {
     public func advanceZoneViewX(for stripViewSize: CGSize) -> CGFloat {
         let cam = camera(for: stripViewSize)
         let target = targetRectInPage(for: stripViewSize)
-        let startPageX = target.minX + target.width * (1.0 - advanceZoneFraction)
+        let startPageX = advanceZoneStartPageX(for: stripViewSize)
         return cam.pageToScreen(CGPoint(x: startPageX, y: target.minY)).x
     }
 
     /// Page X coordinate where the right-hand auto-advance trigger zone begins.
     public func advanceZoneStartPageX(for stripViewSize: CGSize) -> CGFloat {
         let target = targetRectInPage(for: stripViewSize)
-        return target.minX + target.width * (1.0 - advanceZoneFraction)
+        // The final window has no more horizontal runway. Keep the line open
+        // until the writer actually reaches the margin, even on a wide screen.
+        let trigger = target.minX + target.width * (1.0 - advanceZoneFraction)
+        let margin = pageMetrics.rightMargin - 14
+        if target.maxX >= pageSize.width - 4 {
+            return max(target.minX, margin)
+        }
+        return max(target.minX, min(trigger, margin))
     }
 
     /// Updates `windowOrigin` from user drag/pan, optionally refreshing the carriage-return left column.
@@ -408,7 +415,9 @@ public struct WritingStripState: Equatable, Sendable {
         let target = targetRectInPage(for: stripViewSize)
         guard target.width > 10 else { return .none }
 
-        let triggerPageX = target.minX + target.width * (1.0 - advanceZoneFraction)
+        guard strokeMinPageX.isFinite, strokeMaxPageX.isFinite,
+              strokeMaxPageX >= strokeMinPageX, strokeMinPageX <= target.maxX else { return .none }
+        let triggerPageX = advanceZoneStartPageX(for: stripViewSize)
         guard strokeMaxPageX >= triggerPageX else {
             return .none
         }
@@ -432,7 +441,9 @@ public struct WritingStripState: Equatable, Sendable {
 
         // Already at right edge of page (or near right margin): wrap cleanly down to the next line.
         let (lineTarget, reachedBottom) = returnToNextLineTarget(stripViewSize: stripViewSize)
-        if reachedBottom && abs(lineTarget.x - windowOrigin.x) < 2.0 && abs(lineTarget.y - windowOrigin.y) < 2.0 {
+        // Automatic return must never bring the pen back onto the same line.
+        // Only an explicit Return can move to the next page.
+        if reachedBottom || lineTarget.y - windowOrigin.y < metrics.lineHeight * 0.75 {
             return .none
         }
         return .nextLine(targetOrigin: lineTarget)
@@ -443,7 +454,7 @@ public struct WritingStripState: Equatable, Sendable {
     public func isUrgentRightEdge(strokeMaxPageX: CGFloat, stripViewSize: CGSize) -> Bool {
         let target = targetRectInPage(for: stripViewSize)
         guard target.width > 10 else { return false }
-        return strokeMaxPageX >= target.minX + target.width * 0.90
+        return strokeMaxPageX >= min(target.minX + target.width * 0.90, pageMetrics.rightMargin - 8)
     }
 
     // MARK: - Private Margin Resolution

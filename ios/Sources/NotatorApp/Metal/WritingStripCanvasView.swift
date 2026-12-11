@@ -89,7 +89,7 @@ final class WritingStripCanvasUIView: UIView {
             if oldValue != toolSettings {
                 panGesture?.minimumNumberOfTouches = toolSettings.drawWithFinger ? 2 : 1
                 syncBrushToCore()
-                if hoverState.isVisible {
+                if hoverState.isVisible || eraserContact != nil {
                     requestRedraw()
                 }
             }
@@ -102,7 +102,7 @@ final class WritingStripCanvasUIView: UIView {
     private var lastLayoutSize: CGSize = .zero
 
     // Smooth critically-damped glide for auto-advance and manual step/return
-    private static let glideOmega: CGFloat = 22.0
+    private static let glideOmega: CGFloat = 34.0
     private var glideTargetOrigin: CGPoint? = nil
     private var glideVelocity: CGPoint = .zero
     private var lastGlideTimestamp: CFTimeInterval = 0
@@ -122,10 +122,21 @@ final class WritingStripCanvasUIView: UIView {
     private var autoAdvanceWorkItem: DispatchWorkItem?
     private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
+    private var prediction = PencilPrediction()
     private var predictedScratch: [NotatorInputSample] = []
     private var estimatedScratch: [NotatorInputSample] = []
     private var dissolvingGroups: [DissolvingVertices] = []
     private var hoverState = PencilHoverState()
+    private var eraserContact: CGPoint?
+
+    var cursorState: PencilHoverState {
+        guard toolSettings.activeTool == .eraser else { return hoverState }
+        if let eraserContact {
+            return PencilHoverState(eraserContact: eraserContact)
+        }
+        guard hoverState.isVisible, store?.canPreviewEraser(on: currentPage.id) == true else { return .init() }
+        return hoverState
+    }
 
     // Right-hand auto-advance zone indicator layers (pure CALayers -> zero hit-test interference)
     private let advanceZoneFillLayer = CALayer()
@@ -224,11 +235,19 @@ final class WritingStripCanvasUIView: UIView {
     private func updateAdvanceZoneGeometry() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let showZone = stripState.isAutoAdvanceEnabled && bounds.width > 40 && bounds.height > 20
+        let end = stripState.maxOrigin(for: bounds.size)
+        let atBottomRight = stripState.windowOrigin.x >= end.x - 4 &&
+            end.y - stripState.windowOrigin.y < stripState.pageMetrics.lineHeight * 0.75
+        let showZone = stripState.isAutoAdvanceEnabled && !atBottomRight && bounds.width > 40 && bounds.height > 20
         advanceZoneFillLayer.isHidden = !showZone
         advanceZoneDividerLayer.isHidden = !showZone
         if showZone {
             let splitX = min(max(stripState.advanceZoneViewX(for: bounds.size), 0), bounds.width)
+            if advanceZoneFillLayer.frame.minX == splitX, advanceZoneFillLayer.frame.maxX == bounds.width,
+               advanceZoneFillLayer.frame.height == bounds.height {
+                CATransaction.commit()
+                return
+            }
             advanceZoneFillLayer.frame = CGRect(
                 x: splitX,
                 y: 0,
@@ -267,6 +286,7 @@ final class WritingStripCanvasUIView: UIView {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
+            hoverState = .init()
             cancelActiveStrokeIfNeeded()
             cancelTimers()
             stopGlide()
@@ -279,6 +299,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     func tearDown() {
+        hoverState = .init()
         cancelActiveStrokeIfNeeded()
         cancelTimers()
         stopGlide()
@@ -340,7 +361,7 @@ final class WritingStripCanvasUIView: UIView {
             page.template != currentPage.template ||
             page.pdfAssetId != currentPage.pdfAssetId ||
             page.pdfPageIndex != currentPage.pdfPageIndex ||
-            page.widthPoints != currentPage.widthPoints ||
+            page.canvasWidthPoints != currentPage.canvasWidthPoints ||
             page.heightPoints != currentPage.heightPoints
 
         if pageIdChanged {
@@ -364,7 +385,7 @@ final class WritingStripCanvasUIView: UIView {
         } else if pageAppearanceChanged {
             currentPage = page
             stripState.pageSize = CGSize(
-                width: CGFloat(max(page.widthPoints, 100)),
+                width: CGFloat(max(page.canvasWidthPoints, 100)),
                 height: CGFloat(max(page.heightPoints, 100))
             )
             stripState.template = page.template
@@ -455,6 +476,7 @@ final class WritingStripCanvasUIView: UIView {
         guard activeStylusTouch != nil else { return }
         cancelHoldToSnapTimer()
         activeStylusTouch = nil
+        eraserContact = nil
         _ = bridge.strokeSetPredicted([])
         let dirty = bridge.strokeCancel()
         scribbleSnapshotVertices.removeAll(keepingCapacity: true)
@@ -474,10 +496,8 @@ final class WritingStripCanvasUIView: UIView {
         guard viewPoints.count >= 2, bounds.width > 10, bounds.height > 10 else {
             return .none
         }
-        if isAnimatingGlide {
-            finishGlideImmediately()
-        }
-        cancelAutoAdvanceTimer()
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return .none }
+        pauseAdvanceForWriting()
         syncBrushToCore()
         store?.cancelPendingPageSave()
         store?.handleWritingStripStrokeBegan()
@@ -504,7 +524,7 @@ final class WritingStripCanvasUIView: UIView {
             )
         }
 
-        _ = bridge.strokeBegin(makeSample(viewPoints[0], idx: 0))
+        _ = bridge.strokeBegin(makeSample(viewPoints[0], idx: 0), zoom: cam.zoom)
         if viewPoints.count > 1 {
             var tail: [NotatorInputSample] = []
             tail.reserveCapacity(viewPoints.count - 1)
@@ -553,6 +573,7 @@ final class WritingStripCanvasUIView: UIView {
             hypot(clamped.x - stripState.windowOrigin.x, clamped.y - stripState.windowOrigin.y) > 0.5
 
         if shouldAnimate {
+            glideVelocity = .zero
             glideTargetOrigin = clamped
             lastGlideTimestamp = 0
             requestRedraw()
@@ -571,12 +592,12 @@ final class WritingStripCanvasUIView: UIView {
         lastGlideTimestamp = 0
     }
 
-    private func finishGlideImmediately() {
-        guard let target = glideTargetOrigin else { return }
-        stripState.windowOrigin = stripState.clampedOrigin(target, for: bounds.size)
+    private func pauseAdvanceForWriting() {
+        cancelAutoAdvanceTimer()
+        guard isAnimatingGlide else { return }
+        // Freeze the visible paper at contact instead of jumping to an unseen destination.
         stopGlide()
-        updateAdvanceZoneGeometry()
-        publishTargetRectToMainCanvas(ensureVisible: false)
+        store?.saveWritingStripOrigin(stripState.windowOrigin, for: currentPage.id)
     }
 
     private func stepGlidePhysics(targetTimestamp: CFTimeInterval, frameDuration: CFTimeInterval) {
@@ -700,7 +721,7 @@ final class WritingStripCanvasUIView: UIView {
             docFrame: CGRect(
                 x: 0,
                 y: 0,
-                width: CGFloat(max(currentPage.widthPoints, 100)),
+                width: CGFloat(max(currentPage.canvasWidthPoints, 100)),
                 height: CGFloat(max(currentPage.heightPoints, 100))
             ),
             index: 0
@@ -716,22 +737,24 @@ final class WritingStripCanvasUIView: UIView {
             deskColor: Color.rgbaFloat(hex: deskHex),
             bridge: bridge,
             dissolvingVertices: dissolvingGroups,
-            hoverState: hoverState,
+            hoverState: cursorState,
             straightedge: StraightedgeState(isVisible: false),
             isDarkAppearance: isDark,
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
+            isWriting: activeStylusTouch != nil,
             allowTilePrefetch: false,
             pruneCache: false,
             allowPDFDetailUpgrade: false,
             benchmarkFrameId: -1
         )
-        renderer.render(
+        let metrics = renderer.render(
             into: metalLayer,
             preacquiredDrawable: preacquiredDrawable,
             state: state
         )
+        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles { needsRender = true }
     }
 
     private func syncBrushToCore() {
@@ -879,12 +902,10 @@ final class WritingStripCanvasUIView: UIView {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         switch recognizer.state {
         case .began, .changed:
+            guard eraserContact == nil else { return }
             let viewPt = recognizer.location(in: self)
-            let cam = stripState.camera(for: bounds.size)
-            let pagePt = cam.screenToPage(viewPt)
             hoverState.isVisible = true
             hoverState.viewPosition = viewPt
-            hoverState.pagePosition = pagePt
             hoverState.altitude = recognizer.altitudeAngle
             hoverState.azimuth = recognizer.azimuthAngle(in: self)
             hoverState.zOffset = recognizer.zOffset
@@ -894,21 +915,10 @@ final class WritingStripCanvasUIView: UIView {
                 hoverState.rollAngle = 0
             }
 
-            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke {
-                var hitCount = 0
-                let radiusPt = max(toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
-                bridge.withHoverHitVertices(x: Float(pagePt.x), y: Float(pagePt.y), radiusPt: radiusPt) { buf in
-                    hitCount = buf.count
-                }
-                hoverState.hasHoveredEraseTarget = hitCount > 0
-            } else {
-                hoverState.hasHoveredEraseTarget = false
-            }
             requestRedraw()
 
         case .ended, .cancelled, .failed:
             hoverState.isVisible = false
-            hoverState.hasHoveredEraseTarget = false
             requestRedraw()
 
         default:
@@ -949,11 +959,8 @@ final class WritingStripCanvasUIView: UIView {
             }
         }
 
-        if isAnimatingGlide {
-            store?.commitActivePageOpenIfNeeded()
-        finishGlideImmediately()
-        }
-        cancelAutoAdvanceTimer()
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
+        pauseAdvanceForWriting()
 
         if touch.type == .pencil {
             panGesture.isEnabled = false
@@ -987,21 +994,28 @@ final class WritingStripCanvasUIView: UIView {
         syncBrushToCore()
 
         let res: NotatorStrokeUpdateResult
-        if let coalesced = event?.coalescedTouches(for: touch), coalesced.count > 1 {
+        let coalescedBegan = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedBegan?.last ?? touch).preciseLocation(in: self)
+        }
+        if let coalesced = coalescedBegan, coalesced.count > 1 {
             let s0 = makeInputSample(from: coalesced[0], camera: cam, isPredicted: false)
             recordStrokePageX(CGFloat(s0.x))
-            _ = bridge.strokeBegin(s0)
+            prediction.begin(s0)
+            _ = bridge.strokeBegin(s0, zoom: cam.zoom)
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
                 let s = makeInputSample(from: coalesced[idx], camera: cam, isPredicted: false)
                 recordStrokePageX(CGFloat(s.x))
+                prediction.record(s)
                 coalescedScratch.append(s)
             }
             res = bridge.strokeAppend(coalescedScratch)
         } else {
             let sample = makeInputSample(from: touch, camera: cam, isPredicted: false)
             recordStrokePageX(CGFloat(sample.x))
-            res = bridge.strokeBegin(sample)
+            prediction.begin(sample)
+            res = bridge.strokeBegin(sample, zoom: cam.zoom)
         }
 
         handleStrokeUpdate(res)
@@ -1015,7 +1029,11 @@ final class WritingStripCanvasUIView: UIView {
         let pagePt = cam.screenToPage(touch.preciseLocation(in: self))
 
         coalescedScratch.removeAll(keepingCapacity: true)
-        if let coalesced = event?.coalescedTouches(for: touch), !coalesced.isEmpty {
+        let coalescedMoved = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedMoved?.last ?? touch).preciseLocation(in: self)
+        }
+        if let coalesced = coalescedMoved, !coalesced.isEmpty {
             for cTouch in coalesced {
                 let s = makeInputSample(from: cTouch, camera: cam, isPredicted: false)
                 recordStrokePageX(CGFloat(s.x))
@@ -1029,17 +1047,24 @@ final class WritingStripCanvasUIView: UIView {
         let res = bridge.strokeAppend(coalescedScratch)
 
         predictedScratch.removeAll(keepingCapacity: true)
-        if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-            for pTouch in predicted {
-                predictedScratch.append(makeInputSample(from: pTouch, camera: cam, isPredicted: true))
+        if toolSettings.reduceLatency {
+            if let predicted = event?.predictedTouches(for: touch) {
+                for pTouch in predicted {
+                    guard pTouch.timestamp - touch.timestamp <= 1.0 / 60.0,
+                          predictedScratch.count < 8 else { break }
+                    predictedScratch.append(makeInputSample(from: pTouch, camera: cam, isPredicted: true))
+                }
             }
-            _ = bridge.strokeSetPredicted(predictedScratch)
-        } else {
-            _ = bridge.strokeSetPredicted([])
+            if let fallback = prediction.bridgeGap(
+                after: coalescedScratch, zoom: cam.zoom, hasPrediction: !predictedScratch.isEmpty
+            ) {
+                predictedScratch.append(fallback)
+            }
         }
+        _ = bridge.strokeSetPredicted(predictedScratch)
 
         let dist = hypot(pagePt.x - lastStylusPagePoint.x, pagePt.y - lastStylusPagePoint.y)
-        if dist > 2.2 {
+        if dist * cam.zoom > 3.5 {
             lastStylusPagePoint = pagePt
             lastStylusMoveTime = CACurrentMediaTime()
             if !didSnapCurrentStroke {
@@ -1097,6 +1122,7 @@ final class WritingStripCanvasUIView: UIView {
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
         cancelHoldToSnapTimer()
         activeStylusTouch = nil
+        eraserContact = nil
         _ = bridge.strokeSetPredicted([])
 
         if cancelled {
@@ -1152,7 +1178,7 @@ final class WritingStripCanvasUIView: UIView {
 
         if toolSettings.activeTool == .eraser && toolSettings.eraserAutoDeselect {
             store?.autoDeselectEraserIfNeeded()
-        } else if res.erased_by_scribble == 0 {
+        } else if res.committed_changed != 0 && res.erased_by_scribble == 0 && !didSnapCurrentStroke {
             scheduleAutoAdvanceIfNeeded()
         }
     }
@@ -1197,7 +1223,7 @@ final class WritingStripCanvasUIView: UIView {
         let delay: TimeInterval = stripState.isUrgentRightEdge(
             strokeMaxPageX: activeStrokeMaxPageX,
             stripViewSize: bounds.size
-        ) ? 0.09 : 0.26
+        ) ? 0.075 : 0.18
 
         let capturedPageId = currentPage.id
         let work = DispatchWorkItem { [weak self] in

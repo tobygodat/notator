@@ -119,6 +119,8 @@ pub struct PageInfo {
     pub pdf_asset_id: Option<String>,
     #[serde(default)]
     pub pdf_page_index: Option<i32>,
+    #[serde(default)]
+    pub right_margin_pt: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,7 +207,8 @@ impl Storage {
                 updated_at INTEGER NOT NULL,
                 strokes_blob BLOB NOT NULL DEFAULT X'',
                 pdf_asset_id TEXT NULL,
-                pdf_page_index INTEGER NULL
+                pdf_page_index INTEGER NULL,
+                right_margin_pt REAL NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_pages_notebook ON pages(notebook_id, page_index);
             CREATE INDEX IF NOT EXISTS idx_notebooks_folder ON notebooks(folder_id);
@@ -213,15 +216,17 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_notebook_tags_tag_id ON notebook_tags(tag_id);",
         )?;
 
-        // Idempotent migration for pre-existing databases lacking PDF background columns.
+        // Older databases keep their original media sizes and start without a margin.
         let mut has_pdf_asset_id = false;
         let mut has_pdf_page_index = false;
+        let mut has_right_margin = false;
         {
             let mut pragma = db.prepare("PRAGMA table_info(pages);")?;
             while pragma.step()? {
                 match pragma.col_text(1).as_str() {
                     "pdf_asset_id" => has_pdf_asset_id = true,
                     "pdf_page_index" => has_pdf_page_index = true,
+                    "right_margin_pt" => has_right_margin = true,
                     _ => {}
                 }
             }
@@ -231,6 +236,10 @@ impl Storage {
         }
         if !has_pdf_page_index {
             db.exec("ALTER TABLE pages ADD COLUMN pdf_page_index INTEGER NULL;")?;
+        }
+
+        if !has_right_margin {
+            db.exec("ALTER TABLE pages ADD COLUMN right_margin_pt REAL NOT NULL DEFAULT 0;")?;
         }
 
         Ok(Self { db })
@@ -733,8 +742,8 @@ impl Storage {
                     first_page_id = new_pg_id.clone();
                 }
                 let mut p_stmt = self.db.prepare(
-                    "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob, pdf_asset_id, pdf_page_index)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    "INSERT INTO pages (id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, strokes_blob, pdf_asset_id, pdf_page_index, right_margin_pt)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 p_stmt.bind_text(1, &new_pg_id)?;
                 p_stmt.bind_text(2, &new_nb_id)?;
@@ -750,6 +759,7 @@ impl Storage {
                     Some(pi) => p_stmt.bind_i64(11, i64::from(pi))?,
                     None => p_stmt.bind_null(11)?,
                 }
+                p_stmt.bind_f64(12, p.right_margin_pt as f64)?;
                 p_stmt.execute()?;
             }
             Ok(())
@@ -791,7 +801,7 @@ impl Storage {
 
     pub fn list_pages(&self, notebook_id: &str) -> Result<Vec<PageInfo>, String> {
         let mut stmt = self.db.prepare(
-            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index
+            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index, right_margin_pt
              FROM pages WHERE notebook_id = ?1 ORDER BY page_index ASC",
         )?;
         stmt.bind_text(1, notebook_id)?;
@@ -811,6 +821,7 @@ impl Storage {
                 width_pt: stmt.col_f64(5) as f32,
                 height_pt: stmt.col_f64(6) as f32,
                 updated_at: stmt.col_i64(7),
+                right_margin_pt: stmt.col_f64(10) as f32,
                 pdf_asset_id: stmt.col_opt_text(8),
                 pdf_page_index,
             });
@@ -820,7 +831,7 @@ impl Storage {
 
     pub fn get_page_info(&self, page_id: &str) -> Result<Option<PageInfo>, String> {
         let mut stmt = self.db.prepare(
-            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index
+            "SELECT id, notebook_id, page_index, surface, template, width_pt, height_pt, updated_at, pdf_asset_id, pdf_page_index, right_margin_pt
              FROM pages WHERE id = ?1",
         )?;
         stmt.bind_text(1, page_id)?;
@@ -841,6 +852,7 @@ impl Storage {
             width_pt: stmt.col_f64(5) as f32,
             height_pt: stmt.col_f64(6) as f32,
             updated_at: stmt.col_i64(7),
+            right_margin_pt: stmt.col_f64(10) as f32,
             pdf_asset_id: stmt.col_opt_text(8),
             pdf_page_index,
         }))
@@ -936,6 +948,7 @@ impl Storage {
             updated_at: now,
             pdf_asset_id: norm_asset,
             pdf_page_index: norm_idx,
+            right_margin_pt: 0.0,
         })
     }
 
@@ -987,6 +1000,22 @@ impl Storage {
             self.touch_notebook(&info.notebook_id, now_unix_sec())?;
         }
         Ok(deleted)
+    }
+
+    pub fn extend_right_margin(&self, page_id: &str, margin_pt: f32) -> Result<bool, String> {
+        if !margin_pt.is_finite() || margin_pt <= 0.0 {
+            return Err("invalid margin width".into());
+        }
+        // Never shrink over existing ink. Keep the media box portable at 1 PDF unit per point.
+        let mut stmt = self.db.prepare(
+            "UPDATE pages SET right_margin_pt = ?1, updated_at = ?2
+             WHERE id = ?3 AND right_margin_pt < ?1 AND width_pt + ?1 <= 14400",
+        )?;
+        stmt.bind_f64(1, margin_pt as f64)?;
+        stmt.bind_i64(2, now_unix_sec())?;
+        stmt.bind_text(3, page_id)?;
+        stmt.execute()?;
+        Ok(self.db.changes() > 0)
     }
 
     pub fn set_page_appearance(
@@ -1119,6 +1148,7 @@ mod tests {
         let old_info = store.get_page_info("pg_old").unwrap().unwrap();
         assert_eq!(old_info.pdf_asset_id, None);
         assert_eq!(old_info.pdf_page_index, None);
+        assert_eq!(old_info.right_margin_pt, 0.0);
 
         // 3. Add a PDF-backed page & mutate background metadata.
         let pdf_pg = store
@@ -1134,6 +1164,11 @@ mod tests {
             .unwrap();
         assert_eq!(pdf_pg.pdf_asset_id.as_deref(), Some("asset_abc"));
         assert_eq!(pdf_pg.pdf_page_index, Some(3));
+        assert!(store.extend_right_margin(&pdf_pg.id, 300.0).unwrap());
+        assert!(store.extend_right_margin(&pdf_pg.id, 600.0).unwrap());
+        assert!(!store.extend_right_margin(&pdf_pg.id, 200.0).unwrap());
+        assert!(!store.extend_right_margin(&pdf_pg.id, 14400.0).unwrap());
+        assert!(store.extend_right_margin(&pdf_pg.id, f32::NAN).is_err());
 
         assert!(
             store
@@ -1155,6 +1190,7 @@ mod tests {
         assert_eq!(dup_detail.pages[0].pdf_page_index, Some(0));
         assert_eq!(dup_detail.pages[1].pdf_asset_id.as_deref(), Some("asset_abc"));
         assert_eq!(dup_detail.pages[1].pdf_page_index, Some(3));
+        assert_eq!(dup_detail.pages[1].right_margin_pt, 600.0);
 
         // 5. Clearing PDF background sets both fields to None.
         assert!(store.set_page_pdf_background("pg_old", None, Some(-1)).unwrap());
@@ -1168,6 +1204,8 @@ mod tests {
         let p2 = store2.get_page_info(&pdf_pg.id).unwrap().unwrap();
         assert_eq!(p2.pdf_asset_id.as_deref(), Some("asset_abc"));
         assert_eq!(p2.pdf_page_index, Some(3));
+        assert_eq!(p2.width_pt, 595.0);
+        assert_eq!(p2.right_margin_pt, 600.0);
         drop(store2);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -166,6 +166,7 @@ impl OneEuro2D {
 /// force, altitude, azimuth unit vector, and Pencil Pro barrel roll.
 #[derive(Debug, Clone)]
 pub struct StrokeFilter {
+    pub(crate) zoom: f32,
     smoothing: f32,
     pos_filter: OneEuro2D,
     force_ema: LowPass,
@@ -190,6 +191,7 @@ impl StrokeFilter {
         let min_cutoff = 18.0 * (3.2_f32 / 18.0).powf(s);
         let beta = 0.28 * (0.075_f32 / 0.28).powf(s);
         Self {
+            zoom: 1.0,
             smoothing: s,
             pos_filter: OneEuro2D::new(min_cutoff, beta, 8.0),
             force_ema: LowPass::new(),
@@ -240,9 +242,10 @@ impl StrokeFilter {
         self.last_timestamp = Some(pt.timestamp);
 
         if self.smoothing > 1e-3 {
-            let (fx, fy) = self.pos_filter.filter(pt.x, pt.y, dt);
-            pt.x = fx;
-            pt.y = fy;
+            // Motion thresholds describe the hand moving on the glass.
+            let (fx, fy) = self.pos_filter.filter(pt.x * self.zoom, pt.y * self.zoom, dt);
+            pt.x = fx / self.zoom;
+            pt.y = fy / self.zoom;
         }
 
         self.filter_dynamics_in_place(&mut pt);
@@ -271,7 +274,7 @@ impl StrokeFilter {
             // - High stabilization or slow precision curves calmly attenuate predicted overshoot so the tip
             //   never twitches or retracts abruptly when UIKit prediction fluctuates.
             let stab_blend = (0.84 - 0.34 * self.smoothing).clamp(0.44, 0.84);
-            let speed_gate = ((tip_speed_pt_per_sec - 15.0) / 110.0).clamp(0.28, 1.0);
+            let speed_gate = ((tip_speed_pt_per_sec * self.zoom - 15.0) / 110.0).clamp(0.28, 1.0);
             let mut blend = stab_blend * speed_gate;
 
             if let Some((tx, ty)) = tip_tangent {
@@ -283,7 +286,7 @@ impl StrokeFilter {
                     blend *= align * align;
                 }
             }
-            let max_step = (11.5 - 4.0 * self.smoothing).clamp(6.0, 11.5);
+            let max_step = (11.5 - 4.0 * self.smoothing).clamp(6.0, 11.5) / self.zoom;
             let step = (dist * blend).min(max_step);
             let scale = step / dist;
             pt.x = prev_pos.0 + dx * scale;
@@ -340,13 +343,13 @@ impl EndpointTrimResult {
     }
 }
 
-fn compute_cum_len(points: &[StrokePoint]) -> Vec<f32> {
+fn compute_cum_len(points: &[StrokePoint], zoom: f32) -> Vec<f32> {
     let mut cum_len = Vec::with_capacity(points.len());
     cum_len.push(0.0f32);
     for w in points.windows(2) {
         let dx = w[1].x - w[0].x;
         let dy = w[1].y - w[0].y;
-        cum_len.push(*cum_len.last().unwrap() + (dx * dx + dy * dy).sqrt());
+        cum_len.push(*cum_len.last().unwrap() + (dx * dx + dy * dy).sqrt() * zoom);
     }
     cum_len
 }
@@ -364,6 +367,7 @@ fn incoming_tangent_and_kappa(
     points: &[StrokePoint],
     cum_len: &[f32],
     k: usize,
+    zoom: f32,
 ) -> Option<((f32, f32), f32, usize)> {
     if k == 0 {
         return None;
@@ -375,7 +379,7 @@ fn incoming_tangent_and_kappa(
     let in_dx = points[k].x - points[ref1].x;
     let in_dy = points[k].y - points[ref1].y;
     let in_d = (in_dx * in_dx + in_dy * in_dy).sqrt();
-    if in_d < 0.5 {
+    if in_d * zoom < 0.5 {
         return None;
     }
     let (in_ux, in_uy) = (in_dx / in_d, in_dy / in_d);
@@ -388,7 +392,7 @@ fn incoming_tangent_and_kappa(
         let p_dx = points[ref1].x - points[ref2].x;
         let p_dy = points[ref1].y - points[ref2].y;
         let p_d = (p_dx * p_dx + p_dy * p_dy).sqrt();
-        if p_d >= 0.5 {
+        if p_d * zoom >= 0.5 {
             let (p_ux, p_uy) = (p_dx / p_d, p_dy / p_d);
             let prev_cross = p_ux * in_uy - p_uy * in_ux;
             let prev_dot = (p_ux * in_ux + p_uy * in_uy).clamp(-1.0, 1.0);
@@ -404,7 +408,7 @@ fn incoming_tangent_and_kappa(
     Some(((in_ux, in_uy), prev_kappa, ref1))
 }
 
-fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) -> Option<usize> {
+fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32, zoom: f32) -> Option<usize> {
     let n = points.len();
     if n < 6 {
         return None;
@@ -427,7 +431,7 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
             continue;
         }
         let Some(((in_ux, in_uy), prev_kappa, ref1)) =
-            incoming_tangent_and_kappa(points, cum_len, k)
+            incoming_tangent_and_kappa(points, cum_len, k, zoom)
         else {
             continue;
         };
@@ -435,7 +439,7 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
         let t_dx = end_pt.x - points[k].x;
         let t_dy = end_pt.y - points[k].y;
         let t_d = (t_dx * t_dx + t_dy * t_dy).sqrt();
-        if t_d < 0.1 {
+        if t_d * zoom < 0.1 {
             continue;
         }
         let (t_ux, t_uy) = (t_dx / t_d, t_dy / t_d);
@@ -452,7 +456,7 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
             let sdx = points[j].x - points[k].x;
             let sdy = points[j].y - points[k].y;
             let sd = (sdx * sdx + sdy * sdy).sqrt();
-            if sd > 0.25 {
+            if sd * zoom > 0.25 {
                 let (sux, suy) = (sdx / sd, sdy / sd);
                 let scross = in_ux * suy - in_uy * sux;
                 let sdot = (in_ux * sux + in_uy * suy).clamp(-1.0, 1.0);
@@ -490,12 +494,16 @@ fn find_tail_hook_cut(points: &[StrokePoint], cum_len: &[f32], body_force: f32) 
 /// circular arcs on small loops have ~0° excess angle and are never clipped, whereas sudden
 /// detachment kinks, reversals, and opposite-direction lift flicks stand out cleanly.
 pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTrimResult {
+    trim_hooks_at_zoom(points, 1.0)
+}
+
+pub(crate) fn trim_hooks_at_zoom(points: &mut Vec<StrokePoint>, zoom: f32) -> EndpointTrimResult {
     let mut result = EndpointTrimResult::default();
     if points.len() < 6 {
         return result;
     }
 
-    let mut cum_len = compute_cum_len(points);
+    let mut cum_len = compute_cum_len(points, zoom);
     let total_len = *cum_len.last().unwrap();
     let total_dt = points.last().unwrap().timestamp - points[0].timestamp;
     // Leave dots, punctuation, accents, and very short strokes untouched.
@@ -506,7 +514,7 @@ pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTr
     let body_force = median_body_force(points);
 
     // 1. Trim terminal lift-off hook (only final <= 18 ms and <= 4.0 pt of nib detachment).
-    if let Some(k) = find_tail_hook_cut(points, &cum_len, body_force)
+    if let Some(k) = find_tail_hook_cut(points, &cum_len, body_force, zoom)
         && k >= 2
     {
         points.truncate(k + 1);
@@ -536,7 +544,7 @@ pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTr
             let out_dx = points[ref1].x - points[k].x;
             let out_dy = points[ref1].y - points[k].y;
             let out_d = (out_dx * out_dx + out_dy * out_dy).sqrt();
-            if out_d < 0.5 {
+            if out_d * zoom < 0.5 {
                 continue;
             }
             let (out_ux, out_uy) = (out_dx / out_d, out_dy / out_d);
@@ -549,7 +557,7 @@ pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTr
                 let n_dx = points[ref2].x - points[ref1].x;
                 let n_dy = points[ref2].y - points[ref1].y;
                 let n_d = (n_dx * n_dx + n_dy * n_dy).sqrt();
-                if n_d >= 0.5 {
+                if n_d * zoom >= 0.5 {
                     let (n_ux, n_uy) = (n_dx / n_d, n_dy / n_d);
                     let n_cross = out_ux * n_uy - out_uy * n_ux;
                     let n_dot = (out_ux * n_ux + out_uy * n_uy).clamp(-1.0, 1.0);
@@ -566,7 +574,7 @@ pub fn trim_endpoint_hooks_detailed(points: &mut Vec<StrokePoint>) -> EndpointTr
             let h_dx = points[k].x - start_pt.x;
             let h_dy = points[k].y - start_pt.y;
             let h_d = (h_dx * h_dx + h_dy * h_dy).sqrt();
-            if h_d < 0.1 {
+            if h_d * zoom < 0.1 {
                 continue;
             }
             let (h_ux, h_uy) = (h_dx / h_d, h_dy / h_d);
@@ -614,6 +622,15 @@ pub fn catch_up_endpoint_to_raw_tail(
     raw_tail_xy: &[(f32, f32)],
     preserve_anti_hooks: bool,
 ) -> bool {
+    catch_up_at_zoom(points, raw_tail_xy, preserve_anti_hooks, 1.0)
+}
+
+pub(crate) fn catch_up_at_zoom(
+    points: &mut [StrokePoint],
+    raw_tail_xy: &[(f32, f32)],
+    preserve_anti_hooks: bool,
+    zoom: f32,
+) -> bool {
     let n = points.len();
     if n < 2 || raw_tail_xy.is_empty() {
         return false;
@@ -623,32 +640,32 @@ pub fn catch_up_endpoint_to_raw_tail(
     let lag_dx = target_xy.0 - last_pt.x;
     let lag_dy = target_xy.1 - last_pt.y;
     let lag_dist = (lag_dx * lag_dx + lag_dy * lag_dy).sqrt();
-    if lag_dist <= 1e-3 {
+    if lag_dist * zoom <= 1e-3 {
         return false;
     }
 
     // Guard against re-introducing an involuntary raw lift-off hook that strong smoothing had
     // attenuated below `trim_endpoint_hooks`'s threshold.
     let body_force = if preserve_anti_hooks && n >= 6 {
-        let cum_len = compute_cum_len(points);
+        let cum_len = compute_cum_len(points, zoom);
         let total_len = *cum_len.last().unwrap();
         let total_dt = last_pt.timestamp - points[0].timestamp;
         if total_len >= 10.0 && total_dt >= 0.030 {
             let bf = median_body_force(points);
             if let Some(((in_ux, in_uy), prev_kappa, ref1)) =
-                incoming_tangent_and_kappa(points, &cum_len, n - 1)
+                incoming_tangent_and_kappa(points, &cum_len, n - 1, zoom)
             {
                 let (c_ux, c_uy) = (lag_dx / lag_dist, lag_dy / lag_dist);
                 let cross = in_ux * c_uy - in_uy * c_ux;
                 let dot = (in_ux * c_ux + in_uy * c_uy).clamp(-1.0, 1.0);
                 let catch_ang = cross.atan2(dot);
-                let expected_ang = (0.5 * prev_kappa * lag_dist).clamp(-1.0, 1.0);
+                let expected_ang = (0.5 * prev_kappa * lag_dist * zoom).clamp(-1.0, 1.0);
                 let excess = (catch_ang - expected_ang).abs();
                 let low_force_lift = bf > 0.03
                     && last_pt.force < (bf * 0.40).max(0.05)
                     && last_pt.force < points[ref1].force * 0.70;
                 if excess > 1.50
-                    || (lag_dist <= 4.5 && (excess > 0.87 || (low_force_lift && excess > 0.45)))
+                    || (lag_dist * zoom <= 4.5 && (excess > 0.87 || (low_force_lift && excess > 0.45)))
                 {
                     return false;
                 }
@@ -682,8 +699,8 @@ pub fn catch_up_endpoint_to_raw_tail(
     // Post-blend anti-hook verification: if uncovering the raw tail reveals a lift-off hook,
     // roll back the blend so the hook stays suppressed.
     if let Some(bf) = body_force {
-        let blended_cum = compute_cum_len(points);
-        if find_tail_hook_cut(points, &blended_cum, bf).is_some() {
+        let blended_cum = compute_cum_len(points, zoom);
+        if find_tail_hook_cut(points, &blended_cum, bf, zoom).is_some() {
             for step in 1..=blend_count {
                 let rev_offset = blend_count - step;
                 let pt_idx = n - 1 - rev_offset;
@@ -744,7 +761,7 @@ fn rebuild_cum_len_slice(pts: &[(f32, f32)], cum: &mut [f32]) -> f32 {
 }
 
 #[inline]
-fn signed_turn_angle(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f32> {
+fn turn_components(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<(f32, f32)> {
     let dx0 = p.0 - pb.0;
     let dy0 = p.1 - pb.1;
     let d0 = (dx0 * dx0 + dy0 * dy0).sqrt();
@@ -756,6 +773,16 @@ fn signed_turn_angle(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f3
     }
     let cross = (dx0 * dy1 - dy0 * dx1) / (d0 * d1);
     let dot = ((dx0 * dx1 + dy0 * dy1) / (d0 * d1)).clamp(-1.0, 1.0);
+    Some((cross, dot))
+}
+
+#[inline]
+fn loop_turn(pb: (f32, f32), p: (f32, f32), pf: (f32, f32)) -> Option<f32> {
+    let (cross, dot) = turn_components(pb, p, pf)?;
+    // Straight legs cannot pass the loop test. Avoid atan2 for these on every sample.
+    if dot >= 0.12_f32.cos() {
+        return None;
+    }
     Some(cross.atan2(dot))
 }
 
@@ -815,10 +842,9 @@ fn smooth_polyline_in_buffers(
         }
         let psb = eval_at_arc_len(raw_xy, cum, si - ds, &mut sb);
         let psf = eval_at_arc_len(raw_xy, cum, si + ds, &mut sf);
-        let Some(ang_s) = signed_turn_angle(psb, raw_xy[i], psf) else {
+        let Some((_, cos_s)) = turn_components(psb, raw_xy[i], psf) else {
             continue;
         };
-        let cos_s = ang_s.cos();
         if cos_s < 0.35 {
             is_corner[i] = true;
             continue;
@@ -828,8 +854,8 @@ fn smooth_polyline_in_buffers(
             if dm >= 0.90 {
                 let pmb = eval_at_arc_len(raw_xy, cum, si - dm, &mut mb);
                 let pmf = eval_at_arc_len(raw_xy, cum, si + dm, &mut mf);
-                if let Some(ang_m) = signed_turn_angle(pmb, raw_xy[i], pmf)
-                    && ang_m.cos() < 0.74
+                if let Some((_, cos_m)) = turn_components(pmb, raw_xy[i], pmf)
+                    && cos_m < 0.74
                 {
                     is_corner[i] = true;
                 }
@@ -917,11 +943,10 @@ fn smooth_polyline_in_buffers(
             let pf1 = eval_at_arc_len(buf_a, cum, si + r_span, &mut cf1);
             let pf2 = eval_at_arc_len(buf_a, cum, si + 2.0 * r_span, &mut cf2);
             let p = buf_a[i];
-            if let (Some(ab), Some(ac), Some(af)) = (
-                signed_turn_angle(pb2, pb1, p),
-                signed_turn_angle(pb1, p, pf1),
-                signed_turn_angle(p, pf1, pf2),
-            ) {
+            if let Some(ac) = loop_turn(pb1, p, pf1)
+                && let Some(ab) = loop_turn(pb2, pb1, p)
+                && let Some(af) = loop_turn(p, pf1, pf2)
+            {
                 let same_sign =
                     (ab > 0.12 && ac > 0.12 && af > 0.12) || (ab < -0.12 && ac < -0.12 && af < -0.12);
                 if same_sign {
@@ -1018,6 +1043,16 @@ pub fn smooth_trailing_window(
     raw_anchor: &[StrokePoint],
     smoothing: f32,
 ) -> Option<usize> {
+    smooth_window_at_zoom(points, raw_anchor, smoothing, 1.0, false)
+}
+
+pub(crate) fn smooth_window_at_zoom(
+    points: &mut [StrokePoint],
+    raw_anchor: &[StrokePoint],
+    smoothing: f32,
+    zoom: f32,
+    settling: bool,
+) -> Option<usize> {
     const MAX_WIN: usize = 48;
     let s = smoothing.clamp(0.0, 1.0);
     let n = points.len();
@@ -1041,7 +1076,7 @@ pub fn smooth_trailing_window(
 
     for k in 0..win_len {
         let o = raw_anchor[win_start + k];
-        orig_xy[k] = (o.x, o.y);
+        orig_xy[k] = (o.x * zoom, o.y * zoom);
     }
 
     if !smooth_polyline_in_buffers(
@@ -1061,7 +1096,13 @@ pub fn smooth_trailing_window(
     // When `win_start > 0`, keep an 8-point read-only left context margin so interior points see
     // the exact same left context as the full stroke and never wobble at the window boundary.
     let edit_start = if win_start == 0 { 1 } else { 8 };
-    let edit_end = win_len - 2;
+    // At lift the body is already final. Settle only the fading tip and keep
+    // endpoint catch-up intact, with a subpixel cap on each adjustment.
+    let (edit_start, edit_end) = if settling {
+        (edit_start.max(win_len.saturating_sub(6)), win_len - 1)
+    } else {
+        (edit_start, win_len - 2)
+    };
     if edit_start >= edit_end {
         return None;
     }
@@ -1069,85 +1110,23 @@ pub fn smooth_trailing_window(
     let mut first_changed: Option<usize> = None;
     for k in edit_start..edit_end {
         let g = win_start + k;
-        let tip_fade = ((edit_end - k) as f32 / 4.0).clamp(0.0, 1.0);
+        let tip_fade = if settling { 1.0 } else { ((edit_end - k) as f32 / 4.0).min(1.0) };
         let blend = tip_fade * tip_fade * (3.0 - 2.0 * tip_fade);
-        let nx = orig_xy[k].0 + (buf_a[k].0 - orig_xy[k].0) * blend;
-        let ny = orig_xy[k].1 + (buf_a[k].1 - orig_xy[k].1) * blend;
+        let nx = raw_anchor[g].x + (buf_a[k].0 - orig_xy[k].0) * (blend / zoom);
+        let ny = raw_anchor[g].y + (buf_a[k].1 - orig_xy[k].1) * (blend / zoom);
         let dx = nx - points[g].x;
         let dy = ny - points[g].y;
-        if dx * dx + dy * dy > 1e-8 {
-            points[g].x = nx;
-            points[g].y = ny;
+        let distance_sq = dx * dx + dy * dy;
+        if distance_sq > 1e-8 {
+            let gain = if settling { (0.04 / (zoom * distance_sq.sqrt())).min(1.0) } else { 1.0 };
+            points[g].x += dx * gain;
+            points[g].y += dy * gain;
             if first_changed.is_none() {
                 first_changed = Some(g);
             }
         }
     }
     first_changed
-}
-
-/// Finalizes pen-lift smoothing against immutable `raw_anchor` using the exact same stateless
-/// target as `smooth_trailing_window`.
-///
-/// The already-settled stroke body moves by ~0.00 pt; only the final ~4 samples right behind the
-/// lift point finish settling (capped at `<= 0.22 pt` per point) for an invisible zero-pop lift.
-pub fn smooth_committed_points_against_anchor(
-    points: &mut [StrokePoint],
-    raw_anchor: &[StrokePoint],
-    smoothing: f32,
-) -> bool {
-    let s = smoothing.clamp(0.0, 1.0);
-    let n = points.len();
-    if s <= 1e-3 || n < 5 {
-        return false;
-    }
-    if raw_anchor.len() != n {
-        return smooth_committed_points(points, s);
-    }
-
-    let orig_xy: Vec<(f32, f32)> = raw_anchor.iter().map(|p| (p.x, p.y)).collect();
-    let mut buf_a = orig_xy.clone();
-    let mut buf_b = orig_xy.clone();
-    let mut cum = vec![0.0f32; n];
-    let mut is_corner = vec![false; n];
-    let mut max_span = vec![0.0f32; n];
-
-    if !smooth_polyline_in_buffers(
-        &orig_xy,
-        &mut buf_a,
-        &mut buf_b,
-        &mut cum,
-        &mut is_corner,
-        &mut max_span,
-        true,
-        true,
-        s,
-    ) {
-        return false;
-    }
-
-    let max_lift_step = 0.22f32;
-    let mut changed = false;
-    for i in 1..(n - 1) {
-        let mut nx = buf_a[i].0;
-        let mut ny = buf_a[i].1;
-        let ldx = nx - points[i].x;
-        let ldy = ny - points[i].y;
-        let lmag = (ldx * ldx + ldy * ldy).sqrt();
-        if lmag > max_lift_step {
-            let sc = max_lift_step / lmag;
-            nx = points[i].x + ldx * sc;
-            ny = points[i].y + ldy * sc;
-        }
-        let fdx = nx - points[i].x;
-        let fdy = ny - points[i].y;
-        if fdx * fdx + fdy * fdy > 1e-10 {
-            points[i].x = nx;
-            points[i].y = ny;
-            changed = true;
-        }
-    }
-    changed
 }
 
 pub(crate) fn corrected_dynamics(point: StrokePoint, sample: NotatorInputSample) -> StrokePoint {
@@ -1778,7 +1757,7 @@ mod tests {
                 }
             }
             let before_lift = pts.clone();
-            let _ = smooth_committed_points_against_anchor(&mut pts, &raw, smoothing);
+            let _ = smooth_window_at_zoom(&mut pts, &raw, smoothing, 1.0, true);
 
             let mut max_leg_dev = 0.0f32;
             let mut max_lift_pop = 0.0f32;

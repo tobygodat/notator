@@ -371,7 +371,7 @@ final class MetalInkCanvasUIView: UIView {
                     updateRulerVisibility(toolSettings.isRulerVisible)
                 }
                 syncBrushToCore()
-                if hoverState.isVisible {
+                if hoverState.isVisible || eraserContact != nil {
                     requestRedraw()
                 }
             }
@@ -566,6 +566,7 @@ final class MetalInkCanvasUIView: UIView {
     private var holdSnapWorkItem: DispatchWorkItem?
     private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
+    private var prediction = PencilPrediction()
     private var predictedScratch: [NotatorInputSample] = []
     private var estimatedScratch: [NotatorInputSample] = []
     private var lastReportedAutoFade: Bool = false
@@ -586,13 +587,16 @@ final class MetalInkCanvasUIView: UIView {
 
     // 120Hz hover state & graceful low-latency prediction tracking
     private var hoverState = PencilHoverState()
-    private var lastTouchSamplePagePt: CGPoint = .zero
-    private var prevTouchSamplePagePt: CGPoint = .zero
-    private var prev2TouchSamplePagePt: CGPoint = .zero
-    private var hasLastTouchSample: Bool = false
-    private var touchSampleCount: Int = 0
-    private var consecutiveEmptyPredictedFrames: Int = 0
+    private var eraserContact: CGPoint?
 
+    var cursorState: PencilHoverState {
+        guard toolSettings.activeTool == .eraser else { return hoverState }
+        if let eraserContact {
+            return PencilHoverState(eraserContact: eraserContact)
+        }
+        guard hoverState.isVisible, store?.canPreviewEraser(on: currentPage.id) == true else { return .init() }
+        return hoverState
+    }
     // Haptics (pre-prepared for frame-aligned tactile response)
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let softImpact = UIImpactFeedbackGenerator(style: .soft)
@@ -792,6 +796,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     func tearDownInputLoops() {
+        if eraserContact != nil, let touch = activeStylusTouch {
+            finishActiveStroke(cancelled: true, touch: touch, event: nil)
+        }
+        hoverState = .init()
         if store?.isBenchmarkRunning == true, store?.canvasView === self { store?.cancelBenchmark() }
         lastDisplayLinkTargetTimestamp = 0
         displayLinkProxy?.stop()
@@ -886,6 +894,7 @@ final class MetalInkCanvasUIView: UIView {
                     old.heightPoints != p.heightPoints
                 if old.paperSurface != p.paperSurface ||
                     old.template != p.template ||
+                    old.rightMarginPoints != p.rightMarginPoints ||
                     pdfChanged
                 {
                     if p.id == activePage.id {
@@ -929,12 +938,12 @@ final class MetalInkCanvasUIView: UIView {
 
     private func rebuildPageLayouts() {
         let list = pages.isEmpty ? [currentPage] : pages
-        let maxW = list.reduce(CGFloat(100)) { max($0, CGFloat($1.widthPoints)) }
+        let maxW = list.reduce(CGFloat(100)) { max($0, CGFloat($1.canvasWidthPoints)) }
         var layouts: [PageLayoutFrame] = []
         layouts.reserveCapacity(list.count)
         var cursorY: CGFloat = 0
         for (idx, p) in list.enumerated() {
-            let w = CGFloat(max(p.widthPoints, 100))
+            let w = CGFloat(max(p.canvasWidthPoints, 100))
             let h = CGFloat(max(p.heightPoints, 100))
             let x = (maxW - w) * 0.5
             layouts.append(
@@ -978,7 +987,7 @@ final class MetalInkCanvasUIView: UIView {
             docFrame: CGRect(
                 x: 0,
                 y: 0,
-                width: CGFloat(max(currentPage.widthPoints, 100)),
+                width: CGFloat(max(currentPage.canvasWidthPoints, 100)),
                 height: CGFloat(max(currentPage.heightPoints, 100))
             ),
             index: 0
@@ -1000,10 +1009,9 @@ final class MetalInkCanvasUIView: UIView {
 
     private func hitTestPageLayout(forDocPoint docPt: CGPoint) -> PageLayoutFrame? {
         guard !pageLayouts.isEmpty else { return nil }
-        for layout in pageLayouts {
-            if layout.docFrame.contains(docPt) {
-                return layout
-            }
+        let candidate = pageLayouts.firstPageEnding(atOrAfter: docPt.y)
+        if candidate < pageLayouts.endIndex, pageLayouts[candidate].docFrame.contains(docPt) {
+            return pageLayouts[candidate]
         }
         // Nearest page by clamped Euclidean distance when touching in the gap or margin
         var best = pageLayouts[0]
@@ -1030,24 +1038,8 @@ final class MetalInkCanvasUIView: UIView {
         guard pageLayouts.count > 1, bounds.height > 10 else { return }
 
         let centerDocY = camera.screenToPage(CGPoint(x: bounds.midX, y: bounds.midY)).y
-        var targetIndex = activePageIndexInStack
-        var bestDist = CGFloat.greatestFiniteMagnitude
-
-        for layout in pageLayouts {
-            let f = layout.docFrame
-            if centerDocY >= f.minY && centerDocY <= f.maxY {
-                targetIndex = layout.index
-                bestDist = 0
-                break
-            }
-            let dist = centerDocY < f.minY ? (f.minY - centerDocY) : (centerDocY - f.maxY)
-            if dist < bestDist {
-                bestDist = dist
-                targetIndex = layout.index
-            }
-        }
-
-        guard targetIndex != activePageIndexInStack, pageLayouts.indices.contains(targetIndex) else { return }
+        guard let targetIndex = pageLayouts.nearestPageIndex(toY: centerDocY),
+              targetIndex != activePageIndexInStack else { return }
         activePageIndexInStack = targetIndex
         currentPage = pageLayouts[targetIndex].page
         let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
@@ -1327,10 +1319,26 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    func revealRightMargin(addedWidth: CGFloat) {
+        guard bounds.width > 10, bounds.height > 10 else { return }
+        stopCameraPhysics()
+        let usable = usableViewportRect()
+        let zoom = min(camera.zoom, usable.width / (addedWidth + 80))
+        let offset = CGPoint(
+            x: usable.maxX - activePageLayout.docFrame.maxX * zoom,
+            y: usable.midY - (usable.midY - camera.offset.y) * zoom / camera.zoom
+        )
+        animateOrApplyCamera(
+            targetZoom: zoom,
+            targetOffset: clampedOffsetRange(for: zoom).clamp(offset),
+            animated: window != nil && !UIAccessibility.isReduceMotionEnabled
+        )
+    }
+
     func viewportCenterInActivePage() -> CGPoint {
         let usable = usableViewportRect()
         let localPt = screenToActivePage(CGPoint(x: usable.midX, y: usable.midY))
-        let maxW = max(CGFloat(currentPage.widthPoints) - 16, 16)
+        let maxW = max(CGFloat(currentPage.canvasWidthPoints) - 16, 16)
         let maxH = max(CGFloat(currentPage.heightPoints) - 16, 16)
         return CGPoint(
             x: min(max(localPt.x, 16), maxW),
@@ -1462,7 +1470,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private var maxAllowedZoom: CGFloat {
-        max(fitPageZoom * CanvasCamera.maxZoom, fitWidthZoom * 3.5)
+        let normal = max(fitPageZoom * CanvasCamera.maxZoom, fitWidthZoom * 3.5)
+        guard currentPage.rightMarginPoints > 0 else { return normal }
+        // A growing sheet should never force small handwriting to stay zoomed out.
+        return max(normal, bounds.width / CGFloat(max(currentPage.widthPoints, 100)) * 3.5)
     }
 
     func usableViewportRect(excludingWritingStrip: Bool) -> CGRect {
@@ -1481,6 +1492,9 @@ final class MetalInkCanvasUIView: UIView {
         writingStripBottomInset: CGFloat? = nil
     ) -> CGRect {
         let viewSize = size ?? bounds.size
+        if store?.isScratchPaper == true {
+            return CGRect(origin: .zero, size: viewSize).insetBy(dx: 10, dy: 10)
+        }
         let sa = safeArea ?? safeAreaInsets
         let edge = dockEdge ?? self.dockEdge
         let stripBottom = max(writingStripBottomInset ?? self.writingStripReservedBottomHeight, 0)
@@ -1515,7 +1529,7 @@ final class MetalInkCanvasUIView: UIView {
         for usable: CGRect,
         viewportWidth: CGFloat? = nil
     ) -> (fitPage: CGFloat, fitWidth: CGFloat) {
-        let pageW = CGFloat(max(currentPage.widthPoints, 100))
+        let pageW = CGFloat(max(currentPage.canvasWidthPoints, 100))
         let pageH = CGFloat(max(currentPage.heightPoints, 100))
         let fullW = max(viewportWidth ?? bounds.width, usable.width)
         let fitPage = min(usable.width / pageW, usable.height / pageH)
@@ -2244,13 +2258,15 @@ final class MetalInkCanvasUIView: UIView {
             deskColor: Color.rgbaFloat(hex: deskHex),
             bridge: bridge,
             dissolvingVertices: dissolvingGroups,
-            hoverState: hoverState,
+            hoverState: cursorState,
             straightedge: straightedge,
             isDarkAppearance: isDark,
             toolSettings: toolSettings,
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
+            isWriting: isStrokeActive,
             allowTilePrefetch: !isStrokeActive && !isCameraMoving,
+            pruneCache: store?.isScratchPaper != true,
             allowPDFDetailUpgrade: !isCameraMoving && !isStrokeActive,
             scrollDirectionHint: scrollDirectionHint,
             fastStampDirtyRect: fastStampRect,
@@ -2263,7 +2279,12 @@ final class MetalInkCanvasUIView: UIView {
             acquireDrawable: acquireDrawable,
             state: state
         )
-        if metrics.hasRemainingDirtyTiles {
+        if metrics.deferredForGPU {
+            pendingFastStampRect = fastStampRect
+            pendingFastStampPageId = fastStampPageId
+            if isBenchmarkActive { benchmarkDrawableMisses += 1 }
+        }
+        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles {
             needsRender = true
         }
         if writingStripTargetPageRect != nil {
@@ -2332,7 +2353,10 @@ final class MetalInkCanvasUIView: UIView {
 
         // Single finger tap wakes auto-faded floating chrome (or clears lasso) without stealing finger-draw dots
         singleFingerWakeTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
-        singleFingerWakeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        singleFingerWakeTap.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
         // A finger tap can also be an ink dot. Let the canvas finish that stroke.
         singleFingerWakeTap.cancelsTouchesInView = false
         singleFingerWakeTap.delaysTouchesEnded = false
@@ -2368,7 +2392,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func shouldAcceptDoubleTap() -> Bool {
-        guard !toolSettings.drawWithFinger,
+        guard !toolSettings.drawWithFinger, store?.spaceInsertionPageID == nil,
               activeStylusTouch == nil,
               rulerTouches.isEmpty,
               bridge.lassoSelectedCount() == 0
@@ -2718,13 +2742,7 @@ final class MetalInkCanvasUIView: UIView {
             panVelocitySamples.append(PanPositionSample(timestamp: now, position: .zero))
             resetPullToAddIndicator()
             softImpact.prepare()
-            if let twoFinger = twoFingerGeometry(from: recognizer) {
-                panTwoFingerStartDistance = twoFinger.distance
-                lastPinchCentroid = twoFinger.centroid
-                lastPinchTimestamp = CACurrentMediaTime()
-            } else {
-                panTwoFingerStartDistance = 0
-            }
+            panTwoFingerStartDistance = twoFingerGeometry(from: recognizer)?.distance ?? 0
             if !isPinching {
                 stopCameraPhysics()
                 rawCameraOffset = camera.offset
@@ -2734,11 +2752,9 @@ final class MetalInkCanvasUIView: UIView {
 
         case .changed:
             let touchCount = recognizer.numberOfTouches
-            if isPinching && (touchCount != 1 || toolSettings.drawWithFinger) {
-                // Unified 2-finger pinch owns centroid translation while pinching
-                if isPanFallbackPinching {
-                    isPanFallbackPinching = false
-                }
+            // A broad thumb can be rejected by pan but still count toward the pinch.
+            // Hand back to pan only once pinch also reports one remaining finger.
+            if isPinching && (lastPinchTouchCount != 1 || touchCount != 1 || toolSettings.drawWithFinger) {
                 recognizer.setTranslation(.zero, in: self)
                 resetPullToAddIndicator()
                 lastPanTouchCount = touchCount
@@ -2777,23 +2793,20 @@ final class MetalInkCanvasUIView: UIView {
             // (so UIKit's UIPinchGestureRecognizer failed on touch 1), seamlessly zoom from the 2 pan touches.
             if touchCount >= 2, let twoFinger = twoFingerGeometry(from: recognizer) {
                 let now = CACurrentMediaTime()
-                if isPanFallbackPinching {
-                    let scale = max(twoFinger.distance / max(panTwoFingerStartDistance, 1.0), 0.05)
-                    applyPinchUpdate(centroid: twoFinger.centroid, cumulativeScale: scale, now: now)
-                    recognizer.setTranslation(.zero, in: self)
-                    return
-                } else if panTwoFingerStartDistance >= 16.0 {
-                    let distDelta = abs(twoFinger.distance - panTwoFingerStartDistance)
-                    let ratioDelta = abs(twoFinger.distance / panTwoFingerStartDistance - 1.0)
-                    if distDelta >= 7.0 || ratioDelta >= 0.04 {
+                if panTwoFingerStartDistance < 16 {
+                    panTwoFingerStartDistance = twoFinger.distance
+                } else {
+                    let scale = max(twoFinger.distance / panTwoFingerStartDistance, 0.05)
+                    let distanceChange = abs(twoFinger.distance - panTwoFingerStartDistance)
+                    if !isPanFallbackPinching && (distanceChange >= 7 || abs(scale - 1) >= 0.04) {
                         isPanFallbackPinching = true
-                        panTwoFingerStartDistance = max(twoFinger.distance, 1.0)
                         beginPinchState(centroid: twoFinger.centroid, touchCount: touchCount)
+                    }
+                    if isPanFallbackPinching {
+                        applyPinchUpdate(centroid: twoFinger.centroid, cumulativeScale: scale, now: now)
                         recognizer.setTranslation(.zero, in: self)
                         return
                     }
-                } else {
-                    panTwoFingerStartDistance = twoFinger.distance
                 }
             }
 
@@ -2945,11 +2958,18 @@ final class MetalInkCanvasUIView: UIView {
 
         switch recognizer.state {
         case .began:
+            let takingOver = isPanFallbackPinching
             isPanFallbackPinching = false
             isPinching = true
             let centroid = twoFingerGeometry(from: recognizer)?.centroid ?? recognizer.location(in: self)
             beginPinchState(centroid: centroid, touchCount: recognizer.numberOfTouches)
-            recognizer.scale = 1.0
+            // UIKit can deliver a short pinch's entire change on recognition.
+            // Only rebase when the two-finger pan already applied that distance.
+            if takingOver {
+                recognizer.scale = 1
+            } else if recognizer.scale != 1 {
+                applyPinchUpdate(centroid: centroid, cumulativeScale: recognizer.scale, now: CACurrentMediaTime())
+            }
 
         case .changed:
             // Support direct 2+ finger pinches AND indirect trackpad pinches (`numberOfTouches == 0`).
@@ -3040,6 +3060,11 @@ final class MetalInkCanvasUIView: UIView {
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
         guard activeStylusTouch == nil, rulerTouches.isEmpty else { return }
+        if let store, store.spaceInsertionPageID != nil {
+            let point = screenToActivePage(recognizer.location(in: self))
+            store.insertSpace(at: point, on: currentPage.id)
+            return
+        }
         if didStartFingerStrokeForCurrentTap {
             didStartFingerStrokeForCurrentTap = false
             return
@@ -3060,6 +3085,7 @@ final class MetalInkCanvasUIView: UIView {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         switch recognizer.state {
         case .began, .changed:
+            guard eraserContact == nil else { return }
             let now = CACurrentMediaTime()
             let rawViewPt = recognizer.location(in: self)
             let rawZ = min(max(recognizer.zOffset, 0.0), 1.0)
@@ -3096,14 +3122,6 @@ final class MetalInkCanvasUIView: UIView {
                 hoverState.rollAngle = rawRoll
             }
 
-            // Multi-page-aware local page coordinate for accurate stroke-eraser hover highlights.
-            let docPt = camera.screenToPage(hoverState.viewPosition)
-            let hoveredLayout = hitTestPageLayout(forDocPoint: docPt) ?? activePageLayout
-            let pagePt = CGPoint(
-                x: docPt.x - hoveredLayout.docFrame.minX,
-                y: docPt.y - hoveredLayout.docFrame.minY
-            )
-            hoverState.pagePosition = pagePt
             lastHoverMoveTime = now
 
             // Pre-warm ProMotion 120Hz before touch-down as Apple Pencil descends within ~5mm of glass!
@@ -3111,23 +3129,10 @@ final class MetalInkCanvasUIView: UIView {
                 keepWarmUntil = max(keepWarmUntil, now + 0.35)
             }
 
-            if toolSettings.activeTool == .eraser && toolSettings.eraserMode == .stroke &&
-                hoveredLayout.page.id == currentPage.id
-            {
-                var hitCount = 0
-                let radiusPt = max(toolSettings.activeStrokeWidthPoints * 0.65, 10.0)
-                bridge.withHoverHitVertices(x: Float(pagePt.x), y: Float(pagePt.y), radiusPt: radiusPt) { buf in
-                    hitCount = buf.count
-                }
-                hoverState.hasHoveredEraseTarget = hitCount > 0
-            } else {
-                hoverState.hasHoveredEraseTarget = false
-            }
             requestRedraw()
 
         case .ended, .cancelled, .failed:
             hoverState.isVisible = false
-            hoverState.hasHoveredEraseTarget = false
             requestRedraw()
 
         default:
@@ -3364,6 +3369,9 @@ final class MetalInkCanvasUIView: UIView {
             stopCameraPhysics()
         }
 
+        // Wait for a completed tap. Panning or lifting a palm must never move ink.
+        if store?.spaceInsertionPageID != nil { return }
+
         // 1. Direct finger touches on the visible straightedge take priority for ruler drag/rotate
         //    (independently of Apple Pencil so left hand can position ruler while Pencil draws along it).
         if straightedge.isVisible {
@@ -3420,7 +3428,7 @@ final class MetalInkCanvasUIView: UIView {
                         pinchGesture.isEnabled = false
                         pinchGesture.isEnabled = true
                     }
-                    store?.commitActivePageOpenIfNeeded()
+                    guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
                     let pagePt = screenToActivePage(viewPt)
                     beginLassoDrag(mode: hitMode, touch: lassoTouch, pagePt: pagePt)
                     return
@@ -3482,10 +3490,9 @@ final class MetalInkCanvasUIView: UIView {
             let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
             fitPageZoom = metrics.fitPage
             fitWidthZoom = metrics.fitWidth
-            store?.syncActivePageFromScroll(index: hitLayout.index)
-        } else {
-            store?.commitActivePageOpenIfNeeded()
+            store?.updateVisiblePageIndexDuringScroll(index: hitLayout.index)
         }
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
 
         // Clear any lingering lasso selection if starting a new lasso loop outside the selection
         if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {
@@ -3519,33 +3526,29 @@ final class MetalInkCanvasUIView: UIView {
 
         lastStylusViewPoint = viewPt
         lastStylusMoveTime = activeStrokeStartTime
-        let initPagePt = screenToActivePage(
-            activeRulerSnapEdge != .none
-                ? straightedge.project(viewPoint: viewPt, onto: activeRulerSnapEdge)
-                : viewPt
-        )
-        lastTouchSamplePagePt = initPagePt
-        prevTouchSamplePagePt = initPagePt
-        prev2TouchSamplePagePt = initPagePt
-        hasLastTouchSample = true
-        touchSampleCount = 1
-        consecutiveEmptyPredictedFrames = 0
-
         setStrokeActive(true)
         syncBrushToCore()
 
         let coalescedBegan = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedBegan?.last ?? touch).preciseLocation(in: self)
+        }
         let res: NotatorStrokeUpdateResult
         if let coalesced = coalescedBegan, coalesced.count > 1 {
-            _ = bridge.strokeBegin(makeInputSample(from: coalesced[0], isPredicted: false))
+            let s0 = makeInputSample(from: coalesced[0], isPredicted: false)
+            prediction.begin(s0)
+            _ = bridge.strokeBegin(s0, zoom: camera.zoom)
             coalescedScratch.removeAll(keepingCapacity: true)
             for idx in 1..<coalesced.count {
-                coalescedScratch.append(makeInputSample(from: coalesced[idx], isPredicted: false))
+                let s = makeInputSample(from: coalesced[idx], isPredicted: false)
+                prediction.record(s)
+                coalescedScratch.append(s)
             }
             res = bridge.strokeAppend(coalescedScratch)
         } else {
             let sample = makeInputSample(from: touch, isPredicted: false)
-            res = bridge.strokeBegin(sample)
+            prediction.begin(sample)
+            res = bridge.strokeBegin(sample, zoom: camera.zoom)
         }
         if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
             if touch.type == .pencil {
@@ -3596,6 +3599,9 @@ final class MetalInkCanvasUIView: UIView {
         // Capture full 240Hz coalesced samples (reusing pre-allocated scratch buffer -> 0 heap allocs)
         coalescedScratch.removeAll(keepingCapacity: true)
         let coalescedMoved = event?.coalescedTouches(for: touch)
+        if toolSettings.activeTool == .eraser {
+            eraserContact = (coalescedMoved?.last ?? touch).preciseLocation(in: self)
+        }
         if let coalesced = coalescedMoved, !coalesced.isEmpty {
             for cTouch in coalesced {
                 coalescedScratch.append(makeInputSample(from: cTouch, isPredicted: false))
@@ -3604,13 +3610,6 @@ final class MetalInkCanvasUIView: UIView {
             coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
         let res = bridge.strokeAppend(coalescedScratch)
-        if let lastSample = coalescedScratch.last {
-            prev2TouchSamplePagePt = prevTouchSamplePagePt
-            prevTouchSamplePagePt = hasLastTouchSample ? lastTouchSamplePagePt : CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
-            lastTouchSamplePagePt = CGPoint(x: CGFloat(lastSample.x), y: CGFloat(lastSample.y))
-            hasLastTouchSample = true
-            touchSampleCount += 1
-        }
 
         if let latencyRecorder = pencilLatencyRecorder, !isBenchmarkActive {
             if touch.type == .pencil {
@@ -3625,51 +3624,22 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
 
-        // Low-latency ephemeral predicted touches ("Reduce Latency"):
-        // Uses UIKit predicted touches when enabled, plus a calm 1-frame velocity-damped bridge
-        // ONLY on steady straight/gentle runs (`dot > 0.90`) so sharp corners (`w`/`v`/`z`) never overshoot.
         predictedScratch.removeAll(keepingCapacity: true)
         if toolSettings.reduceLatency {
-            if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
-                consecutiveEmptyPredictedFrames = 0
+            if let predicted = event?.predictedTouches(for: touch) {
                 for pTouch in predicted {
+                    guard pTouch.timestamp - touch.timestamp <= 1.0 / 60.0,
+                          predictedScratch.count < 8 else { break }
                     predictedScratch.append(makeInputSample(from: pTouch, isPredicted: true))
                 }
-                _ = bridge.strokeSetPredicted(predictedScratch)
-            } else if consecutiveEmptyPredictedFrames == 0,
-                      touchSampleCount >= 3,
-                      let tail = coalescedScratch.last
-            {
-                consecutiveEmptyPredictedFrames = 1
-                let dx = lastTouchSamplePagePt.x - prevTouchSamplePagePt.x
-                let dy = lastTouchSamplePagePt.y - prevTouchSamplePagePt.y
-                let step = hypot(dx, dy)
-                let pdx = prevTouchSamplePagePt.x - prev2TouchSamplePagePt.x
-                let pdy = prevTouchSamplePagePt.y - prev2TouchSamplePagePt.y
-                let prevStep = hypot(pdx, pdy)
-                let aligned = (step > 2.2 && prevStep > 1.0) &&
-                    ((dx * pdx + dy * pdy) / (step * prevStep) > 0.90)
-                if aligned {
-                    let reach = min(step * 0.25, 2.2)
-                    let scale = reach / step
-                    var synth = tail
-                    synth.x += Float(dx * scale)
-                    synth.y += Float(dy * scale)
-                    synth.timestamp += (1.0 / 240.0)
-                    synth.estimation_id = 0
-                    synth.is_predicted = 1
-                    predictedScratch.append(synth)
-                    _ = bridge.strokeSetPredicted(predictedScratch)
-                } else {
-                    _ = bridge.strokeSetPredicted([])
-                }
-            } else {
-                consecutiveEmptyPredictedFrames += 1
-                _ = bridge.strokeSetPredicted([])
             }
-        } else {
-            _ = bridge.strokeSetPredicted([])
+            if let fallback = prediction.bridgeGap(
+                after: coalescedScratch, zoom: camera.zoom, hasPrediction: !predictedScratch.isEmpty
+            ) {
+                predictedScratch.append(fallback)
+            }
         }
+        _ = bridge.strokeSetPredicted(predictedScratch)
 
         // Track movement in screen points for zoom-independent 350ms Hold-to-Snap stationary detector
         let dist = hypot(viewPt.x - lastStylusViewPoint.x, viewPt.y - lastStylusViewPoint.y)
@@ -3772,7 +3742,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
-        defer { recoverOutOfBoundsIfIdle() }
+        defer {
+            store?.finishTemporaryEraserStroke()
+            recoverOutOfBoundsIfIdle()
+        }
         cancelHoldToSnapTimer()
         let now = CACurrentMediaTime()
         if touch.type == .pencil {
@@ -3781,6 +3754,7 @@ final class MetalInkCanvasUIView: UIView {
         // Keep ProMotion display link warm for 450ms between letters/words (0% GPU while `!needsRender`).
         keepWarmUntil = now + 0.45
         activeStylusTouch = nil
+        eraserContact = nil
         lastReportedAutoFade = false
 
         if lassoDragMode != .none {
@@ -4020,14 +3994,17 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // Never allow touch gesture recognizers to intercept Apple Pencil touches
+        // Only an explicit one-shot command may consume a Pencil tap.
         if touch.type == .pencil {
-            return gestureRecognizer is UIHoverGestureRecognizer
+            return gestureRecognizer is UIHoverGestureRecognizer ||
+                (gestureRecognizer === singleFingerWakeTap && store?.spaceInsertionPageID != nil)
         }
 
-        // Never allow finger gestures while an Apple Pencil stroke is actively drawing
-        if activeStylusTouch != nil {
-            return false
+        // UIKit asks before touchesBegan gets to cancel a provisional finger stroke.
+        if let active = activeStylusTouch {
+            guard active.type == .direct, touch.type == .direct, touch !== active,
+                  lassoDragMode == .none,
+                  gestureRecognizer === pinchGesture || gestureRecognizer === panGesture else { return false }
         }
 
         if gestureRecognizer === singleFingerDoubleTap && !shouldAcceptDoubleTap() {
@@ -4058,7 +4035,8 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
             }
 
             // When "Draw with Finger" is ON, don't let single-finger wake tap interfere with drawing dots
-            if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger {
+            if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger &&
+                store?.spaceInsertionPageID == nil {
                 return false
             }
 
@@ -4110,7 +4088,8 @@ extension MetalInkCanvasUIView: UIPencilInteractionDelegate {
     }
 
     func performPencilAction(_ action: UIPencilPreferredAction, location: CGPoint?) {
-        guard let store, !store.isBenchmarkRunning, activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
+        guard let store, !store.isBenchmarkRunning, !store.isUsingTemporaryEraser,
+              activeStylusTouch == nil, !store.isWritingStripStrokeActive else { return }
         let hoverAnchor = hoverState.isVisible
             ? hoverState.viewPosition
             : (store.writingStripHoverLocation(in: self) ?? CGPoint(x: bounds.midX, y: bounds.midY))

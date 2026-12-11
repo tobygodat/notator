@@ -2,6 +2,7 @@ import CNotatorCore
 import CoreGraphics
 import Foundation
 import Metal
+import QuartzCore
 import XCTest
 @testable import NotatorApp
 
@@ -19,6 +20,52 @@ final class PDFRendererRegressionTests: XCTestCase {
                 max(abs(Int(g) - Int(other.g)), abs(Int(b) - Int(other.b)))
             )
         }
+    }
+
+    func testLongPageStackFindsVisibleRowsAndKeepsGapTiesOnPreviousPage() throws {
+        let fixture = try makeFixture(device: requireMetalDevice())
+        defer { fixture.cleanup() }
+        let layouts = (0..<2000).map { index in
+            PageLayoutFrame(page: fixture.page0, docFrame: CGRect(
+                x: 0, y: index * 816, width: 612, height: 792
+            ), index: index)
+        }
+        XCTAssertEqual(layouts.nearestPageIndex(toY: -120), 0)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 792), 0)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 804), 0)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 805), 1)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 816 * 1700 + 100), 1700)
+        XCTAssertEqual(layouts.nearestPageIndex(toY: 816 * 3000), 1999)
+        XCTAssertEqual(layouts.firstPageEnding(atOrAfter: 816 * 3000), layouts.endIndex)
+    }
+
+    func testBusyGPUDefersCanvasWithoutConsumingTheNextDrawable() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        let event = try XCTUnwrap(device.makeSharedEvent())
+        let blocker = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
+        let frame = makeFrameState(page: fixture.page0, bridge: fixture.bridge)
+        let layer = CAMetalLayer()
+        var acquisitions = 0
+        blocker.encodeWaitForEvent(event, value: 1)
+        blocker.commit()
+        defer { event.signaledValue = 1 }
+        // Safety release if a regression reintroduces a blocking main-thread wait.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { event.signaledValue = 1 }
+        for id in 0..<3 {
+            let result = renderer.render(into: layer, acquireDrawable: {
+                acquisitions += 1
+                return nil
+            }, state: frame)
+            XCTAssertEqual(result.deferredForGPU, id == 2)
+        }
+        XCTAssertEqual(acquisitions, 2)
+        event.signaledValue = 1
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        let recovered = renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertFalse(recovered.deferredForGPU)
     }
 
     // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
@@ -72,6 +119,13 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         XCTAssertEqual(penMetrics.dirtyTileCount, 1)
         XCTAssertEqual(fixture.renderer.tileCache.tileCount, 1)
+        XCTAssertGreaterThan(penMetrics.annotationQueries, 1)
+        let repeated = fixture.renderer.renderOffscreen(
+            into: targetTex,
+            state: makeFrameState(page: fixture.page0, bridge: fixture.bridge, toolSettings: penSettings)
+        )
+        XCTAssertEqual(repeated.annotationQueries, 0)
+        XCTAssertEqual(repeated.dirtyTileCount, 0)
 
         // 4. Warm overlapping Yellow Highlighters -> 0 PDF rasterizations, non-compounding + black text preserved.
         var hlSettings = ToolSettings()
@@ -510,6 +564,128 @@ final class PDFRendererRegressionTests: XCTestCase {
         return try XCTUnwrap(ready(), "PDF worker did not finish before the deadline")
     }
 
+    func testExtraMarginKeepsPDFAndInkAtTheirPageCoordinates() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        let bridge = fixture.bridge
+        XCTAssertTrue(bridge.extendRightMargin(pageId: fixture.page0.id, to: 288))
+        let page = try XCTUnwrap(bridge.pageInfo(id: fixture.page0.id))
+        var settings = ToolSettings()
+        settings.penTip = .fineliner
+        settings.activeStrokeWidthMM = 2
+        bridge.setBrush(settings.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(bridge: bridge, points: [(710, 125), (760, 125), (820, 125)], tStart: 1)
+        let target = makeOffscreenTexture(device: device, width: 900, height: 792)
+        let frame = makeFrameState(page: page, viewSize: CGSize(width: 900, height: 792), bridge: bridge)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: page, priority: 0) === base)
+        XCTAssertLessThan(readPixel(target, x: 92, y: 125).r, 10)
+        XCTAssertGreaterThan(readPixel(target, x: 280, y: 125).r, 245)
+        XCTAssertGreaterThan(readPixel(target, x: 690, y: 125).r, 245)
+        XCTAssertLessThan(readPixel(target, x: 750, y: 125).r, 130)
+    }
+
+    func testCappedPDFDetailSettlesUntilPanLeavesItsCoverage() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        let visible = CGRect(x: 135.25, y: 268, width: 341.5, height: 256)
+        func detail(_ rect: CGRect, upgrade: Bool = true) -> PDFDetailTexture? {
+            cache.detailTexture(for: fixture.page0, visibleLocalRect: rect, requiredPixelsPerPoint: 8,
+                                basePixelsPerPoint: base.pixelsPerPoint, allowRequest: upgrade)
+        }
+
+        XCTAssertNil(detail(visible, upgrade: false))
+        XCTAssertEqual(cache.detailSubmissions, 0)
+        for _ in 0..<3 { XCTAssertNil(detail(visible)) }
+        XCTAssertEqual(cache.detailSubmissions, 1)
+        let first = try await waitForTexture { detail(visible, upgrade: false) }
+        XCTAssertGreaterThan(first.pixelsPerPoint, base.pixelsPerPoint)
+        XCTAssertLessThan(first.pixelsPerPoint, 8 * 0.85)
+        for _ in 0..<3 { XCTAssertTrue(detail(visible) === first) }
+        XCTAssertEqual(cache.detailSubmissions, 1)
+        XCTAssertEqual(installs, 1)
+
+        let moved = visible.offsetBy(dx: 0, dy: 150)
+        _ = detail(moved)
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        let second = try await waitForTexture {
+            detail(moved, upgrade: false).flatMap { $0.pageRect.contains(moved) ? $0 : nil }
+        }
+        XCTAssertTrue(detail(moved) === second)
+        XCTAssertEqual(installs, 2)
+        XCTAssertEqual(cache.detailSubmissions, 2)
+
+        var replacement = fixture.page0
+        replacement.pdfPageIndex = 2
+        XCTAssertNil(cache.detailTexture(for: replacement, visibleLocalRect: moved, requiredPixelsPerPoint: 8,
+                                         basePixelsPerPoint: base.pixelsPerPoint, allowRequest: false))
+    }
+
+    func testPDFDetailSettlesAcrossTwoVisiblePagesWithinBudget() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let top = fixture.page0
+        let bottom = PageSummary(id: "next", notebookId: fixture.notebookId, pageIndex: 1,
+                                 pdfAssetId: fixture.imported.assetId, pdfPageIndex: 2)
+        cache.prunePages(keeping: [top.id, bottom.id])
+        cache.updateVisiblePages([top.id, bottom.id])
+        let first = try await waitForTexture { cache.baseTexture(for: top, priority: 0) }
+        let second = try await waitForTexture { cache.baseTexture(for: bottom, priority: 0) }
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        // Center the 24 pt gap so each page shows exactly 612 × 228 page points.
+        var frame = makeFrameState(page: top, camera: CanvasCamera(offset: CGPoint(x: 22.4, y: -902.4), zoom: 1.6),
+                                   viewSize: CGSize(width: 1024, height: 768), bridge: fixture.bridge)
+        frame.pageLayouts = [
+            PageLayoutFrame(page: top, docFrame: CGRect(x: 0, y: 0, width: 612, height: 792), index: 0),
+            PageLayoutFrame(page: bottom, docFrame: CGRect(x: 0, y: 816, width: 612, height: 792), index: 1)
+        ]
+        frame.contentScale = 2
+        let target = makeOffscreenTexture(device: device, width: 2048, height: 1536)
+        for _ in 0..<2 { fixture.renderer.renderOffscreen(into: target, state: frame) }
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        _ = try await waitForTexture { installs >= 2 ? true : nil }
+        for _ in 0..<3 { fixture.renderer.renderOffscreen(into: target, state: frame) }
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        XCTAssertEqual(installs, 2)
+        XCTAssertLessThanOrEqual(cache.currentMemoryBytes - first.byteCost - second.byteCost, PDFTextureCache.maxDetailMemoryBytes)
+
+        // A memory warning clears cache membership without changing the renderer's viewport.
+        cache.evictAll()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        _ = try await waitForTexture { cache.detailCompletions == 4 ? true : nil }
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(cache.detailSubmissions, 4)
+        XCTAssertEqual(installs, 6, "Two base pages and both details should recover")
+    }
+
+    func testPDFDetailCompletionAfterLeavingViewportIsIgnored() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        let rect = CGRect(x: 100, y: 100, width: 100, height: 100)
+        _ = cache.detailTexture(for: fixture.page0, visibleLocalRect: rect, requiredPixelsPerPoint: 4,
+                                basePixelsPerPoint: base.pixelsPerPoint, allowRequest: true)
+        cache.updateVisiblePages([])
+        cache.updateVisiblePages([fixture.page0.id])
+        _ = try await waitForTexture { cache.detailCompletions == 1 ? true : nil }
+        XCTAssertEqual(installs, 0)
+        XCTAssertEqual(cache.currentMemoryBytes, base.byteCost)
+    }
+
     func testAnnotatedPDFReusesNativeDetailOnRepeatedPinchFrame() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
@@ -676,6 +852,109 @@ final class PDFRendererRegressionTests: XCTestCase {
         let target = makeOffscreenTexture(device: device, width: 2048, height: 2732)
         _ = fixture.renderer.renderOffscreen(into: target, state: frame)
         XCTAssertEqual(fixture.renderer.renderOffscreen(into: target, state: frame).dirtyTileCount, 0)
+    }
+
+    func testMagnifiedRulesKeepTheirBaselineWithoutBecomingWideBands() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.pdfAssetId = nil
+        page.pdfPageIndex = nil
+        page.template = .ruledStandard
+        let size = CGSize(width: 180, height: 120)
+        let target = makeOffscreenTexture(device: device, width: 360, height: 240)
+        var frame = makeFrameState(
+            page: page, camera: CanvasCamera(offset: CGPoint(x: 0, y: -196), zoom: 4),
+            viewSize: size, bridge: fixture.bridge
+        )
+        frame.contentScale = 2
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        // The first line sits at 64 page points, or y=120 pixels.
+        let paper = readPixel(target, x: 180, y: 105)
+        XCTAssertGreaterThan(readPixel(target, x: 180, y: 120).maxChannelDelta(from: paper), 12)
+        XCTAssertLessThan(readPixel(target, x: 180, y: 123).maxChannelDelta(from: paper), 8)
+    }
+
+    func testFinePrecisionCursorNeverInflatesToAWholeStrokeEraser() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        paper.template = .blank
+        var eraser = ToolSettings()
+        eraser.activeTool = .eraser
+        eraser.eraserMode = .precision
+        eraser.activeStrokeWidthMM = 0.2
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: fixture.bridge, toolSettings: eraser)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let paperPixel = readPixel(target, x: 300, y: 124)
+        let near = readPixel(target, x: 302, y: 124)
+        let far = readPixel(target, x: 308, y: 124)
+        frame.hoverState = PencilHoverState(eraserContact: CGPoint(x: 300.5, y: 124.5))
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertGreaterThan(readPixel(target, x: 300, y: 124).maxChannelDelta(from: paperPixel), 50)
+        XCTAssertLessThan(readPixel(target, x: 302, y: 124).maxChannelDelta(from: near), 16)
+        XCTAssertEqual(readPixel(target, x: 308, y: 124), far)
+    }
+
+    func testStrokeEraserHoverHighlightsOnlyInkThatContactWouldErase() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        let bridge = fixture.bridge
+        var pen = ToolSettings()
+        pen.penTip = .fineliner
+        pen.activeStrokeWidthMM = 0.8
+        bridge.setBrush(pen.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(bridge: bridge, points: [(240, 125), (320, 125), (400, 125)], tStart: 1)
+
+        var eraser = ToolSettings()
+        eraser.activeTool = .eraser
+        eraser.activeStrokeWidthMM = 2
+        bridge.setBrush(eraser.toCBrushConfig(for: .purePaper))
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: paper, bridge: bridge, toolSettings: eraser)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let unmarked = readPixel(target, x: 350, y: 125)
+        XCTAssertLessThan(unmarked.r, 180)
+
+        for y in [133, 128] {
+            let point = CGPoint(x: 300, y: y)
+            frame.hoverState.isVisible = true
+            frame.hoverState.viewPosition = point
+            fixture.renderer.renderOffscreen(into: target, state: frame)
+            // Sample well away from the cursor to isolate the whole-stroke highlight.
+            let highlighted = readPixel(target, x: 350, y: 125).maxChannelDelta(from: unmarked) > 8
+            let contact = bridge.strokeBegin(makeSample(x: 300, y: Float(y), t: 2))
+            let erased = contact.committed_changed != 0
+            _ = bridge.strokeCancel()
+            XCTAssertEqual(erased, y == 128)
+            XCTAssertEqual(highlighted, erased, "Eraser at y=\(y)")
+        }
+
+        // An overlapping contact must not highlight a stroke. A 2 mm eraser has a 4 pt
+        // minimum radius, which should occupy 12 screen points here.
+        frame.camera = CanvasCamera(offset: CGPoint(x: -600, y: -250), zoom: 3)
+        frame.hoverState = .init()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        let plainLine = readPixel(target, x: 450, y: 125)
+        let plainPaper = readPixel(target, x: 300, y: 137)
+        frame.hoverState = PencilHoverState(eraserContact: CGPoint(x: 300, y: 125))
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(readPixel(target, x: 450, y: 125), plainLine)
+        XCTAssertGreaterThan(readPixel(target, x: 300, y: 137).maxChannelDelta(from: plainPaper), 40)
+        XCTAssertEqual(readPixel(target, x: 300, y: 144), plainPaper)
+
+        frame.hoverState = .init()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(readPixel(target, x: 300, y: 137), plainPaper)
     }
 
     func testShortPencilLiftUploadsOnlyNewInkInWarmPaperTile() throws {

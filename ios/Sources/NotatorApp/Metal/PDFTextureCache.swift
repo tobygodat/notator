@@ -408,7 +408,9 @@ final class PDFTextureCache {
 
     private var detailTextures: [String: PDFDetailTexture] = [:]
     private var detailBytes: Int = 0
-    private var inFlightDetailSpecs: [String: (requestId: UInt64, rect: CGRect, pixelsPerPoint: CGFloat)] = [:]
+    private(set) var detailSubmissions = 0
+    private(set) var detailCompletions = 0
+    private var inFlightDetail: [String: PDFRenderJob] = [:]
 
     private var memoryWarningToken: PDFCacheNotificationToken?
 
@@ -566,23 +568,6 @@ final class PDFTextureCache {
             return existingValid
         }
 
-        let coversVisible: (CGRect, CGFloat) -> Bool = { rect, pxPerPt in
-            let insetVis = clippedVisible.insetBy(dx: 0.5, dy: 0.5)
-            let rectOK = rect.contains(insetVis.isNull ? clippedVisible : insetVis)
-            let scaleOK = pxPerPt >= clampedReqPxPerPt * 0.85 && pxPerPt <= clampedReqPxPerPt * 1.40
-            return rectOK && scaleOK
-        }
-
-        if let existingValid, coversVisible(existingValid.pageRect, existingValid.pixelsPerPoint) {
-            return existingValid
-        }
-
-        if let inFlight = inFlightDetailSpecs[page.id],
-           coversVisible(inFlight.rect, inFlight.pixelsPerPoint)
-        {
-            return existingValid
-        }
-
         // Pad visible rect by 18% on each side so tiny reading pans reuse the same detail texture.
         let padX = min(clippedVisible.width * 0.18, 96.0)
         let padY = min(clippedVisible.height * 0.18, 96.0)
@@ -591,12 +576,28 @@ final class PDFTextureCache {
             return existingValid
         }
 
+        // Reserve space for every visible PDF so one completed job cannot continually evict its neighbor.
+        let byteBudget = Self.maxDetailMemoryBytes / max(1, visiblePageIds.count)
         let (pw, ph, actualPxPerPt) = Self.detailPixelDimensions(
             for: targetRect.size,
-            desiredPixelsPerPoint: clampedReqPxPerPt
+            desiredPixelsPerPoint: clampedReqPxPerPt,
+            pixelBudget: byteBudget / 4
         )
         // Only worth rendering if it meaningfully improves on Tier 1 base density.
-        guard actualPxPerPt > basePixelsPerPoint * 1.12 else {
+        guard actualPxPerPt > basePixelsPerPoint * 1.12, pw * ph * 4 <= byteBudget else {
+            return existingValid
+        }
+
+        // Compare with attainable density, including the viewport padding and texture caps.
+        func coversVisible(_ rect: CGRect, _ density: CGFloat, _ bytes: Int) -> Bool {
+            bytes <= byteBudget && rect.contains(clippedVisible.insetBy(dx: 0.5, dy: 0.5)) &&
+                density >= actualPxPerPt * 0.85 && density <= actualPxPerPt * 1.40
+        }
+        if let existingValid, coversVisible(existingValid.pageRect, existingValid.pixelsPerPoint, existingValid.byteCost) {
+            return existingValid
+        }
+        if let job = inFlightDetail[page.id], job.assetId == assetId, job.pdfPageIndex == pdfIdx,
+           coversVisible(job.rectInPage, CGFloat(job.pixelWidth) / job.rectInPage.width, job.pixelWidth * job.pixelHeight * 4) {
             return existingValid
         }
 
@@ -619,15 +620,17 @@ final class PDFTextureCache {
             mipmapped: false,
             isDetail: true
         )
-        inFlightDetailSpecs[page.id] = (requestId: requestId, rect: targetRect, pixelsPerPoint: actualPxPerPt)
+        inFlightDetail[page.id] = job
+        detailSubmissions &+= 1
         worker.enqueue(job)
         return existingValid
     }
 
     func invalidatePage(_ pageId: String) {
         worker.cancelPending(forPageId: pageId)
+        unavailableBaseSources.removeValue(forKey: pageId)
         inFlightBase.removeValue(forKey: pageId)
-        inFlightDetailSpecs.removeValue(forKey: pageId)
+        inFlightDetail.removeValue(forKey: pageId)
         if let removed = baseTextures.removeValue(forKey: pageId) {
             baseBytes = max(0, baseBytes - removed.byteCost)
         }
@@ -642,7 +645,7 @@ final class PDFTextureCache {
         unavailableBaseSources = unavailableBaseSources.filter { keepPageIds.contains($0.key) }
         worker.cancelPending(keepingPageIds: keepPageIds)
         inFlightBase = inFlightBase.filter { keepPageIds.contains($0.key) }
-        inFlightDetailSpecs = inFlightDetailSpecs.filter { keepPageIds.contains($0.key) }
+        inFlightDetail = inFlightDetail.filter { keepPageIds.contains($0.key) }
 
         let dropBase = baseTextures.keys.filter { !keepPageIds.contains($0) }
         for key in dropBase {
@@ -660,6 +663,7 @@ final class PDFTextureCache {
 
     /// Updates currently visible PDF pages and drops offscreen Tier 2 detail textures immediately.
     func updateVisiblePages(_ newVisiblePageIds: Set<String>) {
+        guard visiblePageIds != newVisiblePageIds else { return }
         visiblePageIds = newVisiblePageIds
         let dropDetail = detailTextures.keys.filter { !newVisiblePageIds.contains($0) }
         for key in dropDetail {
@@ -667,7 +671,7 @@ final class PDFTextureCache {
                 detailBytes = max(0, detailBytes - removed.byteCost)
             }
         }
-        inFlightDetailSpecs = inFlightDetailSpecs.filter { newVisiblePageIds.contains($0.key) }
+        inFlightDetail = inFlightDetail.filter { newVisiblePageIds.contains($0.key) }
     }
 
     func evictAll() {
@@ -676,7 +680,7 @@ final class PDFTextureCache {
         visiblePageIds.removeAll(keepingCapacity: false)
         inFlightBase.removeAll(keepingCapacity: false)
         unavailableBaseSources.removeAll(keepingCapacity: false)
-        inFlightDetailSpecs.removeAll(keepingCapacity: false)
+        inFlightDetail.removeAll(keepingCapacity: false)
         baseTextures.removeAll(keepingCapacity: false)
         detailTextures.removeAll(keepingCapacity: false)
         baseBytes = 0
@@ -688,8 +692,8 @@ final class PDFTextureCache {
     private func handleFailedJob(_ job: PDFRenderJob) {
         guard job.generation == generation else { return }
         if job.isDetail {
-            if inFlightDetailSpecs[job.pageId]?.requestId == job.requestId {
-                inFlightDetailSpecs.removeValue(forKey: job.pageId)
+            if inFlightDetail[job.pageId]?.requestId == job.requestId {
+                inFlightDetail.removeValue(forKey: job.pageId)
             }
         } else {
             if inFlightBase[job.pageId]?.requestId == job.requestId {
@@ -709,9 +713,9 @@ final class PDFTextureCache {
         let isVisible = visiblePageIds.isEmpty || visiblePageIds.contains(job.pageId)
 
         if job.isDetail {
-            if inFlightDetailSpecs[job.pageId]?.requestId == job.requestId {
-                inFlightDetailSpecs.removeValue(forKey: job.pageId)
-            }
+            detailCompletions &+= 1
+            guard inFlightDetail[job.pageId]?.requestId == job.requestId else { return }
+            inFlightDetail.removeValue(forKey: job.pageId)
             guard isVisible else { return }
             if let old = detailTextures.removeValue(forKey: job.pageId) {
                 detailBytes = max(0, detailBytes - old.byteCost)
@@ -732,9 +736,8 @@ final class PDFTextureCache {
             onTextureInstalled?()
             onTextureReady?()
         } else {
-            if inFlightBase[job.pageId]?.requestId == job.requestId {
-                inFlightBase.removeValue(forKey: job.pageId)
-            }
+            guard inFlightBase[job.pageId]?.requestId == job.requestId else { return }
+            inFlightBase.removeValue(forKey: job.pageId)
             guard keptPageIds.isEmpty || keptPageIds.contains(job.pageId) else { return }
             if let old = baseTextures.removeValue(forKey: job.pageId) {
                 baseBytes = max(0, baseBytes - old.byteCost)
@@ -817,16 +820,17 @@ final class PDFTextureCache {
 
     static func detailPixelDimensions(
         for rectSize: CGSize,
-        desiredPixelsPerPoint: CGFloat
+        desiredPixelsPerPoint: CGFloat,
+        pixelBudget: Int
     ) -> (width: Int, height: Int, actualPixelsPerPoint: CGFloat) {
         let w = max(rectSize.width, 1.0)
         let h = max(rectSize.height, 1.0)
         let longEdge = max(w, h)
         let maxScaleByEdge = maxDetailLongEdge / longEdge
-        let maxScaleByArea = CGFloat(sqrt(maxDetailPixels / Double(w * h)))
+        let maxScaleByArea = CGFloat(sqrt(min(maxDetailPixels, Double(pixelBudget)) / Double(w * h)))
         let scale = min(desiredPixelsPerPoint, min(maxScaleByEdge, maxScaleByArea))
-        let pw = max(64, Int(round(w * scale)))
-        let ph = max(64, Int(round(h * scale)))
+        let pw = max(64, Int(w * scale))
+        let ph = max(64, Int(h * scale))
         let actual = CGFloat(pw) / w
         return (pw, ph, actual)
     }

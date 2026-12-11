@@ -1,0 +1,246 @@
+import CNotatorCore
+import SwiftUI
+import UIKit
+import XCTest
+@testable import NotatorApp
+
+@MainActor
+final class EditingTests: XCTestCase {
+    private func withPage(_ run: (NotatorStore, MetalInkCanvasUIView, UserDefaults, URL) throws -> Void) throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("notes.sqlite")
+        let bridge = NotatorBridge(databaseURL: url)
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        let canvas = MetalInkCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+        store.attachCanvasView(canvas)
+        canvas.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        canvas.setNeedsLayout()
+        canvas.layoutIfNeeded()
+        defer { canvas.tearDownInputLoops() }
+        try run(store, canvas, defaults, url)
+    }
+
+    private final class Tap: UITapGestureRecognizer {
+        var point = CGPoint.zero
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    private final class Contact: UITouch {
+        var kind = TouchType.pencil
+        var point = CGPoint.zero
+        var radius: CGFloat = 8
+        override var type: TouchType { kind }
+        override var majorRadius: CGFloat { radius }
+        override func location(in view: UIView?) -> CGPoint { point }
+        override func preciseLocation(in view: UIView?) -> CGPoint { point }
+    }
+
+    private final class Hold: UILongPressGestureRecognizer {
+        var phase: State = .began
+        override var state: State { get { phase } set { phase = newValue } }
+    }
+
+    private func dot(_ store: NotatorStore, at y: Float) {
+        var sample = NotatorInputSample()
+        sample.x = 120
+        sample.y = y
+        sample.timestamp = Double(y)
+        sample.force = 0.6
+        sample.altitude = .pi / 2
+        _ = store.bridge.strokeBegin(sample)
+        _ = store.bridge.strokeEnd()
+    }
+
+    func testSpaceTapMovesOneTemplateLineAndReopensAfterUndoAndRedo() throws {
+        try withPage { store, canvas, _, url in
+            let page = try XCTUnwrap(store.activePage)
+            dot(store, at: 80)
+            dot(store, at: 150)
+            dot(store, at: 220)
+            store.selectTool(.lasso)
+            store.selectTool(.lasso)
+            XCTAssertEqual(store.activePopover, .toolSettings(.lasso))
+            store.beginSpaceInsertion()
+            XCTAssertEqual(store.spaceInsertionPageID, page.id)
+            let tap = Tap()
+            tap.point = canvas.camera.pageToScreen(CGPoint(x: 120, y: 113))
+            let pencil = Contact()
+            pencil.point = tap.point
+            canvas.touchesBegan([pencil], with: nil)
+            XCTAssertFalse(canvas.hasActiveTouch)
+            canvas.perform(NSSelectorFromString("handleSingleTap:"), with: tap)
+            XCTAssertNil(store.spaceInsertionPageID)
+            XCTAssertEqual(store.toolSettings.activeTool, .pen)
+            @MainActor func positions(_ bridge: NotatorBridge) throws -> [Float] {
+                try XCTUnwrap(bridge.exportPageStrokes(pageId: page.id)).strokes.map { $0.points[0].y }
+            }
+            let dy = Float(WritingStripPageMetrics.metrics(for: page).lineHeight)
+            let moved: [Float] = [80, 150 + dy, 220 + dy]
+            XCTAssertEqual(try positions(store.bridge), moved)
+            store.performUndo()
+            XCTAssertEqual(try positions(store.bridge), [80, 150, 220])
+            store.performRedo()
+            XCTAssertEqual(try positions(store.bridge), moved)
+            store.flushPendingPageSave(force: true)
+            let reader = NotatorBridge(databaseURL: url)
+            defer { reader.close() }
+            let reopened = try positions(reader)
+            XCTAssertEqual(reopened.count, moved.count)
+            for (actual, expected) in zip(reopened, moved) {
+                XCTAssertEqual(actual, expected, accuracy: 0.05)
+            }
+        }
+    }
+
+    func testSpaceCannotCutInkOrCrossAPageChange() throws {
+        try withPage { store, _, _, _ in
+            let first = try XCTUnwrap(store.activePage)
+            dot(store, at: 120)
+            dot(store, at: 180)
+            store.selectTool(.lasso)
+            store.beginSpaceInsertion()
+            store.insertSpace(at: CGPoint(x: 120, y: 120), on: first.id)
+            XCTAssertEqual(store.whisperToastText, "Choose a gap between lines.")
+            store.beginSpaceInsertion()
+            store.selectTool(.lasso)
+            XCTAssertNil(store.spaceInsertionPageID)
+            store.beginSpaceInsertion()
+            store.addPageToActiveNotebook()
+            XCTAssertNil(store.spaceInsertionPageID)
+            store.insertSpace(at: CGPoint(x: 120, y: 90), on: first.id)
+            XCTAssertEqual(store.bridge.pageStrokeCount(), 0)
+            let strokes = try XCTUnwrap(store.bridge.exportPageStrokes(pageId: first.id)).strokes
+            XCTAssertEqual(strokes.map { $0.points[0].y }, [120, 180])
+        }
+    }
+
+    func testFineEraserRadiusMatchesSwiftAndRustOnAdjacentDots() throws {
+        try withPage { store, _, _, _ in
+            store.toolSettings.penTip = .fineliner
+            store.toolSettings.activeStrokeWidthMM = 0.3
+            store.syncBrush()
+            dot(store, at: 100)
+            dot(store, at: 101)
+            store.selectTool(.eraser)
+            store.toolSettings.eraserMode = .precision
+            store.toolSettings.selectedQuickSizeSlot = 0
+            XCTAssertEqual(store.toolSettings.activeStrokeWidthMM, 0.2)
+            store.syncBrush()
+            let tool = store.toolSettings
+            XCTAssertEqual(tool.eraserRadiusPoints, 0.283465, accuracy: 0.0001)
+            XCTAssertEqual(tool.eraserRadiusPoints * 2, tool.toCBrushConfig(for: .purePaper).width_pt)
+            dot(store, at: 100)
+            XCTAssertEqual(store.bridge.pageStrokeCount(), 1)
+            store.performUndo()
+            XCTAssertEqual(store.bridge.pageStrokeCount(), 2)
+        }
+    }
+
+    func testPrecisionSizeAndSlotAreIndependentOfStrokeEraserPreferences() throws {
+        var settings = ToolSettings()
+        settings.activeTool = .eraser
+        settings.selectedQuickSizeSlot = 2
+        settings.activeStrokeWidthMM = 12
+        settings.selectedQuickSizeSlot = 1
+        settings.eraserMode = .precision
+        XCTAssertEqual(settings.quickSizePresetsMM.first, 0.2)
+        XCTAssertEqual(settings.selectedQuickSizeSlot, 1)
+        settings.selectedQuickSizeSlot = 0
+        settings.activeStrokeWidthMM = 0.35
+        let encoded = try PropertyListEncoder().encode(settings)
+        var restored = try PropertyListDecoder().decode(ToolSettings.self, from: encoded)
+        restored.eraserMode = .stroke
+        XCTAssertEqual(restored.activeStrokeWidthMM, 4.5)
+        restored.selectedQuickSizeSlot = 2
+        restored.activeStrokeWidthMM = 10
+        restored.eraserMode = .precision
+        XCTAssertEqual(restored.activeStrokeWidthMM, 0.35)
+    }
+
+    func testDockHoldIsConfinedToEraserAndOnlyAcceptsDirectTouch() throws {
+        try withPage { store, _, _, _ in
+            let size = CGSize(width: 834, height: 768)
+            let host = UIHostingController(rootView: FloatingPenDock(store: store, containerSize: size))
+            let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+            window.rootViewController = host
+            window.isHidden = false
+            defer { window.isHidden = true }
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            var pending = [try XCTUnwrap(host.view)]
+            var holds: [UILongPressGestureRecognizer] = []
+            while let view = pending.popLast() {
+                let gestures = (view.gestureRecognizers ?? []).compactMap { $0 as? UILongPressGestureRecognizer }
+                holds += gestures.filter { $0.delegate is EraserDockTarget.Coordinator }
+                pending += view.subviews
+            }
+            XCTAssertEqual(holds.count, 1)
+            let hold = try XCTUnwrap(holds.first)
+            XCTAssertEqual(hold.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.direct.rawValue)])
+            let surface = try XCTUnwrap(hold.view)
+            XCTAssertEqual(surface.bounds.size, CGSize(width: 44, height: 44))
+            let center = surface.convert(CGPoint(x: 22, y: 22), to: host.view)
+            XCTAssertTrue(host.view.hitTest(center, with: nil) === surface)
+        }
+    }
+
+    func testHoldSurvivesPencilLiftAndDefersReleaseUntilStrokeEndOnBothSurfaces() throws {
+        try withPage { store, canvas, defaults, _ in
+            store.selectTool(.highlighter)
+            store.toolSettings.drawWithFinger = true
+            store.toolSettings.eraserAutoDeselect = true
+            let saved = store.toolSettings
+            let previous = store.previousTool
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            store.attachWritingStripView(strip)
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            defer { strip.tearDown() }
+            let target = EraserDockTarget(store: store, reduceMotion: true).makeCoordinator()
+            let hold = Hold()
+            let palm = Contact()
+            palm.kind = .direct
+            palm.radius = 52
+            XCTAssertFalse(target.gestureRecognizer(hold, shouldReceive: palm))
+            for surface in [canvas as UIView, strip] {
+                hold.phase = .began
+                target.hold(hold)
+                XCTAssertEqual(store.toolSettings.activeTool, .eraser)
+                XCTAssertFalse(store.toolSettings.drawWithFinger)
+                store.saveWorkspacePreferences()
+                let data = try XCTUnwrap(defaults.data(forKey: "notator.tools.v1"))
+                XCTAssertEqual(try PropertyListDecoder().decode(ToolSettings.self, from: data), saved)
+                let pencil = Contact()
+                pencil.point = CGPoint(x: 380, y: 90)
+                surface.touchesBegan([pencil], with: nil)
+                surface.touchesEnded([pencil], with: nil)
+                XCTAssertTrue(store.isUsingTemporaryEraser)
+                surface.touchesBegan([pencil], with: nil)
+                hold.phase = .ended
+                target.hold(hold)
+                XCTAssertTrue(store.isUsingTemporaryEraser)
+                surface.touchesCancelled([pencil], with: nil)
+                XCTAssertEqual(store.toolSettings, saved)
+                XCTAssertEqual(canvas.toolSettings, saved)
+                XCTAssertEqual(strip.toolSettings, saved)
+                XCTAssertEqual(store.previousTool, previous)
+            }
+            hold.phase = .began
+            target.hold(hold)
+            hold.phase = .cancelled
+            target.hold(hold)
+            XCTAssertEqual(store.toolSettings, saved)
+            target.tap()
+            XCTAssertEqual(store.toolSettings.activeTool, .eraser)
+        }
+    }
+}

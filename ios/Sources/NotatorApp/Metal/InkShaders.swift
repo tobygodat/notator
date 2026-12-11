@@ -682,7 +682,10 @@ final class InkShaderLibrary {
         }
 
         float aa = max(0.55 / max(u.pixelsPerPoint, 0.25), 0.04);
-        float lineHalf = max(0.36, 0.5 / max(u.pixelsPerPoint, 0.5));
+        // At strip magnification, keep guidelines quieter than a fine nib.
+        // Template pitch and baselines remain fixed in page space.
+        float detail = smoothstep(2.25, 8.0, u.pixelsPerPoint);
+        float lineHalf = max(mix(0.36, 0.19, detail), 0.5 / max(u.pixelsPerPoint, 0.5));
         float sp = u.spacing;
 
         bool inBody = (pagePos.x >= 24.0 && pagePos.x <= u.pageSize.x - 24.0 &&
@@ -693,7 +696,7 @@ final class InkShaderLibrary {
                 float2 cell = fmod(pagePos, sp);
                 float2 delta = cell - float2(sp * 0.5);
                 float dist = length(delta);
-                float dotRadius = 0.85;
+                float dotRadius = mix(0.85, 0.52, detail);
                 float mask = 1.0 - smoothstep(dotRadius - aa, dotRadius + aa, dist);
                 color = mix(color, u.ruleColor, mask * 0.95);
             }
@@ -1004,6 +1007,11 @@ final class InkShaderLibrary {
     };
 
     inline float hoverShapeSDF(float2 p, float2 r, uint kind) {
+        // The ellipse approximation saturates at the radius. For a sub-point
+        // eraser that would paint the entire cursor quad as part of the ring.
+        if (kind == 0u && r.x == r.y) {
+            return length(p) - r.x;
+        }
         if (kind == 3u) {
             // Rounded flat chisel rectangle for Highlighter
             float corner = min(r.x, r.y) * 0.42;
@@ -1041,7 +1049,7 @@ final class InkShaderLibrary {
                                       constant HoverCursorUniforms& u [[buffer(0)]]) {
         float c = cos(-u.rotationRad);
         float s = sin(-u.rotationRad);
-        float2 r = max(u.radiiScreen, float2(2.0));
+        float2 r = max(u.radiiScreen, float2(u.cursorKind == 0u ? 0.01 : 2.0));
         float z = clamp(u.zOffset, 0.0, 1.0);
         // Stronger focus & contrast as Pencil descends toward the glass (`z -> 0`)
         float proximity = 1.0 - z * 0.48;

@@ -32,22 +32,133 @@ final class CanvasNavigationTests: XCTestCase {
         var phase: State = .began
         var fingers = 1
         var delta = CGPoint.zero
+        var span = 100
         override var state: State { get { phase } set { phase = newValue } }
         override var numberOfTouches: Int { fingers }
         override func translation(in view: UIView?) -> CGPoint { delta }
         override func setTranslation(_ translation: CGPoint, in view: UIView?) { delta = translation }
         override func location(ofTouch touchIndex: Int, in view: UIView?) -> CGPoint {
-            CGPoint(x: 350 + touchIndex * 100, y: 320)
+            CGPoint(x: 350 + touchIndex * span, y: 320)
         }
     }
 
     private final class Pinch: UIPinchGestureRecognizer {
         var phase: State = .began
         var fingers = 2
+        var centerY = 320
         override var state: State { get { phase } set { phase = newValue } }
         override var numberOfTouches: Int { fingers }
         override func location(ofTouch touchIndex: Int, in view: UIView?) -> CGPoint {
-            CGPoint(x: 350 + touchIndex * 100, y: 320)
+            CGPoint(x: 350 + touchIndex * 100, y: centerY)
+        }
+    }
+
+    func testOneFingerPanCannotInterruptTwoTouchPinch() throws {
+        try withNotebook { store in
+            let view = try canvas(store)
+            let zoom = view.camera.zoom
+            let pan = Pan()
+            let pinch = Pinch()
+            let panAction = NSSelectorFromString("handlePan:")
+            let pinchAction = NSSelectorFromString("handlePinch:")
+            view.perform(panAction, with: pan)
+            view.perform(pinchAction, with: pinch)
+            pan.phase = .changed
+            pinch.phase = .changed
+            // A broad thumb can qualify for pinch but be rejected as a single pan.
+            for scale: CGFloat in [1.08, 1.22, 1.37] {
+                pan.delta = CGPoint(x: 0, y: 18)
+                view.perform(panAction, with: pan)
+                pinch.scale = scale
+                view.perform(pinchAction, with: pinch)
+                XCTAssertEqual(view.camera.zoom, zoom * scale, accuracy: 0.001)
+            }
+        }
+    }
+
+    func testFirstPinchDeltaIsKeptWithoutDoubleCountingPanHandoff() throws {
+        try withNotebook { store in
+            let view = try canvas(store)
+            let zoom = view.camera.zoom
+            let pan = Pan()
+            let pinch = Pinch()
+            let panAction = NSSelectorFromString("handlePan:")
+            let pinchAction = NSSelectorFromString("handlePinch:")
+            view.perform(panAction, with: pan)
+            pan.phase = .changed
+            pan.fingers = 2
+            view.perform(panAction, with: pan)
+            pan.span = 115
+            view.perform(panAction, with: pan)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.15, accuracy: 0.001)
+            pinch.scale = 1.15
+            view.perform(pinchAction, with: pinch)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.15, accuracy: 0.001)
+            pinch.phase = .changed
+            pinch.scale = 1.1
+            view.perform(pinchAction, with: pinch)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.15 * 1.1, accuracy: 0.001)
+        }
+    }
+
+    func testShortPinchAppliesScaleOnRecognition() throws {
+        try withNotebook { store in
+            let view = try canvas(store)
+            let zoom = view.camera.zoom
+            let pinch = Pinch()
+            pinch.scale = 1.14
+            view.perform(NSSelectorFromString("handlePinch:"), with: pinch)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.14, accuracy: 0.001)
+        }
+    }
+
+    func testSecondFingerCanStartNavigationDuringFingerDrawingButNotPencil() throws {
+        try withNotebook { store in
+            store.toolSettings.drawWithFinger = true
+            let view = try canvas(store)
+            let gestures = try XCTUnwrap(view.gestureRecognizers)
+            let pinch = try XCTUnwrap(gestures.first { $0 is UIPinchGestureRecognizer })
+            let pan = try XCTUnwrap(gestures.first { $0 is UIPanGestureRecognizer })
+            let first = Finger()
+            first.point = CGPoint(x: 400, y: 320)
+            let second = Finger()
+            second.point = CGPoint(x: 500, y: 320)
+            for kind in [UITouch.TouchType.direct, .pencil] {
+                first.kind = kind
+                view.touchesBegan([first], with: nil)
+                XCTAssertEqual(view.gestureRecognizer(pinch, shouldReceive: second), kind == .direct)
+                XCTAssertEqual(view.gestureRecognizer(pan, shouldReceive: second), kind == .direct)
+                view.touchesCancelled([first], with: nil)
+            }
+        }
+    }
+
+    func testPinchAfterPencilLiftKeepsZoomAcrossPageBoundary() throws {
+        try withNotebook { store in
+            store.addPageToActiveNotebook()
+            let view = try canvas(store)
+            view.scrollToPage(at: 1, animated: false)
+            let pencil = Finger()
+            pencil.kind = .pencil
+            pencil.point = CGPoint(x: 430, y: 380)
+            view.touchesBegan([pencil], with: nil)
+            view.touchesEnded([pencil], with: nil)
+            let pinch = Pinch()
+            let action = NSSelectorFromString("handlePinch:")
+            let zoom = view.camera.zoom
+            let realPinch = try XCTUnwrap(view.gestureRecognizers?.first { $0 is UIPinchGestureRecognizer })
+            XCTAssertTrue(view.gestureRecognizer(realPinch, shouldReceive: Finger()))
+            pinch.centerY = 100
+            view.perform(action, with: pinch)
+            pinch.phase = .changed
+            pinch.centerY = 610
+            pinch.scale = 1.2
+            view.perform(action, with: pinch)
+            XCTAssertEqual(store.activePageIndex, 0)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.2, accuracy: 0.001)
+            pinch.scale = 1.36
+            view.perform(action, with: pinch)
+            XCTAssertEqual(view.camera.zoom, zoom * 1.36, accuracy: 0.001)
         }
     }
 
@@ -119,8 +230,99 @@ final class CanvasNavigationTests: XCTestCase {
 
     private final class Finger: UITouch {
         var point = CGPoint.zero
-        override var type: TouchType { .direct }
+        var kind: TouchType = .direct
+        override var type: TouchType { kind }
         override func location(in view: UIView?) -> CGPoint { point }
+        override func preciseLocation(in view: UIView?) -> CGPoint { point }
+    }
+
+    private final class PredictionEvent: UIEvent {
+        var requests = 0
+        override func predictedTouches(for touch: UITouch) -> [UITouch]? {
+            requests += 1
+            return nil
+        }
+    }
+
+    private final class EraserEvent: UIEvent {
+        let latest = Finger()
+        let prediction = Finger()
+        override func coalescedTouches(for touch: UITouch) -> [UITouch]? { [touch, latest] }
+        override func predictedTouches(for touch: UITouch) -> [UITouch]? { [prediction] }
+    }
+
+    func testEraserTracksLatestRealContactUntilCancelLiftOrTeardown() throws {
+        try withNotebook { store in
+            store.toolSettings.activeTool = .eraser
+            store.toolSettings.drawWithFinger = true
+            let view = try canvas(store)
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            store.attachWritingStripView(strip)
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            for surface in [view as UIView, strip] {
+                var cursor: PencilHoverState { surface === view ? view.cursorState : strip.cursorState }
+                let touch = Finger()
+                touch.point = CGPoint(x: 380, y: 90)
+                let event = EraserEvent()
+                event.prediction.point = CGPoint(x: 550, y: 90)
+                for kind in [UITouch.TouchType.direct, .pencil] {
+                    touch.kind = kind
+                    event.latest.point = CGPoint(x: 405, y: 96)
+                    surface.touchesBegan([touch], with: event)
+                    XCTAssertTrue(cursor.isEraserContact)
+                    XCTAssertEqual(cursor.viewPosition, event.latest.point)
+                    event.latest.point.x += 32
+                    surface.touchesMoved([touch], with: event)
+                    XCTAssertEqual(cursor.viewPosition, event.latest.point)
+                    surface.touchesCancelled([touch], with: nil)
+                    XCTAssertFalse(cursor.isVisible)
+
+                    surface.touchesBegan([touch], with: nil)
+                    XCTAssertEqual(cursor.viewPosition, touch.point)
+                    surface.touchesEnded([touch], with: nil)
+                    XCTAssertFalse(cursor.isVisible)
+                }
+                surface.touchesBegan([touch], with: nil)
+                XCTAssertTrue(cursor.isVisible)
+                if surface === view { view.tearDownInputLoops() } else { strip.tearDown() }
+                XCTAssertFalse(cursor.isVisible)
+            }
+        }
+    }
+
+    func testStripContactWhileScrollingRespectsPredictionSettingAndKeepsPageUntilLift() throws {
+        try withNotebook { store in
+            let first = try XCTUnwrap(store.activePage)
+            store.addPageToActiveNotebook()
+            let second = try XCTUnwrap(store.activePage)
+            store.selectPage(at: 0)
+            let strip = WritingStripCanvasUIView(store: store, page: second)
+            store.attachWritingStripView(strip)
+            defer { strip.tearDown() }
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            strip.toolSettings.drawWithFinger = true
+            strip.toolSettings.reduceLatency = false
+            store.updateVisiblePageIndexDuringScroll(index: 1)
+            let finger = Finger()
+            finger.point = CGPoint(x: 120, y: 80)
+            strip.touchesBegan([finger], with: nil)
+            XCTAssertTrue(store.isWritingStripStrokeActive)
+            let event = PredictionEvent()
+            finger.point.x += 60
+            strip.touchesMoved([finger], with: event)
+            XCTAssertEqual(event.requests, 0)
+            strip.toolSettings.reduceLatency = true
+            finger.point.x += 60
+            strip.touchesMoved([finger], with: event)
+            XCTAssertEqual(event.requests, 1)
+            store.commitActivePageOpenIfNeeded()
+            strip.touchesEnded([finger], with: nil)
+            XCTAssertFalse(store.isWritingStripStrokeActive)
+            XCTAssertEqual(try XCTUnwrap(store.bridge.exportPageStrokes(pageId: first.id)).strokes.count, 0)
+            XCTAssertEqual(try XCTUnwrap(store.bridge.exportPageStrokes(pageId: second.id)).strokes.count, 1)
+        }
     }
 
     func testRulerTouchDoesNotSwallowGestureCancellation() throws {

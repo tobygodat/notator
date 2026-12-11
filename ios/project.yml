@@ -23,10 +23,27 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CNotatorCore/include"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendor"
         OTHER_LDFLAGS: "-lnotator_core -lsqlite3"
+  NotatorUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/NotatorUITests
+        optional: true
+    dependencies:
+      - target: NotatorApp
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: NotatorApp
+        PRODUCT_BUNDLE_IDENTIFIER: com.tobygodat.notator.uitests
+        SWIFT_VERSION: "6.0"
 schemes:
   NotatorApp:
     build:
       targets:
         NotatorApp: all
+    test:
+      targets:
+        - NotatorUITests
     archive:
       config: Release

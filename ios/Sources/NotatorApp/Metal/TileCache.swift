@@ -75,6 +75,16 @@ final class TileCache {
 
     private let device: MTLDevice
     private var tiles: [TileKey: CachedTile] = [:]
+    private var emptyAnnotations = Set<TileKey>()
+
+    func isEmptyAnnotation(_ key: TileKey) -> Bool { emptyAnnotations.contains(key) }
+
+    // Blank regions on an annotated PDF have no texture to cache. Remember the
+    // negative spatial query only until the next edit or cache change.
+    func noteEmptyAnnotation(_ key: TileKey) {
+        if emptyAnnotations.count >= 512 { emptyAnnotations.removeAll(keepingCapacity: true) }
+        emptyAnnotations.insert(key)
+    }
     private var activeLodByPage: [String: Int] = [:]
     private var totalBytes: Int = 0
     let capacityBytes: Int
@@ -190,6 +200,7 @@ final class TileCache {
     /// Clean tiles at the current LOD can take a stamp. Affected dirty tiles must include the stroke
     /// on the first frame after lift, when the active-ink overlay is gone.
     func prepareForStrokeStamp(pageId: String, dirtyPageRect: CGRect, lodBucket: Int) {
+        emptyAnnotations.removeAll(keepingCapacity: true)
         for tile in tiles.values where tile.key.pageId == pageId && tile.pageRect.intersects(dirtyPageRect) {
             let stampExtent = tile.pageRect.intersection(dirtyPageRect)
             if tile.key.lodBucket != lodBucket || !tile.textureRect.contains(stampExtent) {
@@ -214,6 +225,7 @@ final class TileCache {
 
     /// Marks only tiles intersecting `dirtyPageRect` as needing re-rasterization.
     func invalidate(pageId: String, dirtyPageRect: CGRect, requiresImmediateRefresh: Bool = false) {
+        emptyAnnotations.removeAll(keepingCapacity: true)
         for (_, tile) in tiles where tile.key.pageId == pageId {
             if tile.pageRect.intersects(dirtyPageRect) {
                 tile.isDirty = true
@@ -226,6 +238,7 @@ final class TileCache {
 
     /// Marks every cached tile for `pageId` dirty (e.g. paper surface/template switch or undo/redo).
     func invalidatePage(_ pageId: String) {
+        emptyAnnotations.removeAll(keepingCapacity: true)
         for (_, tile) in tiles where tile.key.pageId == pageId {
             tile.isDirty = true
         }
@@ -237,6 +250,7 @@ final class TileCache {
         if activeLodByPage[pageId] == lodBucket {
             return
         }
+        emptyAnnotations.removeAll(keepingCapacity: true)
         activeLodByPage[pageId] = lodBucket
         let dropKeys = tiles.keys.filter { $0.pageId == pageId && $0.lodBucket != lodBucket }
         for key in dropKeys {
@@ -248,6 +262,7 @@ final class TileCache {
 
     /// Drops tiles belonging to pages other than `keepPageIds` to keep RAM minimal.
     func prunePages(keeping keepPageIds: Set<String>) {
+        emptyAnnotations.removeAll(keepingCapacity: true)
         activeLodByPage = activeLodByPage.filter { keepPageIds.contains($0.key) }
         let dropKeys = tiles.keys.filter { !keepPageIds.contains($0.pageId) }
         for key in dropKeys {
@@ -258,6 +273,7 @@ final class TileCache {
     }
 
     func evictAll() {
+        emptyAnnotations.removeAll(keepingCapacity: true)
         tiles.removeAll(keepingCapacity: false)
         activeLodByPage.removeAll(keepingCapacity: false)
         totalBytes = 0

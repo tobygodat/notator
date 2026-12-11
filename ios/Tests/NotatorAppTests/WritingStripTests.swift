@@ -139,6 +139,31 @@ final class WritingStripTests: XCTestCase {
         XCTAssertEqual(nextLineOrigin.y, startOrigin.y + CGFloat(page.template.spacingPoints), accuracy: 0.1)
     }
 
+    func testLastWindowUsesRemainingPaperAndNeverWrapsOntoWrittenLine() {
+        var state = WritingStripState(
+            pageSize: CGSize(width: 612, height: 792), template: .ruledStandard,
+            hasPDFBackground: false, windowOrigin: .zero
+        )
+        for size in [CGSize(width: 780, height: 180), CGSize(width: 1700, height: 180)] {
+            let end = state.maxOrigin(for: size)
+            state.windowOrigin = CGPoint(x: end.x, y: 80)
+            let trigger = state.advanceZoneStartPageX(for: size)
+            XCTAssertGreaterThan(trigger, 560)
+            XCTAssertEqual(state.evaluateAutoAdvance(
+                strokeMinPageX: 500, strokeMaxPageX: 540, stripViewSize: size
+            ), .none)
+            guard case .nextLine = state.evaluateAutoAdvance(
+                strokeMinPageX: 560, strokeMaxPageX: trigger, stripViewSize: size
+            ) else { return XCTFail("Expected return near the ruled margin") }
+            for y in [end.y - 2, end.y] {
+                state.windowOrigin.y = y
+                XCTAssertEqual(state.evaluateAutoAdvance(
+                    strokeMinPageX: 560, strokeMaxPageX: 590, stripViewSize: size
+                ), .none)
+            }
+        }
+    }
+
     func testAutoAdvanceDisabledAndPDFCustomColumnPreserved() {
         let pdfPage = PageSummary(
             id: "p-pdf",
@@ -331,6 +356,49 @@ final class WritingStripTests: XCTestCase {
             targetZoom: store.writingStripZoom
         )
         XCTAssertEqual(stripView.stripState.windowOrigin.x, savedPage1Origin.x, accuracy: 0.5)
+
+        // A scroll updates the visible strip before the main canvas has settled on page 2.
+        store.updateVisiblePageIndexDuringScroll(index: 1)
+        stripView.syncFromStore(
+            page: page2,
+            toolSettings: store.toolSettings,
+            isAutoAdvanceEnabled: false,
+            targetZoom: store.writingStripZoom
+        )
+        XCTAssertEqual(bridge.pageStrokeCount(), 1, "Scrolling must leave page 1 open")
+        stripView.commitSyntheticStripStroke(viewPoints: viewPts)
+        XCTAssertEqual(try XCTUnwrap(bridge.exportPageStrokes(pageId: page.id)).strokes.count, 1)
+        XCTAssertEqual(try XCTUnwrap(bridge.exportPageStrokes(pageId: page2.id)).strokes.count, 1)
+        store.performUndo()
+        XCTAssertEqual(bridge.pageStrokeCount(), 0)
+        store.performRedo()
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
+        store.flushPendingPageSave(force: true)
+        let reader = NotatorBridge(databaseURL: dbURL)
+        defer { reader.close() }
+        for id in [page.id, page2.id] {
+            XCTAssertTrue(reader.openPage(id: id))
+            XCTAssertEqual(reader.pageStrokeCount(), 1)
+        }
+
+        // A missing destination must never send an edit to the page still open in Rust.
+        store.selectPage(at: 0)
+        XCTAssertTrue(bridge.deletePage(id: page2.id))
+        store.updateVisiblePageIndexDuringScroll(index: 1)
+        store.whisperToastText = nil
+        stripView.commitSyntheticStripStroke(viewPoints: viewPts)
+        XCTAssertFalse(store.isWritingStripStrokeActive)
+        XCTAssertNotNil(store.whisperToastText)
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
+        store.performUndo()
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
+        store.clearActivePage()
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
+        store.selectPage(at: 0)
+        store.performUndo()
+        XCTAssertEqual(bridge.pageStrokeCount(), 0)
+        store.performRedo()
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
 
         // 6. Clean dismissal and teardown
         stripView.tearDown()
