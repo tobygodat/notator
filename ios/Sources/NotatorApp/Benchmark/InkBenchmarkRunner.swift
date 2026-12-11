@@ -5,6 +5,7 @@ import Metal
 import QuartzCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import os
 
 // MARK: - Input Loop Mode & Latency Support Models (JSON-Serializable)
@@ -1947,7 +1948,33 @@ final class PencilLatencyRecorder {
     }
 }
 
-// MARK: - Claude-Styled On-Device Benchmark Results Sheet
+// MARK: - On-device reports
+
+// Export the displayed snapshot, even if a subsequent recording replaces the latest file.
+private struct ReportFile<Report: Encodable & Sendable>: Transferable {
+    let report: Report
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { file in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            return try encoder.encode(file.report)
+        }
+        .suggestedFileName { $0.name.replacingOccurrences(of: ":", with: "-") + ".json" }
+    }
+}
+
+private struct ShareReportButton<Report: Encodable & Sendable>: View {
+    let report: Report
+    let name: String
+
+    var body: some View {
+        ShareLink(item: ReportFile(report: report, name: name), preview: SharePreview("Notator report")) {
+            Label("Share JSON", systemImage: "square.and.arrow.up")
+        }
+    }
+}
 
 struct BenchmarkResultsSheet: View {
     let report: InkBenchmarkReport
@@ -2118,6 +2145,9 @@ struct BenchmarkResultsSheet: View {
             .navigationTitle("120Hz Ink Benchmark")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ShareReportButton(report: report, name: "Notator-benchmark-\(report.timestampISO)")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done", action: onDismiss)
                         .font(NotatorTokens.Typography.menuRow)
@@ -2484,6 +2514,9 @@ struct PencilLatencyResultsSheet: View {
             .navigationTitle("Pencil Latency")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ShareReportButton(report: report, name: "Notator-pencil-\(report.timestampISO)")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done", action: onDismiss)
                         .font(NotatorTokens.Typography.menuRow)

@@ -84,13 +84,13 @@ struct PersonalPenSetup: View {
                                 reading(analysis)
                             } else {
                                 Text(session.count == 0
-                                     ? "Write a few words at your usual pace. Try a light stroke and a firm one."
+                                     ? "Write a few words, pressing lightly and firmly. We’ll fit the pen to your speed, steadiness and pressure."
                                      : "Keep writing to get a suggestion.")
                             }
                             if session.full {
                                 Text("The sample is full. Clear it to start again.")
                             }
-                            Label("Samples stay on this iPad and are discarded when you close setup.", systemImage: "lock")
+                            Label("Only pen settings are saved. Your sample is discarded when you close this sheet.", systemImage: "lock")
                                 .font(NotatorTokens.Typography.metadata)
                                 .foregroundStyle(NotatorTokens.inkSecondary)
                             if let profile = store.toolSettings.personalPen,
@@ -122,7 +122,8 @@ struct PersonalPenSetup: View {
                         store.toolSettings.usePersonalPen(response)
                         finish()
                     }
-                    .disabled(session.analysis == nil)
+                    .disabled(!showSuggestion || session.analysis == nil)
+                    .accessibilityHint("Save the suggested settings as My pen for future strokes.")
                 }
             }
         }
@@ -158,23 +159,54 @@ struct PersonalPenSetup: View {
         }
         .background(NotatorTokens.surfaceSidebar)
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(NotatorTokens.borderHairline) }
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(NotatorTokens.borderHairline)
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
     private func reading(_ analysis: HandwritingAnalysis) -> some View {
+        let current = store.toolSettings.penResponse
         let response = analysis.suggestion
-        LabeledContent("Suggested nib", value: response.tip.displayName)
-        LabeledContent("Stabilization", value: response.stabilization.formatted(.percent.precision(.fractionLength(0))))
-        LabeledContent("Tip sharpness", value: response.sharpness.formatted(.percent.precision(.fractionLength(0))))
-        LabeledContent("Pressure dynamics", value: response.pressure.formatted(.percent.precision(.fractionLength(0))))
+        Text("Apply saves the suggested settings as My pen. Existing ink stays the same.")
+        comparison("Nib", current.tip.displayName, response.tip.displayName)
+        comparison("Stabilization", current.cleanInk ? percent(current.stabilization) : "Off", percent(response.stabilization))
+        comparison("Tip sharpness", percent(current.sharpness), percent(response.sharpness))
+        comparison("Pressure dynamics", percent(current.pressure), percent(response.pressure))
         if analysis.pressureRange == nil {
-            Text("Pressure unchanged. Use Apple Pencil with varied pressure to tune it.")
+            Text("Pressure unchanged. Try light and firm Apple Pencil strokes.")
                 .font(NotatorTokens.Typography.metadata)
                 .foregroundStyle(NotatorTokens.inkSecondary)
         }
-        Divider()
-        LabeledContent("Writing speed", value: String(format: "%.0f pt/s", analysis.speed))
-        LabeledContent("Line jitter", value: String(format: "%.2f pt", analysis.jitter))
+        DisclosureGroup("Sample measurements") {
+            LabeledContent("Writing speed", value: String(format: "%.0f pt/s", analysis.speed))
+            LabeledContent("Line jitter", value: String(format: "%.2f pt", analysis.jitter))
+        }
+    }
+
+    private func percent(_ value: Float) -> String {
+        value.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func comparison(_ label: String, _ current: String, _ suggested: String) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Text(current)
+                    .foregroundStyle(showSuggestion && current != suggested ? NotatorTokens.inkSecondary : NotatorTokens.inkPrimary)
+                if current != suggested {
+                    Image(systemName: "arrow.forward").font(.caption)
+                    Text(suggested)
+                        .foregroundStyle(showSuggestion ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                }
+            }
+            .monospacedDigit()
+        } label: {
+            Text(label)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(current == suggested ? "\(current), unchanged" : "Current \(current), suggested \(suggested)")
     }
 }

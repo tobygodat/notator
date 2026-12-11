@@ -2742,13 +2742,7 @@ final class MetalInkCanvasUIView: UIView {
             panVelocitySamples.append(PanPositionSample(timestamp: now, position: .zero))
             resetPullToAddIndicator()
             softImpact.prepare()
-            if let twoFinger = twoFingerGeometry(from: recognizer) {
-                panTwoFingerStartDistance = twoFinger.distance
-                lastPinchCentroid = twoFinger.centroid
-                lastPinchTimestamp = CACurrentMediaTime()
-            } else {
-                panTwoFingerStartDistance = 0
-            }
+            panTwoFingerStartDistance = twoFingerGeometry(from: recognizer)?.distance ?? 0
             if !isPinching {
                 stopCameraPhysics()
                 rawCameraOffset = camera.offset
@@ -2758,11 +2752,9 @@ final class MetalInkCanvasUIView: UIView {
 
         case .changed:
             let touchCount = recognizer.numberOfTouches
-            if isPinching && (touchCount != 1 || toolSettings.drawWithFinger) {
-                // Unified 2-finger pinch owns centroid translation while pinching
-                if isPanFallbackPinching {
-                    isPanFallbackPinching = false
-                }
+            // A broad thumb can be rejected by pan but still count toward the pinch.
+            // Hand back to pan only once pinch also reports one remaining finger.
+            if isPinching && (lastPinchTouchCount != 1 || touchCount != 1 || toolSettings.drawWithFinger) {
                 recognizer.setTranslation(.zero, in: self)
                 resetPullToAddIndicator()
                 lastPanTouchCount = touchCount
@@ -2801,23 +2793,20 @@ final class MetalInkCanvasUIView: UIView {
             // (so UIKit's UIPinchGestureRecognizer failed on touch 1), seamlessly zoom from the 2 pan touches.
             if touchCount >= 2, let twoFinger = twoFingerGeometry(from: recognizer) {
                 let now = CACurrentMediaTime()
-                if isPanFallbackPinching {
-                    let scale = max(twoFinger.distance / max(panTwoFingerStartDistance, 1.0), 0.05)
-                    applyPinchUpdate(centroid: twoFinger.centroid, cumulativeScale: scale, now: now)
-                    recognizer.setTranslation(.zero, in: self)
-                    return
-                } else if panTwoFingerStartDistance >= 16.0 {
-                    let distDelta = abs(twoFinger.distance - panTwoFingerStartDistance)
-                    let ratioDelta = abs(twoFinger.distance / panTwoFingerStartDistance - 1.0)
-                    if distDelta >= 7.0 || ratioDelta >= 0.04 {
+                if panTwoFingerStartDistance < 16 {
+                    panTwoFingerStartDistance = twoFinger.distance
+                } else {
+                    let scale = max(twoFinger.distance / panTwoFingerStartDistance, 0.05)
+                    let distanceChange = abs(twoFinger.distance - panTwoFingerStartDistance)
+                    if !isPanFallbackPinching && (distanceChange >= 7 || abs(scale - 1) >= 0.04) {
                         isPanFallbackPinching = true
-                        panTwoFingerStartDistance = max(twoFinger.distance, 1.0)
                         beginPinchState(centroid: twoFinger.centroid, touchCount: touchCount)
+                    }
+                    if isPanFallbackPinching {
+                        applyPinchUpdate(centroid: twoFinger.centroid, cumulativeScale: scale, now: now)
                         recognizer.setTranslation(.zero, in: self)
                         return
                     }
-                } else {
-                    panTwoFingerStartDistance = twoFinger.distance
                 }
             }
 
@@ -2969,11 +2958,18 @@ final class MetalInkCanvasUIView: UIView {
 
         switch recognizer.state {
         case .began:
+            let takingOver = isPanFallbackPinching
             isPanFallbackPinching = false
             isPinching = true
             let centroid = twoFingerGeometry(from: recognizer)?.centroid ?? recognizer.location(in: self)
             beginPinchState(centroid: centroid, touchCount: recognizer.numberOfTouches)
-            recognizer.scale = 1.0
+            // UIKit can deliver a short pinch's entire change on recognition.
+            // Only rebase when the two-finger pan already applied that distance.
+            if takingOver {
+                recognizer.scale = 1
+            } else if recognizer.scale != 1 {
+                applyPinchUpdate(centroid: centroid, cumulativeScale: recognizer.scale, now: CACurrentMediaTime())
+            }
 
         case .changed:
             // Support direct 2+ finger pinches AND indirect trackpad pinches (`numberOfTouches == 0`).
@@ -4004,9 +4000,11 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
                 (gestureRecognizer === singleFingerWakeTap && store?.spaceInsertionPageID != nil)
         }
 
-        // Never allow finger gestures while an Apple Pencil stroke is actively drawing
-        if activeStylusTouch != nil {
-            return false
+        // UIKit asks before touchesBegan gets to cancel a provisional finger stroke.
+        if let active = activeStylusTouch {
+            guard active.type == .direct, touch.type == .direct, touch !== active,
+                  lassoDragMode == .none,
+                  gestureRecognizer === pinchGesture || gestureRecognizer === panGesture else { return false }
         }
 
         if gestureRecognizer === singleFingerDoubleTap && !shouldAcceptDoubleTap() {

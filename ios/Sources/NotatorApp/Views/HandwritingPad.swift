@@ -157,6 +157,22 @@ struct HandwritingPad: UIViewRepresentable {
     func updateUIView(_ view: HandwritingInputView, context: Context) {}
 }
 
+// Claim touches on the pad before the sheet's vertical drag can cancel the drawing view.
+// The view still receives the original coalesced touches and late pressure updates.
+private final class WritingContactGesture: UIGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .possible { state = .began }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if numberOfTouches <= touches.count { state = .ended }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
+    }
+}
+
 final class HandwritingInputView: UIView {
     private var active: UITouch?
     private var samples: [NotatorInputSample] = []
@@ -170,6 +186,11 @@ final class HandwritingInputView: UIView {
         samples.reserveCapacity(HandwritingSession.capacity)
         isOpaque = false
         isMultipleTouchEnabled = true
+        let writing = WritingContactGesture()
+        writing.allowedTouchTypes = [UITouch.TouchType.direct, .pencil].map { NSNumber(value: $0.rawValue) }
+        writing.cancelsTouchesInView = false
+        writing.delaysTouchesEnded = false
+        addGestureRecognizer(writing)
         isAccessibilityElement = true
         accessibilityLabel = "Handwriting sample"
         accessibilityHint = "Write a few words here with Apple Pencil or a finger."
