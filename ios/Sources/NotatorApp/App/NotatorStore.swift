@@ -79,11 +79,21 @@ public final class NotatorStore {
 
     public var activeNotebook: NotebookDetail? = nil
     public var activePageIndex: Int = 0
+    private(set) var scratchPaper: NotatorStore?
+    @ObservationIgnored private weak var scratchOwner: NotatorStore?
+    var isScratchPaper: Bool { scratchOwner != nil }
     public var toolSettings = ToolSettings() {
         didSet {
             guard !isBenchmarkRunning, toolSettings != oldValue else { return }
             if toolSettings.activeTool != oldValue.activeTool {
                 previousTool = oldValue.activeTool
+            }
+            if let scratchOwner {
+                if scratchOwner.toolSettings != toolSettings { scratchOwner.toolSettings = toolSettings }
+                return
+            }
+            if let scratchPaper, scratchPaper.toolSettings != toolSettings {
+                scratchPaper.toolSettings = toolSettings
             }
             guard settingsWrite == nil else { return }
             // Combine mutations from applying a preset and keep encoding outside input delivery.
@@ -233,6 +243,58 @@ public final class NotatorStore {
         } else {
             createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
         }
+    }
+
+    // The side sheet has independent ink, history and autosave. Share the Metal cache budget
+    // but keep its database outside the document so normal export cannot include private notes.
+    private init(scratchFor owner: NotatorStore, database: URL) {
+        bridge = NotatorBridge(databaseURL: database)
+        defaults = owner.defaults
+        renderer = owner.renderer
+        scratchOwner = owner
+        toolSettings = owner.toolSettings
+        inputLoopMode = owner.inputLoopMode
+        preferredFitMode = .fitWidth
+        guard bridge.isReady else { return }
+        registerLifecycleSaveObservers()
+        if let notebook = bridge.listNotebooks().first {
+            openNotebook(id: notebook.id)
+        } else {
+            createNotebook(title: "Scratch Paper", widthPt: 396, heightPt: 612)
+        }
+    }
+
+    private func scratchDirectory(for notebookId: String) -> URL {
+        let key = Data(notebookId.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        return bridge.databaseURL.appendingPathExtension("scratch").appendingPathComponent(key, isDirectory: true)
+    }
+
+    func openScratchPaper() {
+        guard let id = activeNotebook?.id, scratchPaper == nil, !isScratchPaper, !isBenchmarkRunning,
+              !isMainCanvasStrokeActive, !isWritingStripStrokeActive else { return }
+        let database = scratchDirectory(for: id).appendingPathComponent("paper.sqlite")
+        let paper = NotatorStore(scratchFor: self, database: database)
+        guard paper.activePage != nil, paper.commitActivePageOpenIfNeeded() else {
+            showWhisper("Couldn’t open scratch paper. Try again.")
+            return
+        }
+        setWritingStripVisible(false)
+        scratchPaper = paper
+    }
+
+    @discardableResult
+    func closeScratchPaper() -> Bool {
+        guard let paper = scratchPaper else { return true }
+        guard !paper.isMainCanvasStrokeActive else { return false }
+        paper.rememberCanvasPosition()
+        paper.flushPendingPageSave(force: true)
+        guard paper.lastSaveError == nil else {
+            showWhisper("Scratch paper couldn’t save. Try closing it again.")
+            return false
+        }
+        paper.canvasView?.tearDownInputLoops()
+        scratchPaper = nil
+        return true
     }
 
     func registerCanvasHost(_ token: UUID) {
@@ -418,6 +480,7 @@ public final class NotatorStore {
     }
 
     public func openNotebook(id: String) {
+        guard closeScratchPaper() else { return }
         writingStripView?.cancelActiveStrokeIfNeeded()
         rememberCanvasPosition()
         flushPendingPageSave(force: true)
@@ -425,7 +488,7 @@ public final class NotatorStore {
         let lastPageID = position(for: id)?.pageID
         activeNotebook = detail
         activePageIndex = detail.pages.firstIndex { $0.id == lastPageID } ?? 0
-        if !isBenchmarkRunning { defaults.set(id, forKey: Self.notebookKey) }
+        if !isBenchmarkRunning && !isScratchPaper { defaults.set(id, forKey: Self.notebookKey) }
         activePopover = .none
         isSqueezePaletteVisible = false
         lassoSelectedCount = 0
@@ -438,6 +501,7 @@ public final class NotatorStore {
     }
 
     public func closeActiveNotebookToLibrary() {
+        guard closeScratchPaper() else { return }
         if isBenchmarkRunning { cancelBenchmark() }
         writingStripView?.cancelActiveStrokeIfNeeded()
         cancelPencilLatencyRecording()
@@ -491,9 +555,11 @@ public final class NotatorStore {
 
     public func deleteNotebook(id: String) {
         if activeNotebook?.id == id {
+            guard closeScratchPaper() else { return }
             writingStripView?.cancelActiveStrokeIfNeeded()
         }
         if bridge.deleteNotebook(id: id) {
+            if !id.isEmpty { try? FileManager.default.removeItem(at: scratchDirectory(for: id)) }
             defaults.removeObject(forKey: Self.positionKey(id))
             if activeNotebook?.id == id {
                 cancelPencilLatencyRecording()
@@ -617,6 +683,26 @@ public final class NotatorStore {
             lassoSelectionScreenRect = nil
         }
         canvasView?.scrollToPage(at: index, animated: true)
+    }
+
+    func extendRightMargin() {
+        guard var notebook = activeNotebook, var page = activePage,
+              commitActivePageOpenIfNeeded(for: page.id) else { return }
+        let added = min(288, 14_400 - page.canvasWidthPoints)
+        guard added > 0 else {
+            showWhisper("Page at maximum width. Add a new page for more room.")
+            return
+        }
+        page.rightMarginPoints += added
+        guard bridge.extendRightMargin(pageId: page.id, to: page.rightMarginPoints) else {
+            showWhisper("Couldn’t extend the page. Try again.")
+            return
+        }
+        notebook.pages[activePageIndex] = page
+        activeNotebook = notebook
+        canvasView?.updateDocument(pages: notebook.pages, activePage: page)
+        canvasView?.revealRightMargin(addedWidth: CGFloat(added))
+        markThumbnailsDirty(pageId: page.id)
     }
 
     public func addPageFromPullGesture() {
@@ -964,6 +1050,7 @@ public final class NotatorStore {
 
     public func setWritingStripVisible(_ visible: Bool) {
         guard isWritingStripVisible != visible else { return }
+        if visible && !closeScratchPaper() { return }
         if !visible {
             writingStripView?.cancelActiveStrokeIfNeeded()
             isWritingStripStrokeActive = false
@@ -1367,6 +1454,7 @@ public final class NotatorStore {
 
     /// Fast no-op-guarded popover dismissal so 120Hz canvas touches never trigger redundant `@Observable` writes.
     public func dismissPopoverIfNeeded() {
+        scratchOwner?.dismissPopoverIfNeeded()
         if isSqueezePaletteVisible {
             isSqueezePaletteVisible = false
         }
@@ -1424,7 +1512,7 @@ public final class NotatorStore {
         if preferredFitMode != mode {
             preferredFitMode = mode
         }
-        defaults.set(mode.rawValue, forKey: Self.preferredFitModeDefaultsKey)
+        if !isScratchPaper { defaults.set(mode.rawValue, forKey: Self.preferredFitModeDefaultsKey) }
     }
 
     public func resetZoom(animated: Bool = true) {

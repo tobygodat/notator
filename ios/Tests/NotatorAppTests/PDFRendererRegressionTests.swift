@@ -510,6 +510,29 @@ final class PDFRendererRegressionTests: XCTestCase {
         return try XCTUnwrap(ready(), "PDF worker did not finish before the deadline")
     }
 
+    func testExtraMarginKeepsPDFAndInkAtTheirPageCoordinates() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        let bridge = fixture.bridge
+        XCTAssertTrue(bridge.extendRightMargin(pageId: fixture.page0.id, to: 288))
+        let page = try XCTUnwrap(bridge.pageInfo(id: fixture.page0.id))
+        var settings = ToolSettings()
+        settings.penTip = .fineliner
+        settings.activeStrokeWidthMM = 2
+        bridge.setBrush(settings.toCBrushConfig(for: .purePaper))
+        _ = drawStroke(bridge: bridge, points: [(710, 125), (760, 125), (820, 125)], tStart: 1)
+        let target = makeOffscreenTexture(device: device, width: 900, height: 792)
+        let frame = makeFrameState(page: page, viewSize: CGSize(width: 900, height: 792), bridge: bridge)
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: page, priority: 0) === base)
+        XCTAssertLessThan(readPixel(target, x: 92, y: 125).r, 10)
+        XCTAssertGreaterThan(readPixel(target, x: 280, y: 125).r, 245)
+        XCTAssertGreaterThan(readPixel(target, x: 690, y: 125).r, 245)
+        XCTAssertLessThan(readPixel(target, x: 750, y: 125).r, 130)
+    }
+
     func testCappedPDFDetailSettlesUntilPanLeavesItsCoverage() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)

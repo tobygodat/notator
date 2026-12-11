@@ -392,7 +392,7 @@ final class MetalInkRenderer {
                     docFrame: CGRect(
                         x: 0,
                         y: 0,
-                        width: CGFloat(max(state.page.widthPoints, 100)),
+                        width: CGFloat(max(state.page.canvasWidthPoints, 100)),
                         height: CGFloat(max(state.page.heightPoints, 100))
                     ),
                     index: 0
@@ -1009,7 +1009,17 @@ final class MetalInkRenderer {
                 if let base = entry.pdfBase {
                     metrics.drewPDFBase = true
                     encoder.setFragmentSamplerState(shaders.pdfTileSampler, index: 0)
-                    blitQuad(texture: base.texture, docRect: docFrame)
+                    // A margin extends the sheet, never the PDF's coordinate system.
+                    var sourceFrame = docFrame
+                    if entry.layout.page.rightMarginPoints > 0 {
+                        sourceFrame.size.width = CGFloat(entry.layout.page.widthPoints)
+                        let margin = CGRect(
+                            x: sourceFrame.maxX, y: docFrame.minY,
+                            width: docFrame.maxX - sourceFrame.maxX, height: docFrame.height
+                        )
+                        blitQuad(texture: whitePlaceholderTexture, docRect: margin)
+                    }
+                    blitQuad(texture: base.texture, docRect: sourceFrame)
                 } else if entry.layers == .pdf {
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
                     blitQuad(texture: whitePlaceholderTexture, docRect: docFrame)
@@ -1487,7 +1497,7 @@ final class MetalInkRenderer {
             marginColor: page.paperSurface.marginRGBA,
             tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
             tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
-            pageSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+            pageSize: SIMD2<Float>(page.canvasWidthPoints, page.heightPoints),
             spacing: page.template.spacingPoints,
             templateKind: UInt32(page.template.rawValue),
             pixelsPerPoint: pixelsPerPoint
@@ -1552,7 +1562,7 @@ final class MetalInkRenderer {
 
         var uniforms = InkPassUniforms(
             viewProj: viewProj,
-            paperSize: SIMD2<Float>(page.widthPoints, page.heightPoints),
+            paperSize: SIMD2<Float>(page.canvasWidthPoints, page.heightPoints),
             zoomScale: zoom,
             opacityScale: opacityScale,
             overrideColor: overrideColor,

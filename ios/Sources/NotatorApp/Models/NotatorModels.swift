@@ -630,6 +630,9 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
     public var updatedAt: Int64
     public var pdfAssetId: String? = nil
     public var pdfPageIndex: Int? = nil
+    public var rightMarginPoints: Float = 0
+
+    var canvasWidthPoints: Float { widthPoints + rightMarginPoints }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -642,6 +645,7 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         case updatedAt = "updated_at"
         case pdfAssetId = "pdf_asset_id"
         case pdfPageIndex = "pdf_page_index"
+        case rightMarginPoints = "right_margin_pt"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -694,6 +698,7 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         self.updatedAt = try c.decode(Int64.self, forKey: .updatedAt)
         self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
         self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
+        rightMarginPoints = try c.decodeIfPresent(Float.self, forKey: .rightMarginPoints) ?? 0
     }
 }
 
@@ -855,6 +860,7 @@ public struct ExportPageData: Codable, Sendable {
     public let strokes: [ExportStroke]
     public var pdfAssetId: String? = nil
     public var pdfPageIndex: Int? = nil
+    public var rightMarginPoints: Float = 0
 
     enum CodingKeys: String, CodingKey {
         case pageId = "page_id"
@@ -865,6 +871,7 @@ public struct ExportPageData: Codable, Sendable {
         case strokes
         case pdfAssetId = "pdf_asset_id"
         case pdfPageIndex = "pdf_page_index"
+        case rightMarginPoints = "right_margin_pt"
     }
 
     public var paperSurface: NotatorTokens.PaperSurface {
@@ -909,6 +916,7 @@ public struct ExportPageData: Codable, Sendable {
         self.strokes = try c.decode([ExportStroke].self, forKey: .strokes)
         self.pdfAssetId = try c.decodeIfPresent(String.self, forKey: .pdfAssetId)
         self.pdfPageIndex = try c.decodeIfPresent(Int.self, forKey: .pdfPageIndex)
+        rightMarginPoints = try c.decodeIfPresent(Float.self, forKey: .rightMarginPoints) ?? 0
     }
 }
 

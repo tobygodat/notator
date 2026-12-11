@@ -10,7 +10,7 @@ final class PageThumbnailCache {
 
     private let cache = NSCache<NSString, UIImage>()
     private var keysByPageId: [String: Set<NSString>] = [:]
-    private var pdfBackgroundByPageId: [String: (assetId: String, pageIndex: Int)?] = [:]
+    private var pageInfoById: [String: PageSummary] = [:]
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
@@ -28,7 +28,7 @@ final class PageThumbnailCache {
     }
 
     func invalidate(pageId: String) {
-        pdfBackgroundByPageId.removeValue(forKey: pageId)
+        pageInfoById.removeValue(forKey: pageId)
         guard let keys = keysByPageId.removeValue(forKey: pageId) else { return }
         for key in keys {
             cache.removeObject(forKey: key)
@@ -38,7 +38,7 @@ final class PageThumbnailCache {
     func invalidateAll() {
         cache.removeAllObjects()
         keysByPageId.removeAll(keepingCapacity: false)
-        pdfBackgroundByPageId.removeAll(keepingCapacity: false)
+        pageInfoById.removeAll(keepingCapacity: false)
     }
 
     func pdfBackground(
@@ -46,19 +46,10 @@ final class PageThumbnailCache {
         pageId: String?
     ) -> (assetId: String, pageIndex: Int)? {
         guard let pageId else { return nil }
-        if let cached = pdfBackgroundByPageId[pageId] {
-            return cached
-        }
-        let resolved: (assetId: String, pageIndex: Int)?
-        if let info = bridge.pageInfo(id: pageId),
-           let assetId = info.pdfAssetId,
-           let pageIndex = info.pdfPageIndex {
-            resolved = (assetId, pageIndex)
-        } else {
-            resolved = nil
-        }
-        pdfBackgroundByPageId[pageId] = resolved
-        return resolved
+        guard let info = pageInfoById[pageId] ?? bridge.pageInfo(id: pageId) else { return nil }
+        pageInfoById[pageId] = info
+        guard let assetId = info.pdfAssetId, let index = info.pdfPageIndex else { return nil }
+        return (assetId, index)
     }
 
     func thumbnail(
@@ -70,6 +61,7 @@ final class PageThumbnailCache {
         heightPt: Float,
         pdfAssetId: String? = nil,
         pdfPageIndex: Int? = nil,
+        rightMargin: Float? = nil,
         revision: Int,
         pointSize: CGSize,
         displayScale: CGFloat
@@ -100,18 +92,21 @@ final class PageThumbnailCache {
         let image = renderer.image { ctx in
             let cg = ctx.cgContext
             let rect = CGRect(origin: .zero, size: size)
-            let scaleX = size.width / CGFloat(max(widthPt, 1))
+            let margin = rightMargin ?? pageId.flatMap { pageInfoById[$0]?.rightMarginPoints } ?? 0
+            let scaleX = size.width / CGFloat(max(widthPt + margin, 1))
             let scaleY = size.height / CGFloat(max(heightPt, 1))
             let uniformScale = min(scaleX, scaleY)
 
             let isPDFPage: Bool
             if let resolvedPDF {
                 isPDFPage = true
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(rect)
                 PDFDocumentStore.shared.drawPDFPage(
                     assetId: resolvedPDF.assetId,
                     pageIndex: resolvedPDF.pageIndex,
                     in: cg,
-                    targetRect: rect
+                    targetRect: CGRect(x: 0, y: 0, width: CGFloat(widthPt) * scaleX, height: size.height)
                 )
             } else {
                 isPDFPage = false
@@ -352,6 +347,7 @@ struct PageVectorThumbnailView: View {
     let heightPt: Float
     var pdfAssetId: String? = nil
     var pdfPageIndex: Int? = nil
+    var rightMargin: Float? = nil
     var revision: Int = 0
 
     @Environment(\.displayScale) private var displayScale
@@ -368,6 +364,7 @@ struct PageVectorThumbnailView: View {
                     heightPt: heightPt,
                     pdfAssetId: pdfAssetId,
                     pdfPageIndex: pdfPageIndex,
+                    rightMargin: rightMargin,
                     revision: revision,
                     pointSize: geo.size,
                     displayScale: displayScale
@@ -1258,7 +1255,7 @@ struct PageSettingsPopover: View {
                     if let nb = store.activeNotebook {
                         ForEach(Array(nb.pages.enumerated()), id: \.element.id) { idx, page in
                             let selected = idx == store.activePageIndex
-                            let isLandscape = page.widthPoints > page.heightPoints
+                            let isLandscape = page.canvasWidthPoints > page.heightPoints
                             let thumbW: CGFloat = isLandscape ? 88 : 64
                             let thumbH: CGFloat = isLandscape ? 64 : 88
                             Button {
@@ -1274,6 +1271,7 @@ struct PageSettingsPopover: View {
                                         heightPt: page.heightPoints,
                                         pdfAssetId: page.pdfAssetId,
                                         pdfPageIndex: page.pdfPageIndex,
+                                        rightMargin: page.rightMarginPoints,
                                         revision: store.thumbnailRevision
                                     )
                                     .frame(width: thumbW, height: thumbH)
@@ -1575,6 +1573,26 @@ struct OverflowMenuPopover: View {
                 dismiss()
                 onImportPDFPages()
             }
+
+            menuActionRow(
+                title: "Scratch Paper",
+                symbol: "rectangle.righthalf.inset.filled",
+                isSelected: store.scratchPaper != nil
+            ) {
+                dismiss()
+                if store.scratchPaper == nil {
+                    store.openScratchPaper()
+                } else {
+                    store.closeScratchPaper()
+                }
+            }
+            .accessibilityHint("Opens a separate writing space saved with this notebook and left out of PDF exports.")
+
+            menuActionRow(title: "Extend Right Margin", symbol: "arrow.right.to.line") {
+                dismiss()
+                store.extendRightMargin()
+            }
+            .accessibilityHint("Adds more writing room to this page, included when you export it.")
 
             menuActionRow(
                 title: "Fit Page",

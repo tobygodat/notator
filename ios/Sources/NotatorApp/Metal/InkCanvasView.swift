@@ -894,6 +894,7 @@ final class MetalInkCanvasUIView: UIView {
                     old.heightPoints != p.heightPoints
                 if old.paperSurface != p.paperSurface ||
                     old.template != p.template ||
+                    old.rightMarginPoints != p.rightMarginPoints ||
                     pdfChanged
                 {
                     if p.id == activePage.id {
@@ -937,12 +938,12 @@ final class MetalInkCanvasUIView: UIView {
 
     private func rebuildPageLayouts() {
         let list = pages.isEmpty ? [currentPage] : pages
-        let maxW = list.reduce(CGFloat(100)) { max($0, CGFloat($1.widthPoints)) }
+        let maxW = list.reduce(CGFloat(100)) { max($0, CGFloat($1.canvasWidthPoints)) }
         var layouts: [PageLayoutFrame] = []
         layouts.reserveCapacity(list.count)
         var cursorY: CGFloat = 0
         for (idx, p) in list.enumerated() {
-            let w = CGFloat(max(p.widthPoints, 100))
+            let w = CGFloat(max(p.canvasWidthPoints, 100))
             let h = CGFloat(max(p.heightPoints, 100))
             let x = (maxW - w) * 0.5
             layouts.append(
@@ -986,7 +987,7 @@ final class MetalInkCanvasUIView: UIView {
             docFrame: CGRect(
                 x: 0,
                 y: 0,
-                width: CGFloat(max(currentPage.widthPoints, 100)),
+                width: CGFloat(max(currentPage.canvasWidthPoints, 100)),
                 height: CGFloat(max(currentPage.heightPoints, 100))
             ),
             index: 0
@@ -1335,10 +1336,26 @@ final class MetalInkCanvasUIView: UIView {
         }
     }
 
+    func revealRightMargin(addedWidth: CGFloat) {
+        guard bounds.width > 10, bounds.height > 10 else { return }
+        stopCameraPhysics()
+        let usable = usableViewportRect()
+        let zoom = min(camera.zoom, usable.width / (addedWidth + 80))
+        let offset = CGPoint(
+            x: usable.maxX - activePageLayout.docFrame.maxX * zoom,
+            y: usable.midY - (usable.midY - camera.offset.y) * zoom / camera.zoom
+        )
+        animateOrApplyCamera(
+            targetZoom: zoom,
+            targetOffset: clampedOffsetRange(for: zoom).clamp(offset),
+            animated: window != nil && !UIAccessibility.isReduceMotionEnabled
+        )
+    }
+
     func viewportCenterInActivePage() -> CGPoint {
         let usable = usableViewportRect()
         let localPt = screenToActivePage(CGPoint(x: usable.midX, y: usable.midY))
-        let maxW = max(CGFloat(currentPage.widthPoints) - 16, 16)
+        let maxW = max(CGFloat(currentPage.canvasWidthPoints) - 16, 16)
         let maxH = max(CGFloat(currentPage.heightPoints) - 16, 16)
         return CGPoint(
             x: min(max(localPt.x, 16), maxW),
@@ -1470,7 +1487,10 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private var maxAllowedZoom: CGFloat {
-        max(fitPageZoom * CanvasCamera.maxZoom, fitWidthZoom * 3.5)
+        let normal = max(fitPageZoom * CanvasCamera.maxZoom, fitWidthZoom * 3.5)
+        guard currentPage.rightMarginPoints > 0 else { return normal }
+        // A growing sheet should never force small handwriting to stay zoomed out.
+        return max(normal, bounds.width / CGFloat(max(currentPage.widthPoints, 100)) * 3.5)
     }
 
     func usableViewportRect(excludingWritingStrip: Bool) -> CGRect {
@@ -1489,6 +1509,9 @@ final class MetalInkCanvasUIView: UIView {
         writingStripBottomInset: CGFloat? = nil
     ) -> CGRect {
         let viewSize = size ?? bounds.size
+        if store?.isScratchPaper == true {
+            return CGRect(origin: .zero, size: viewSize).insetBy(dx: 10, dy: 10)
+        }
         let sa = safeArea ?? safeAreaInsets
         let edge = dockEdge ?? self.dockEdge
         let stripBottom = max(writingStripBottomInset ?? self.writingStripReservedBottomHeight, 0)
@@ -1523,7 +1546,7 @@ final class MetalInkCanvasUIView: UIView {
         for usable: CGRect,
         viewportWidth: CGFloat? = nil
     ) -> (fitPage: CGFloat, fitWidth: CGFloat) {
-        let pageW = CGFloat(max(currentPage.widthPoints, 100))
+        let pageW = CGFloat(max(currentPage.canvasWidthPoints, 100))
         let pageH = CGFloat(max(currentPage.heightPoints, 100))
         let fullW = max(viewportWidth ?? bounds.width, usable.width)
         let fitPage = min(usable.width / pageW, usable.height / pageH)
@@ -2259,6 +2282,7 @@ final class MetalInkCanvasUIView: UIView {
             currentTime: now,
             lockedTileZoom: lockedTileZoom,
             allowTilePrefetch: !isStrokeActive && !isCameraMoving,
+            pruneCache: store?.isScratchPaper != true,
             allowPDFDetailUpgrade: !isCameraMoving && !isStrokeActive,
             scrollDirectionHint: scrollDirectionHint,
             fastStampDirtyRect: fastStampRect,

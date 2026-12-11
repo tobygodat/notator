@@ -419,6 +419,7 @@ struct ExportPage {
     template: u32,
     pdf_asset_id: Option<String>,
     pdf_page_index: Option<i32>,
+    right_margin_pt: f32,
     strokes: Vec<ExportStroke>,
 }
 
@@ -717,6 +718,11 @@ impl NotatorEngine {
         }
         self.cancel_page_saves(page_id);
         self.storage.delete_page(page_id)
+    }
+
+    pub fn extend_right_margin(&mut self, page_id: &str, margin_pt: f32) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.extend_right_margin(page_id, margin_pt)
     }
 
     pub fn set_page_appearance(
@@ -2729,6 +2735,7 @@ impl NotatorEngine {
             template: info.template,
             pdf_asset_id: info.pdf_asset_id,
             pdf_page_index: info.pdf_page_index,
+            right_margin_pt: info.right_margin_pt,
             strokes: export_strokes,
         };
         serde_json::to_string(&doc).map_err(|e| format!("json serialize error: {e}"))

@@ -16,7 +16,7 @@ public struct WritingStripPageMetrics: Equatable, Sendable {
     public static func metrics(for page: PageSummary) -> WritingStripPageMetrics {
         metrics(
             pageSize: CGSize(
-                width: CGFloat(max(page.widthPoints, 100)),
+                width: CGFloat(max(page.canvasWidthPoints, 100)),
                 height: CGFloat(max(page.heightPoints, 100))
             ),
             template: page.template,
@@ -222,7 +222,7 @@ public struct WritingStripState: Equatable, Sendable {
         savedOrigin: CGPoint? = nil
     ) -> WritingStripState {
         let size = CGSize(
-            width: CGFloat(max(page.widthPoints, 100)),
+            width: CGFloat(max(page.canvasWidthPoints, 100)),
             height: CGFloat(max(page.heightPoints, 100))
         )
         let z = clampedZoom(zoom)

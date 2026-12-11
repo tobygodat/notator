@@ -26,9 +26,11 @@ public final class NotatorBridge {
     private var handle: EngineHandle?
     private var engine: OpaquePointer? { handle?.raw }
     private let decoder = JSONDecoder()
+    let databaseURL: URL
 
     public init(databaseURL: URL? = nil) {
         let url = databaseURL ?? Self.defaultDatabaseURL()
+        self.databaseURL = url
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
@@ -311,6 +313,12 @@ public final class NotatorBridge {
     public func deletePage(id: String) -> Bool {
         guard let engine else { return false }
         return id.withCString { notator_page_delete(engine, $0) }
+    }
+
+    @discardableResult
+    func extendRightMargin(pageId: String, to points: Float) -> Bool {
+        guard let engine else { return false }
+        return pageId.withCString { notator_page_extend_right_margin(engine, $0, points) }
     }
 
     @discardableResult

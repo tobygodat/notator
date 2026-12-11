@@ -73,11 +73,19 @@ struct EditorCanvasScreen: View {
                 + (dock.edge == .bottom ? NotatorTokens.Layout.penDockHeight + 12 : 8)
             ZStack {
                 // 1. Edge-to-edge 120Hz Metal paper canvas (isolated from chrome state)
+                let split = ScratchPaperLayout(size: geo.size, dock: dock.edge)
                 IsolatedInkCanvasHost(
                     store: store,
                     dockEdge: dock.edge,
                     writingStripReservedBottomHeight: dock.stripReserved
                 )
+                .padding(.trailing, store.scratchPaper == nil ? 0 : split.trailing)
+                .padding(.bottom, store.scratchPaper == nil ? 0 : split.bottom)
+
+                if let paper = store.scratchPaper {
+                    ScratchPaperPanel(store: store, paper: paper, layout: split)
+                        .transition(.opacity)
+                }
 
                 // 2. Lasso Selection floating action pill (46pt height, 44x44pt buttons + inline recolor strip)
                 if store.lassoSelectedCount > 0, let selRect = store.lassoSelectionScreenRect {
@@ -368,6 +376,7 @@ struct EditorCanvasScreen: View {
                 }
             }
             .coordinateSpace(name: "NotatorChrome")
+            .animation(.easeOut(duration: 0.15), value: store.scratchPaper != nil)
             .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
             .onChange(of: store.currentRelativeZoom) { _, newZoom in
                 updateZoomPillVisibility(relativeZoom: newZoom, interacting: store.isZoomInteracting)

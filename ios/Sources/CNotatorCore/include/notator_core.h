@@ -259,6 +259,7 @@ bool  notator_page_set_pdf_background(
     int32_t        pdf_page_index
 );
 bool  notator_page_delete(NotatorEngine *engine, const char *page_id);
+bool  notator_page_extend_right_margin(NotatorEngine *engine, const char *page_id, float margin_pt);
 bool  notator_page_set_appearance(
     NotatorEngine       *engine,
     const char          *page_id,

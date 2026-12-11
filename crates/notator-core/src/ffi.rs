@@ -676,6 +676,32 @@ pub unsafe extern "C" fn notator_page_delete(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_extend_right_margin(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    margin_pt: f32,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        match engine.extend_right_margin(pid, margin_pt) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_set_appearance(
     engine: *mut NotatorEngine,
     page_id: *const c_char,

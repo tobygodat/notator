@@ -361,7 +361,7 @@ final class WritingStripCanvasUIView: UIView {
             page.template != currentPage.template ||
             page.pdfAssetId != currentPage.pdfAssetId ||
             page.pdfPageIndex != currentPage.pdfPageIndex ||
-            page.widthPoints != currentPage.widthPoints ||
+            page.canvasWidthPoints != currentPage.canvasWidthPoints ||
             page.heightPoints != currentPage.heightPoints
 
         if pageIdChanged {
@@ -385,7 +385,7 @@ final class WritingStripCanvasUIView: UIView {
         } else if pageAppearanceChanged {
             currentPage = page
             stripState.pageSize = CGSize(
-                width: CGFloat(max(page.widthPoints, 100)),
+                width: CGFloat(max(page.canvasWidthPoints, 100)),
                 height: CGFloat(max(page.heightPoints, 100))
             )
             stripState.template = page.template
@@ -721,7 +721,7 @@ final class WritingStripCanvasUIView: UIView {
             docFrame: CGRect(
                 x: 0,
                 y: 0,
-                width: CGFloat(max(currentPage.widthPoints, 100)),
+                width: CGFloat(max(currentPage.canvasWidthPoints, 100)),
                 height: CGFloat(max(currentPage.heightPoints, 100))
             ),
             index: 0
