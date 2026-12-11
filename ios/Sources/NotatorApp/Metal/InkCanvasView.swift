@@ -3420,7 +3420,7 @@ final class MetalInkCanvasUIView: UIView {
                         pinchGesture.isEnabled = false
                         pinchGesture.isEnabled = true
                     }
-                    store?.commitActivePageOpenIfNeeded()
+                    guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
                     let pagePt = screenToActivePage(viewPt)
                     beginLassoDrag(mode: hitMode, touch: lassoTouch, pagePt: pagePt)
                     return
@@ -3482,10 +3482,9 @@ final class MetalInkCanvasUIView: UIView {
             let metrics = computeFitMetrics(for: usableViewportRect(), viewportWidth: bounds.width)
             fitPageZoom = metrics.fitPage
             fitWidthZoom = metrics.fitWidth
-            store?.syncActivePageFromScroll(index: hitLayout.index)
-        } else {
-            store?.commitActivePageOpenIfNeeded()
+            store?.updateVisiblePageIndexDuringScroll(index: hitLayout.index)
         }
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
 
         // Clear any lingering lasso selection if starting a new lasso loop outside the selection
         if toolSettings.activeTool == .lasso && bridge.lassoSelectedCount() > 0 {

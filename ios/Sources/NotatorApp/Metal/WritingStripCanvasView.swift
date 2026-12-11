@@ -474,6 +474,7 @@ final class WritingStripCanvasUIView: UIView {
         guard viewPoints.count >= 2, bounds.width > 10, bounds.height > 10 else {
             return .none
         }
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return .none }
         if isAnimatingGlide {
             finishGlideImmediately()
         }
@@ -949,9 +950,9 @@ final class WritingStripCanvasUIView: UIView {
             }
         }
 
+        guard store?.commitActivePageOpenIfNeeded(for: currentPage.id) == true else { return }
         if isAnimatingGlide {
-            store?.commitActivePageOpenIfNeeded()
-        finishGlideImmediately()
+            finishGlideImmediately()
         }
         cancelAutoAdvanceTimer()
 
@@ -1029,7 +1030,7 @@ final class WritingStripCanvasUIView: UIView {
         let res = bridge.strokeAppend(coalescedScratch)
 
         predictedScratch.removeAll(keepingCapacity: true)
-        if let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
+        if toolSettings.reduceLatency, let predicted = event?.predictedTouches(for: touch), !predicted.isEmpty {
             for pTouch in predicted {
                 predictedScratch.append(makeInputSample(from: pTouch, camera: cam, isPredicted: true))
             }

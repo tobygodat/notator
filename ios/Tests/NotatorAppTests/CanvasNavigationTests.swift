@@ -123,6 +123,48 @@ final class CanvasNavigationTests: XCTestCase {
         override func location(in view: UIView?) -> CGPoint { point }
     }
 
+    private final class PredictionEvent: UIEvent {
+        var requests = 0
+        override func predictedTouches(for touch: UITouch) -> [UITouch]? {
+            requests += 1
+            return nil
+        }
+    }
+
+    func testStripContactWhileScrollingRespectsPredictionSettingAndKeepsPageUntilLift() throws {
+        try withNotebook { store in
+            let first = try XCTUnwrap(store.activePage)
+            store.addPageToActiveNotebook()
+            let second = try XCTUnwrap(store.activePage)
+            store.selectPage(at: 0)
+            let strip = WritingStripCanvasUIView(store: store, page: second)
+            store.attachWritingStripView(strip)
+            defer { strip.tearDown() }
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            strip.toolSettings.drawWithFinger = true
+            strip.toolSettings.reduceLatency = false
+            store.updateVisiblePageIndexDuringScroll(index: 1)
+            let finger = Finger()
+            finger.point = CGPoint(x: 120, y: 80)
+            strip.touchesBegan([finger], with: nil)
+            XCTAssertTrue(store.isWritingStripStrokeActive)
+            let event = PredictionEvent()
+            finger.point.x += 60
+            strip.touchesMoved([finger], with: event)
+            XCTAssertEqual(event.requests, 0)
+            strip.toolSettings.reduceLatency = true
+            finger.point.x += 60
+            strip.touchesMoved([finger], with: event)
+            XCTAssertEqual(event.requests, 1)
+            store.commitActivePageOpenIfNeeded()
+            strip.touchesEnded([finger], with: nil)
+            XCTAssertFalse(store.isWritingStripStrokeActive)
+            XCTAssertEqual(try XCTUnwrap(store.bridge.exportPageStrokes(pageId: first.id)).strokes.count, 0)
+            XCTAssertEqual(try XCTUnwrap(store.bridge.exportPageStrokes(pageId: second.id)).strokes.count, 1)
+        }
+    }
+
     func testRulerTouchDoesNotSwallowGestureCancellation() throws {
         try withNotebook { store in
             for pinchFirst in [false, true] {

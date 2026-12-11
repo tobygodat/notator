@@ -432,10 +432,7 @@ public final class NotatorStore {
         lassoSelectionScreenRect = nil
 
         openedBridgePageId = nil
-        if let page = activePage, bridge.openPage(id: page.id) {
-            openedBridgePageId = page.id
-            syncBrush()
-            refreshUndoRedoState(markThumbnailDirty: false)
+        if commitActivePageOpenIfNeeded() {
             canvasRevision &+= 1
         }
     }
@@ -566,14 +563,21 @@ public final class NotatorStore {
         }
     }
 
-    /// Ensures the Rust engine has `activePage` opened (called on scroll settle, stroke start, or edits).
-    public func commitActivePageOpenIfNeeded() {
-        guard let page = activePage, openedBridgePageId != page.id else { return }
+    /// A scrolling surface can display a new page before the engine has switched to it.
+    @discardableResult
+    public func commitActivePageOpenIfNeeded(for expectedPageId: String? = nil) -> Bool {
+        guard !isMainCanvasStrokeActive, !isWritingStripStrokeActive,
+              let page = activePage, expectedPageId == nil || page.id == expectedPageId else { return false }
+        if openedBridgePageId == page.id { return true }
         enqueuePendingPageSave()
-        guard bridge.openPage(id: page.id) else { return }
+        guard bridge.openPage(id: page.id) else {
+            showWhisper("Couldn’t open page. Try again.")
+            return false
+        }
         openedBridgePageId = page.id
         syncBrush()
         refreshUndoRedoState(markThumbnailDirty: false)
+        return true
     }
 
     public func syncActivePageFromScroll(index: Int) {
@@ -642,12 +646,7 @@ public final class NotatorStore {
             activeNotebook = refreshed
             let nextIndex = max(0, refreshed.pages.count - 1)
             activePageIndex = nextIndex
-            if refreshed.pages.indices.contains(nextIndex) {
-                let pageId = refreshed.pages[nextIndex].id
-                _ = bridge.openPage(id: pageId)
-                openedBridgePageId = pageId
-                syncBrush()
-                refreshUndoRedoState(markThumbnailDirty: false)
+            if commitActivePageOpenIfNeeded() {
                 lassoSelectedCount = 0
                 lassoSelectionScreenRect = nil
                 canvasView?.scrollToPage(at: nextIndex, animated: true)
@@ -692,12 +691,7 @@ public final class NotatorStore {
             activeNotebook = refreshed
             let nextIndex = max(0, refreshed.pages.count - 1)
             activePageIndex = nextIndex
-            if refreshed.pages.indices.contains(nextIndex) {
-                let pageId = refreshed.pages[nextIndex].id
-                _ = bridge.openPage(id: pageId)
-                openedBridgePageId = pageId
-                syncBrush()
-                refreshUndoRedoState(markThumbnailDirty: false)
+            if commitActivePageOpenIfNeeded() {
                 lassoSelectedCount = 0
                 lassoSelectionScreenRect = nil
                 canvasView?.scrollToPage(at: nextIndex, animated: true)
@@ -727,7 +721,7 @@ public final class NotatorStore {
     }
 
     public func clearActivePage() {
-        commitActivePageOpenIfNeeded()
+        guard commitActivePageOpenIfNeeded() else { return }
         let dirty = bridge.clearPage()
         flushPendingPageSave(force: true)
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
@@ -837,16 +831,13 @@ public final class NotatorStore {
                 activeNotebook = refreshed
                 let targetIndex = min(firstAppendedIndex, max(0, refreshed.pages.count - 1))
                 activePageIndex = targetIndex
-                if refreshed.pages.indices.contains(targetIndex) {
-                    let pageId = refreshed.pages[targetIndex].id
-                    _ = bridge.openPage(id: pageId)
-                    openedBridgePageId = pageId
-                    syncBrush()
-                    refreshUndoRedoState(markThumbnailDirty: false)
-                    lassoSelectedCount = 0
-                    lassoSelectionScreenRect = nil
-                    canvasView?.scrollToPage(at: targetIndex, animated: true)
+                guard commitActivePageOpenIfNeeded() else {
+                    reloadLibrary()
+                    return
                 }
+                lassoSelectedCount = 0
+                lassoSelectionScreenRect = nil
+                canvasView?.scrollToPage(at: targetIndex, animated: true)
             }
             reloadLibrary()
             let count = info.pageSizes.count
@@ -1120,8 +1111,7 @@ public final class NotatorStore {
     }
 
     public func performUndo(showWhisperIfHidden: Bool = false) {
-        commitActivePageOpenIfNeeded()
-        guard bridge.canUndo() else { return }
+        guard commitActivePageOpenIfNeeded(), bridge.canUndo() else { return }
         let dirty = bridge.undo()
         scheduleDebouncedPageSave()
         if lassoSelectedCount != 0 || lassoSelectionScreenRect != nil {
@@ -1138,8 +1128,7 @@ public final class NotatorStore {
     }
 
     public func performRedo(showWhisperIfHidden: Bool = false) {
-        commitActivePageOpenIfNeeded()
-        guard bridge.canRedo() else { return }
+        guard commitActivePageOpenIfNeeded(), bridge.canRedo() else { return }
         let dirty = bridge.redo()
         scheduleDebouncedPageSave()
         if lassoSelectedCount != 0 || lassoSelectionScreenRect != nil {
@@ -1156,6 +1145,7 @@ public final class NotatorStore {
     }
 
     public func deleteLassoSelection() {
+        guard commitActivePageOpenIfNeeded() else { return }
         let dirty = bridge.lassoDeleteSelected()
         scheduleDebouncedPageSave()
         lassoSelectedCount = 0
@@ -1167,7 +1157,7 @@ public final class NotatorStore {
     }
 
     public func recolorLassoSelection(swatchIndex: Int) {
-        guard NotatorTokens.inkSwatches.indices.contains(swatchIndex) else { return }
+        guard NotatorTokens.inkSwatches.indices.contains(swatchIndex), commitActivePageOpenIfNeeded() else { return }
         let surface = activePage?.paperSurface ?? .warmAlabaster
         let rgba = NotatorTokens.inkSwatches[swatchIndex].rgbaFloat(for: surface, alpha: -1.0)
         // Pass a = -1.0 so Rust lasso_recolor preserves each stroke's existing alpha (e.g. highlighter translucency).
@@ -1179,6 +1169,7 @@ public final class NotatorStore {
     }
 
     public func copyLassoSelection() {
+        guard commitActivePageOpenIfNeeded() else { return }
         let count = bridge.lassoCopy()
         lassoHasClipboard = bridge.lassoHasClipboard()
         guard count > 0 else { return }
@@ -1186,6 +1177,7 @@ public final class NotatorStore {
     }
 
     public func duplicateLassoSelection() {
+        guard commitActivePageOpenIfNeeded() else { return }
         let dirty = bridge.lassoDuplicate(offsetX: 22, offsetY: 22)
         scheduleDebouncedPageSave()
         lassoSelectedCount = bridge.lassoSelectedCount()
@@ -1196,7 +1188,7 @@ public final class NotatorStore {
     }
 
     public func pasteLassoAtViewportCenter() {
-        commitActivePageOpenIfNeeded()
+        guard commitActivePageOpenIfNeeded() else { return }
         guard bridge.lassoHasClipboard() else {
             lassoHasClipboard = false
             return
