@@ -682,7 +682,10 @@ final class InkShaderLibrary {
         }
 
         float aa = max(0.55 / max(u.pixelsPerPoint, 0.25), 0.04);
-        float lineHalf = max(0.36, 0.5 / max(u.pixelsPerPoint, 0.5));
+        // At strip magnification, keep guidelines quieter than a fine nib.
+        // Template pitch and baselines remain fixed in page space.
+        float detail = smoothstep(2.25, 8.0, u.pixelsPerPoint);
+        float lineHalf = max(mix(0.36, 0.19, detail), 0.5 / max(u.pixelsPerPoint, 0.5));
         float sp = u.spacing;
 
         bool inBody = (pagePos.x >= 24.0 && pagePos.x <= u.pageSize.x - 24.0 &&
@@ -693,7 +696,7 @@ final class InkShaderLibrary {
                 float2 cell = fmod(pagePos, sp);
                 float2 delta = cell - float2(sp * 0.5);
                 float dist = length(delta);
-                float dotRadius = 0.85;
+                float dotRadius = mix(0.85, 0.52, detail);
                 float mask = 1.0 - smoothstep(dotRadius - aa, dotRadius + aa, dist);
                 color = mix(color, u.ruleColor, mask * 0.95);
             }

@@ -26,7 +26,10 @@ private final class TrialEngine {
             defer { _ = notator_stroke_cancel(engine) }
             trial.samples.withUnsafeBufferPointer { samples in
                 guard samples.count > 1, let start = samples.baseAddress else { return }
-                _ = notator_stroke_append(engine, start.advanced(by: 1), samples.count - 1)
+                // Stay inside the live smoothing window, even for a long connected word.
+                for i in stride(from: 1, to: samples.count, by: 16) {
+                    _ = notator_stroke_append(engine, start.advanced(by: i), min(16, samples.count - i))
+                }
             }
             var count = 0
             guard let vertices = notator_active_vertices(engine, &count) else { continue }

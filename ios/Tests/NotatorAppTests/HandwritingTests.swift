@@ -178,6 +178,22 @@ final class HandwritingTests: XCTestCase {
                 XCTAssertLessThanOrEqual(fitted.height, size.height)
                 XCTAssertLessThanOrEqual(fitted.width, size.width)
                 XCTAssertGreaterThanOrEqual(fitted.height, 2 * 44)
+                if tool == .pen {
+                    let window = UIWindow(frame: CGRect(origin: .zero, size: fitted))
+                    window.rootViewController = host
+                    window.isHidden = false
+                    defer { window.isHidden = true }
+                    host.view.frame = window.bounds
+                    host.view.layoutIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                    let image = UIGraphicsImageRenderer(size: fitted).image { context in
+                        window.layer.render(in: context.cgContext)
+                    }
+                    let capture = XCTAttachment(image: image)
+                    capture.name = "Writing tools at " + String(Int(size.width))
+                    capture.lifetime = .keepAlways
+                    add(capture)
+                }
             }
         }
     }

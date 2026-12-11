@@ -556,7 +556,7 @@ struct ToolSettingsPopover: View {
             }
         } label: {
             VStack(spacing: 4) {
-                HStack(spacing: 5) {
+                HStack(spacing: 3) {
                     Circle()
                         .fill(dotColor)
                         .frame(width: dotDiameter, height: dotDiameter)
@@ -566,6 +566,7 @@ struct ToolSettingsPopover: View {
                         .font(NotatorTokens.Typography.sectionLabel)
                         .foregroundStyle(isActive ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
 
                 Text(String(format: "%.1f mm", preset.widthMm))
@@ -575,7 +576,7 @@ struct ToolSettingsPopover: View {
             }
             .frame(maxWidth: .infinity)
             .frame(minHeight: 48)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 3)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(isActive ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)

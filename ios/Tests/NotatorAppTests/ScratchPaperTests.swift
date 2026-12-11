@@ -64,6 +64,7 @@ final class ScratchPaperTests: XCTestCase {
             XCTAssertEqual(paper.toolSettings.penTip, .fineliner)
             paper.selectTool(.pencil)
             XCTAssertEqual(store.toolSettings.activeTool, .pencil)
+            XCTAssertFalse(store.notebookShortcuts.contains { $0.id == paper.activeNotebook?.id })
             let pad = try canvas(paper, width: 380)
             try write(pad, from: CGPoint(x: 78, y: 120))
             XCTAssertEqual(paper.bridge.pageStrokeCount(), 1)
@@ -90,6 +91,28 @@ final class ScratchPaperTests: XCTestCase {
             XCTAssertNil(reopened.scratchPaper)
             reopened.openScratchPaper()
             XCTAssertEqual(reopened.scratchPaper?.bridge.pageStrokeCount(), 0)
+        }
+    }
+
+    func testTemporaryEraserFollowsTheSharedDockWithoutSavingIt() throws {
+        try withStore { store, _, _ in
+            let main = try canvas(store)
+            store.selectTool(.pen)
+            store.openScratchPaper()
+            let paper = try XCTUnwrap(store.scratchPaper)
+            let pad = try canvas(paper, width: 380)
+            // Tapping the active pen opened its settings. A hold must not
+            // change tools behind a popover, and must work after dismissal.
+            XCTAssertEqual(store.activePopover, .toolSettings(.pen))
+            store.beginTemporaryEraser()
+            XCTAssertFalse(store.isUsingTemporaryEraser)
+            store.dismissPopoverIfNeeded()
+            store.beginTemporaryEraser()
+            XCTAssertEqual(pad.toolSettings.activeTool, .eraser)
+            XCTAssertEqual(main.toolSettings.activeTool, .eraser)
+            store.endTemporaryEraser()
+            XCTAssertEqual(paper.toolSettings.activeTool, .pen)
+            XCTAssertEqual(store.toolSettings.activeTool, .pen)
         }
     }
 

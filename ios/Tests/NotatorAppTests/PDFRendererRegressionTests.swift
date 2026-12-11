@@ -53,8 +53,7 @@ final class PDFRendererRegressionTests: XCTestCase {
         blocker.commit()
         defer { event.signaledValue = 1 }
         // Safety release if a regression reintroduces a blocking main-thread wait.
-        nonisolated(unsafe) let gate = event
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { gate.signaledValue = 1 }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { event.signaledValue = 1 }
         for id in 0..<3 {
             let result = renderer.render(into: layer, acquireDrawable: {
                 acquisitions += 1
@@ -853,6 +852,28 @@ final class PDFRendererRegressionTests: XCTestCase {
         let target = makeOffscreenTexture(device: device, width: 2048, height: 2732)
         _ = fixture.renderer.renderOffscreen(into: target, state: frame)
         XCTAssertEqual(fixture.renderer.renderOffscreen(into: target, state: frame).dirtyTileCount, 0)
+    }
+
+    func testMagnifiedRulesKeepTheirBaselineWithoutBecomingWideBands() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.pdfAssetId = nil
+        page.pdfPageIndex = nil
+        page.template = .ruledStandard
+        let size = CGSize(width: 180, height: 120)
+        let target = makeOffscreenTexture(device: device, width: 360, height: 240)
+        var frame = makeFrameState(
+            page: page, camera: CanvasCamera(offset: CGPoint(x: 0, y: -196), zoom: 4),
+            viewSize: size, bridge: fixture.bridge
+        )
+        frame.contentScale = 2
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        // The first line sits at 64 page points, or y=120 pixels.
+        let paper = readPixel(target, x: 180, y: 105)
+        XCTAssertGreaterThan(readPixel(target, x: 180, y: 120).maxChannelDelta(from: paper), 12)
+        XCTAssertLessThan(readPixel(target, x: 180, y: 123).maxChannelDelta(from: paper), 8)
     }
 
     func testFinePrecisionCursorNeverInflatesToAWholeStrokeEraser() throws {
