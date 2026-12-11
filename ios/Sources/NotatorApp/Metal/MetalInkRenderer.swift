@@ -63,7 +63,6 @@ final class MetalInkRenderer {
     private var lastKeptPageIds: Set<String> = []
     private var pdfKeepPageIdsScratch: Set<String> = []
     private var lastPDFKeptPageIds: Set<String> = []
-    private var lastVisiblePageIds: Set<String> = []
     private var mipmapPendingTexturesScratch: [MTLTexture] = []
     private var lassoPointsScratch: [SIMD2<Float>] = []
 
@@ -421,7 +420,7 @@ final class MetalInkRenderer {
             if layouts[i].docFrame.intersects(visibleDocRect) {
                 if i < minVisibleIdx { minVisibleIdx = i }
                 if i > maxVisibleIdx { maxVisibleIdx = i }
-                visiblePageIdsScratch.insert(layouts[i].page.id)
+                if layouts[i].page.hasPDFBackground { visiblePageIdsScratch.insert(layouts[i].page.id) }
             }
         }
 
@@ -497,9 +496,8 @@ final class MetalInkRenderer {
             pdfTextureCache.prunePages(keeping: pdfKeepPageIdsScratch)
             lastPDFKeptPageIds = pdfKeepPageIdsScratch
         }
-        if state.pruneCache && visiblePageIdsScratch != lastVisiblePageIds {
+        if state.pruneCache {
             pdfTextureCache.updateVisiblePages(visiblePageIdsScratch)
-            lastVisiblePageIds = visiblePageIdsScratch
         }
 
         let tileStart = CACurrentMediaTime()

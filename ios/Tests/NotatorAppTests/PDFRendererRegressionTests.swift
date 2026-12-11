@@ -510,6 +510,105 @@ final class PDFRendererRegressionTests: XCTestCase {
         return try XCTUnwrap(ready(), "PDF worker did not finish before the deadline")
     }
 
+    func testCappedPDFDetailSettlesUntilPanLeavesItsCoverage() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        let visible = CGRect(x: 135.25, y: 268, width: 341.5, height: 256)
+        func detail(_ rect: CGRect, upgrade: Bool = true) -> PDFDetailTexture? {
+            cache.detailTexture(for: fixture.page0, visibleLocalRect: rect, requiredPixelsPerPoint: 8,
+                                basePixelsPerPoint: base.pixelsPerPoint, allowRequest: upgrade)
+        }
+
+        XCTAssertNil(detail(visible, upgrade: false))
+        XCTAssertEqual(cache.detailSubmissions, 0)
+        for _ in 0..<3 { XCTAssertNil(detail(visible)) }
+        XCTAssertEqual(cache.detailSubmissions, 1)
+        let first = try await waitForTexture { detail(visible, upgrade: false) }
+        XCTAssertGreaterThan(first.pixelsPerPoint, base.pixelsPerPoint)
+        XCTAssertLessThan(first.pixelsPerPoint, 8 * 0.85)
+        for _ in 0..<3 { XCTAssertTrue(detail(visible) === first) }
+        XCTAssertEqual(cache.detailSubmissions, 1)
+        XCTAssertEqual(installs, 1)
+
+        let moved = visible.offsetBy(dx: 0, dy: 150)
+        _ = detail(moved)
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        let second = try await waitForTexture {
+            detail(moved, upgrade: false).flatMap { $0.pageRect.contains(moved) ? $0 : nil }
+        }
+        XCTAssertTrue(detail(moved) === second)
+        XCTAssertEqual(installs, 2)
+        XCTAssertEqual(cache.detailSubmissions, 2)
+
+        var replacement = fixture.page0
+        replacement.pdfPageIndex = 2
+        XCTAssertNil(cache.detailTexture(for: replacement, visibleLocalRect: moved, requiredPixelsPerPoint: 8,
+                                         basePixelsPerPoint: base.pixelsPerPoint, allowRequest: false))
+    }
+
+    func testPDFDetailSettlesAcrossTwoVisiblePagesWithinBudget() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let top = fixture.page0
+        let bottom = PageSummary(id: "next", notebookId: fixture.notebookId, pageIndex: 1,
+                                 pdfAssetId: fixture.imported.assetId, pdfPageIndex: 2)
+        cache.prunePages(keeping: [top.id, bottom.id])
+        cache.updateVisiblePages([top.id, bottom.id])
+        let first = try await waitForTexture { cache.baseTexture(for: top, priority: 0) }
+        let second = try await waitForTexture { cache.baseTexture(for: bottom, priority: 0) }
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        // Center the 24 pt gap so each page shows exactly 612 × 228 page points.
+        var frame = makeFrameState(page: top, camera: CanvasCamera(offset: CGPoint(x: 22.4, y: -902.4), zoom: 1.6),
+                                   viewSize: CGSize(width: 1024, height: 768), bridge: fixture.bridge)
+        frame.pageLayouts = [
+            PageLayoutFrame(page: top, docFrame: CGRect(x: 0, y: 0, width: 612, height: 792), index: 0),
+            PageLayoutFrame(page: bottom, docFrame: CGRect(x: 0, y: 816, width: 612, height: 792), index: 1)
+        ]
+        frame.contentScale = 2
+        let target = makeOffscreenTexture(device: device, width: 2048, height: 1536)
+        for _ in 0..<2 { fixture.renderer.renderOffscreen(into: target, state: frame) }
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        _ = try await waitForTexture { installs >= 2 ? true : nil }
+        for _ in 0..<3 { fixture.renderer.renderOffscreen(into: target, state: frame) }
+        XCTAssertEqual(cache.detailSubmissions, 2)
+        XCTAssertEqual(installs, 2)
+        XCTAssertLessThanOrEqual(cache.currentMemoryBytes - first.byteCost - second.byteCost, PDFTextureCache.maxDetailMemoryBytes)
+
+        // A memory warning clears cache membership without changing the renderer's viewport.
+        cache.evictAll()
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        _ = try await waitForTexture { cache.detailCompletions == 4 ? true : nil }
+        fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(cache.detailSubmissions, 4)
+        XCTAssertEqual(installs, 6, "Two base pages and both details should recover")
+    }
+
+    func testPDFDetailCompletionAfterLeavingViewportIsIgnored() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let cache = fixture.renderer.pdfTextureCache
+        let base = try await loadBaseTexture(page: fixture.page0, renderer: fixture.renderer)
+        var installs = 0
+        cache.onTextureReady = { installs += 1 }
+        let rect = CGRect(x: 100, y: 100, width: 100, height: 100)
+        _ = cache.detailTexture(for: fixture.page0, visibleLocalRect: rect, requiredPixelsPerPoint: 4,
+                                basePixelsPerPoint: base.pixelsPerPoint, allowRequest: true)
+        cache.updateVisiblePages([])
+        cache.updateVisiblePages([fixture.page0.id])
+        _ = try await waitForTexture { cache.detailCompletions == 1 ? true : nil }
+        XCTAssertEqual(installs, 0)
+        XCTAssertEqual(cache.currentMemoryBytes, base.byteCost)
+    }
+
     func testAnnotatedPDFReusesNativeDetailOnRepeatedPinchFrame() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
