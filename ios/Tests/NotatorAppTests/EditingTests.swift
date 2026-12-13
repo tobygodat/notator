@@ -45,7 +45,7 @@ final class EditingTests: XCTestCase {
         override func preciseLocation(in view: UIView?) -> CGPoint { point }
     }
 
-    func testScribbleSparesNearbyLetters() throws {
+    func testScribbleErasesSingleCrossingAndSparesNearbyLetters() throws {
         try withPage { store, canvas, _, _ in
             let page = try XCTUnwrap(store.activePage)
             let pencil = Contact()
@@ -57,13 +57,13 @@ final class EditingTests: XCTestCase {
                 try XCTUnwrap(store.bridge.exportPageStrokes(pageId: page.id))
                     .strokes.map { Int($0.points[0].x.rounded()) }
             }
-            for x: CGFloat in [116, 130, 142, 156] {
+            for x: CGFloat in [116, 130, 142, 156, 168] {
                 move(x, 160)
                 canvas.touchesBegan([pencil], with: nil)
                 move(x, 184)
                 canvas.touchesEnded([pencil], with: nil)
             }
-            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+            XCTAssertEqual(try stems(), [116, 130, 142, 156, 168])
 
             move(120, 167)
             canvas.touchesBegan([pencil], with: nil)
@@ -74,15 +74,23 @@ final class EditingTests: XCTestCase {
                     canvas.touchesMoved([pencil], with: nil)
                 }
             }
+            let initial = store.bridge.snapshotScribbleHighlightVertices()
+            XCTAssertFalse(initial.isEmpty)
+            XCTAssertTrue(initial.allSatisfy { $0.x > 120 && $0.x < 152 })
+            // Only the final outward pass reaches the stem at 156.
+            for x: CGFloat in [156, 160, 164] {
+                move(x, 177)
+                canvas.touchesMoved([pencil], with: nil)
+            }
             let highlight = store.bridge.snapshotScribbleHighlightVertices()
-            XCTAssertFalse(highlight.isEmpty)
-            XCTAssertTrue(highlight.allSatisfy { $0.x > 120 && $0.x < 152 })
+            XCTAssertTrue(highlight.contains { $0.x > 152 })
+            XCTAssertTrue(highlight.allSatisfy { $0.x > 120 && $0.x < 164 })
             canvas.touchesEnded([pencil], with: nil)
-            XCTAssertEqual(try stems(), [116, 156])
+            XCTAssertEqual(try stems(), [116, 168])
             store.performUndo()
-            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+            XCTAssertEqual(try stems(), [116, 130, 142, 156, 168])
             store.performRedo()
-            XCTAssertEqual(try stems(), [116, 156])
+            XCTAssertEqual(try stems(), [116, 168])
         }
     }
 

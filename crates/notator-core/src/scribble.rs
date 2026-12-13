@@ -29,7 +29,7 @@ pub struct ScribbleKinematics {
     pub window_start_idx: usize,
 }
 
-/// Share the same jitter-resistant turns between gesture recognition and target selection.
+/// Ignore short movements when counting direction changes.
 #[derive(Default)]
 struct Motion {
     anchor: usize,
@@ -144,25 +144,6 @@ pub fn check_scribble_kinematics(active_points: &[StrokePoint]) -> Option<Scribb
     })
 }
 
-/// A single overshoot can touch the same letter on both sides of a turn.
-/// Require another hit after at least one full intervening pass.
-fn repeatedly_crosses(window: &[StrokePoint], stroke: &[StrokePoint], tol: f32) -> bool {
-    let mut motion = Motion::default();
-    let mut start = 0;
-    let mut hit = false;
-    for index in 1..window.len() {
-        let turn = motion.anchor;
-        if let Some((_, true)) = motion.advance(window, index) {
-            if hit {
-                return polylines_intersect(&window[turn..], stroke, tol);
-            }
-            hit = polylines_intersect(&window[start..=turn], stroke, tol);
-            start = turn;
-        }
-    }
-    false
-}
-
 /// Stage-2 geometric intersection test, called only after `check_scribble_kinematics` succeeds.
 pub fn find_scribble_targets<'a, I>(
     active_points: &[StrokePoint],
@@ -187,7 +168,8 @@ where
         if !scribble_bounds.intersects(stroke_bounds) {
             continue;
         }
-        if repeatedly_crosses(scribble_window, stroke_pts, tol) {
+        // Reversals establish intent for the gesture. A letter at its edge may be hit only once.
+        if polylines_intersect(scribble_window, stroke_pts, tol) {
             analysis.target_stroke_ids.push(stroke_id);
         }
     }
@@ -204,7 +186,7 @@ where
 /// 2. Compactness ratio `path_length / bbox_diagonal >= 2.4`.
 /// 3. Backtracking oscillation over overlapping footprint (not monotonic left-to-right writing
 ///    like `m`/`w` where each zigzag advances horizontally without overlapping prior passes).
-/// 4. Repeated passes over the same committed stroke, with at most 1 pt of tolerance.
+/// 4. Contact with at least one committed stroke, with at most 1 pt of tolerance.
 pub fn detect_scribble<'a, I>(
     active_points: &[StrokePoint],
     candidate_strokes: I,
@@ -297,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn scribble_ignores_a_single_overshoot_and_a_near_miss() {
+    fn scribble_hits_a_single_turn_and_a_single_pass_but_spares_near_misses() {
         let scribble = polyline(
             &[
                 (20.0, 10.0),
@@ -309,15 +291,17 @@ mod tests {
             ],
             0.35,
         );
-        // One turnaround crosses the right stem twice. The left stem is always 3 pt away.
-        for x in [17.0, 55.0] {
-            let stem = polyline(&[(x, 5.0), (x, 25.0)], 0.2);
-            let result = detect_scribble(&scribble, [(1, stem.as_slice(), bounds_of(&stem))], 6.0);
-            assert!(!result.is_scribble, "erased stem at {x}");
-        }
-        let stem = polyline(&[(35.0, 5.0), (35.0, 25.0)], 0.2);
-        let result = detect_scribble(&scribble, [(1, stem.as_slice(), bounds_of(&stem))], 1.0);
-        assert_eq!(result.target_stroke_ids, [1]);
+        let left = polyline(&[(17.0, 5.0), (17.0, 25.0)], 0.2);
+        let middle = polyline(&[(35.0, 5.0), (35.0, 25.0)], 0.2);
+        let turn = polyline(&[(55.0, 5.0), (55.0, 25.0)], 0.2);
+        let dot = [scribble[3]];
+        let right = polyline(&[(62.0, 5.0), (62.0, 25.0)], 0.2);
+        let candidates = [left.as_slice(), &middle, &turn, &dot, &right]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pts)| (i as u64, pts, bounds_of(pts)));
+        let result = detect_scribble(&scribble, candidates, 6.0);
+        assert_eq!(result.target_stroke_ids, [1, 2, 3]);
     }
 
     #[test]
