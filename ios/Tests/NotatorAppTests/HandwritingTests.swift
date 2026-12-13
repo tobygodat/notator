@@ -29,29 +29,65 @@ final class HandwritingTests: XCTestCase {
     }
 
     @MainActor
-    func testStylesSelectDistinctBrushesAndLeaveSavedPresetsIntact() throws {
+    func testTipPickerChangesOnlyTheNibAndPreservesSavedPens() throws {
         var saved = ToolSettings()
         saved.penCustomInkRGBA8 = 0x894015FF
         saved.selectedHighlighterIndex = 4
         saved.penSizePresetsMm = [0.3, 0.62, 1.22]
         saved.saveCurrentAsPenPreset(at: 1)
         var tools = Set<UInt32>()
-        for style in InkStyle.allCases {
-            let result = style.applying(to: saved)
+        for tip in PenTip.writingTips {
+            var result = saved
+            result.selectPenTip(tip)
             let config = result.toCBrushConfig(for: .warmAlabaster)
             XCTAssertTrue(tools.insert(UInt32(config.tool.rawValue)).inserted)
-            XCTAssertEqual(result, style.applying(to: result))
-            XCTAssertEqual(result.previousDrawingTool, result.activeTool)
+            XCTAssertEqual(result.activeStrokeWidthMM, 0.62)
             XCTAssertEqual(result.penPresets, saved.penPresets)
-            XCTAssertEqual(result.penSizePresetsMm, saved.penSizePresetsMm)
+            XCTAssertEqual(result.smoothing, saved.smoothing)
+            XCTAssertEqual(result.pressureDynamics, saved.pressureDynamics)
             XCTAssertEqual(result.penCustomInkRGBA8, saved.penCustomInkRGBA8)
             XCTAssertEqual(result.selectedHighlighterIndex, 4)
-            XCTAssertFalse(try XCTUnwrap(InkStyle.previews[style]).isEmpty)
+            XCTAssertFalse(try XCTUnwrap(PenTip.previews[tip]).isEmpty)
         }
-        XCTAssertEqual(tools.count, 6)
-        XCTAssertEqual(InkStyle.technical.applying(to: saved).activeStrokeWidthMM, 0.3)
-        XCTAssertEqual(InkStyle.technical.applying(to: saved).pressureDynamics, 0)
-        XCTAssertLessThan(InkStyle.gel.applying(to: saved).pressureDynamics, InkStyle.fountain.applying(to: saved).pressureDynamics)
+        XCTAssertEqual(PenTip.writingTips, [.ballpoint, .fountain])
+        XCTAssertEqual(tools.count, 2)
+        saved.activeStrokeWidthMM = 0.64
+        saved.applyPenPreset(at: 1)
+        XCTAssertEqual(saved.activeStrokeWidthMM, 0.62)
+    }
+
+    func testHandwritingWidthScaleRoundTripsAndKeepsBroadToolsLinear() {
+        let fine = StrokeWidthScale(range: 0.2...6, handwriting: true)
+        XCTAssertEqual(fine.width(at: 0.75), 1)
+        XCTAssertEqual(fine.width(at: 0), 0.2)
+        XCTAssertEqual(fine.width(at: 1), 6)
+        for step in 0...100 {
+            let position = Float(step) / 100
+            XCTAssertEqual(fine.position(for: fine.width(at: position)), position, accuracy: 0.00001)
+        }
+        let marker = StrokeWidthScale(range: 1...12, handwriting: false)
+        XCTAssertEqual(marker.width(at: 0.5), 6.5)
+    }
+
+    func testPinningAndRemovingGalleryPensPreservesTheActiveInk() throws {
+        var settings = ToolSettings()
+        settings.penCustomInkRGBA8 = 0xAB4211FF
+        settings.activeStrokeWidthMM = 0.43
+        settings.addPen(named: "  Notes  ")
+        let index = settings.penPresets.count - 1
+        XCTAssertEqual(settings.penPresets[index].name, "Notes")
+        settings.penPresets[index].onToolbar = true
+        settings.activeTool = .pencil
+        settings.applyPenPreset(at: index)
+        XCTAssertEqual(settings.activeTool, .pen)
+        XCTAssertEqual(settings.activeStrokeWidthMM, 0.43)
+        settings.penPresets[index].onToolbar = false
+        XCTAssertEqual(settings.penPresets.count, index + 1)
+        settings.removePen(at: 0)
+        XCTAssertEqual(settings.activePenPresetIndex, index - 1)
+        settings.removePen(at: index - 1)
+        XCTAssertNil(settings.activePenPresetIndex)
+        XCTAssertEqual(settings.penCustomInkRGBA8, 0xAB4211FF)
     }
 
     func testFitRespondsToRangeJitterSpeedAndMissingPressure() throws {

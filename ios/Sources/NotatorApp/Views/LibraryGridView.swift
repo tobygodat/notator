@@ -5,7 +5,8 @@ import SwiftUI
 /// tactile pointer-down feedback, and native context actions.
 struct LibraryGridView: View {
     @Bindable var store: NotatorStore
-    var onToggleSidebar: () -> Void
+    let reservesSidebarToggle: Bool
+    var onNoteCreated: () -> Void
     var onOpenNotebook: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -35,17 +36,10 @@ struct LibraryGridView: View {
     var body: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                // Single sparse header row (48pt Sidebar pill, serif title, liquid Grid/List pill)
                 HStack(spacing: 12) {
-                    Button(action: onToggleSidebar) {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(NotatorTokens.inkPrimary)
-                            .frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
-                            .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+                    if reservesSidebarToggle {
+                        Color.clear.frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
                     }
-                    .buttonStyle(NotatorPressButtonStyle())
-                    .accessibilityLabel("Toggle Sidebar")
 
                     Text(headerTitle)
                         .font(NotatorTokens.Typography.libraryHeader)
@@ -64,7 +58,7 @@ struct LibraryGridView: View {
                     .frame(height: NotatorTokens.Layout.topPillHeight)
                     .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, NotatorTokens.Layout.chromeInset)
                 .padding(.top, NotatorTokens.Layout.chromeInset)
                 .padding(.bottom, 16)
 
@@ -320,11 +314,7 @@ struct LibraryGridView: View {
     private var emptyLibraryState: some View {
         VStack(spacing: 14) {
             Spacer()
-            Button {
-                if let id = store.createNotebook(preset: store.defaultNewNotePreset) {
-                    onOpenNotebook(id)
-                }
-            } label: {
+            NewNoteButton(store: store, onNoteCreated: onNoteCreated) {
                 Label("New Note", systemImage: "plus")
                     .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(Color.white)
@@ -332,7 +322,6 @@ struct LibraryGridView: View {
                     .frame(height: 48)
                     .background(Capsule().fill(NotatorTokens.accentPrimary))
             }
-            .buttonStyle(NotatorPressButtonStyle())
             Spacer()
         }
         .frame(maxWidth: .infinity)

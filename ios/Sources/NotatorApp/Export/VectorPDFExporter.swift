@@ -196,7 +196,16 @@ public enum VectorPDFExporter {
         cg.setStrokeColor(color.cgColor)
         cg.setFillColor(color.cgColor)
 
-        if stroke.points.count >= 2 {
+        if stroke.isHighlighter, stroke.points.count >= 2, let first = stroke.points.first {
+            // Composite the whole marker path once, including retraces and corner joins.
+            cg.setLineCap(.butt)
+            cg.setLineWidth(CGFloat(first.w))
+            cg.move(to: CGPoint(x: CGFloat(first.x), y: CGFloat(first.y)))
+            for point in stroke.points.dropFirst() {
+                cg.addLine(to: CGPoint(x: CGFloat(point.x), y: CGFloat(point.y)))
+            }
+            cg.strokePath()
+        } else if stroke.points.count >= 2 {
             for i in 0..<(stroke.points.count - 1) {
                 let a = stroke.points[i]
                 let b = stroke.points[i + 1]

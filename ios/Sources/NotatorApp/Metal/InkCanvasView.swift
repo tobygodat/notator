@@ -1513,7 +1513,9 @@ final class MetalInkCanvasUIView: UIView {
         case .bottom:
             bottom = sa.bottom + chromeInset + dockHeight + 20 + stripBottom
         case .top:
-            top = sa.top + chromeInset + topPill + chromeInset + dockHeight + 20
+            top = sa.top + DockPlacement.topInset(width: viewSize.width - sa.left - sa.right) + dockHeight + 20
+        case .floating:
+            break
         case .left:
             left = max(sa.left, 0) + sideDockAllowance
         case .right:
@@ -3892,7 +3894,9 @@ final class MetalInkCanvasUIView: UIView {
         let nearTop = viewPoint.y < (safeAreaInsets.top + 84)
         let nearBottom = viewPoint.y > (bounds.height - safeAreaInsets.bottom - 96)
         let sustained = (CACurrentMediaTime() - activeStrokeStartTime) > 1.2
-        let shouldFade = nearTop || nearBottom || sustained
+        let editorPoint = CGPoint(x: viewPoint.x - safeAreaInsets.left, y: viewPoint.y - safeAreaInsets.top)
+        let nearDock = store?.penDockFrame.insetBy(dx: -24, dy: -24).contains(editorPoint) == true
+        let shouldFade = nearTop || nearBottom || nearDock || sustained
         if shouldFade && !lastReportedAutoFade {
             lastReportedAutoFade = true
             store?.setChromeAutoFaded(true)

@@ -131,7 +131,7 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
 
 // MARK: - Direct-Manipulation Fluid Slider (1:1 Touch Scrubbing)
 
-/// Generous 40pt touch-target slider with 8pt warm rail, terracotta fill, 22pt thumb that
+/// Generous 44pt touch-target slider with 8pt warm rail, terracotta fill, 22pt thumb that
 /// scales `1.08×` while scrubbing, 1:1 `DragGesture(minimumDistance: 0)` tracking, and bound detents.
 public struct NotatorFluidSlider: View {
     @Binding var value: Float
@@ -193,7 +193,7 @@ public struct NotatorFluidSlider: View {
                     .position(x: thumbCenterX, y: geo.size.height * 0.5)
                     .animation(NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion), value: isDragging)
             }
-            .frame(height: 40)
+            .frame(height: 44)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -219,7 +219,7 @@ public struct NotatorFluidSlider: View {
                     }
             )
         }
-        .frame(height: 40)
+        .frame(height: 44)
         .accessibilityElement()
         .accessibilityValue(String(format: "%.0f%%", Double(fraction * 100)))
         .accessibilityAdjustableAction { direction in

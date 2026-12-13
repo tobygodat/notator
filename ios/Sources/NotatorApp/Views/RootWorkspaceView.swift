@@ -25,14 +25,8 @@ public struct RootWorkspaceView: View {
                     NavigationSplitView(columnVisibility: $store.columnVisibility) {
                         LibrarySidebarView(
                             store: store,
-                            onSelectLibraryView: {
-                                store.closeActiveNotebookToLibrary()
-                            },
-                            onNoteCreated: {
-                                withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                    store.columnVisibility = .detailOnly
-                                }
-                            }
+                            onSelectLibraryView: store.closeActiveNotebookToLibrary,
+                            onNoteCreated: closeSidebar
                         )
                         .navigationSplitViewColumnWidth(
                             min: 280,
@@ -41,12 +35,8 @@ public struct RootWorkspaceView: View {
                         )
                         .toolbar(.hidden, for: .navigationBar)
                     } detail: {
-                        detailContent(onToggleSidebar: {
-                            withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                store.columnVisibility = (store.columnVisibility == .detailOnly) ? .all : .detailOnly
-                            }
-                        })
-                        .toolbar(.hidden, for: .navigationBar)
+                        detailContent(reservesSidebarToggle: store.columnVisibility == .detailOnly)
+                            .toolbar(.hidden, for: .navigationBar)
                     }
                     .navigationSplitViewStyle(.balanced)
                 } else {
@@ -63,17 +53,11 @@ public struct RootWorkspaceView: View {
                     let showDrawerLayer = isPortraitDrawerOpen || isDraggingDrawer || progress > 0.001
 
                     ZStack(alignment: .leading) {
-                        detailContent(onToggleSidebar: {
-                            withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                isPortraitDrawerOpen.toggle()
-                                drawerDragTranslation = 0
-                            }
-                        })
+                        detailContent(reservesSidebarToggle: true)
 
                         // Direct-touch-only left-edge pan strip (ignores Apple Pencil touches unconditionally!)
                         if !isPortraitDrawerOpen {
                             DirectTouchEdgePanOverlay(
-                                isOpen: false,
                                 edgeWidth: 24,
                                 onDragChanged: { tx in
                                     isDraggingDrawer = true
@@ -95,31 +79,15 @@ public struct RootWorkspaceView: View {
                                 .opacity(Double(progress))
                                 .ignoresSafeArea()
                                 .allowsHitTesting(isPortraitDrawerOpen)
-                                .onTapGesture {
-                                    dismissNewNoteSetup()
-                                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                        isPortraitDrawerOpen = false
-                                        drawerDragTranslation = 0
-                                    }
-                                }
+                                .onTapGesture(perform: closeSidebar)
 
                             LibrarySidebarView(
                                 store: store,
                                 onSelectLibraryView: {
-                                    dismissNewNoteSetup()
                                     store.closeActiveNotebookToLibrary()
-                                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                        isPortraitDrawerOpen = false
-                                        drawerDragTranslation = 0
-                                    }
+                                    closeSidebar()
                                 },
-                                onNoteCreated: {
-                                    dismissNewNoteSetup()
-                                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                                        isPortraitDrawerOpen = false
-                                        drawerDragTranslation = 0
-                                    }
-                                }
+                                onNoteCreated: closeSidebar
                             )
                             .frame(width: drawerWidth)
                             .overlay(alignment: .trailing) {
@@ -148,8 +116,9 @@ public struct RootWorkspaceView: View {
                     }
                 }
             }
-            .overlayPreferenceValue(PopoverAnchorPreferenceKey.self) { anchors in
-                rootNewNotePopoverOverlay(anchors: anchors)
+            // Keep one hit target outside the moving split columns and drawer.
+            .overlay(alignment: .topLeading) {
+                sidebarToggle(isSplit: isLandscapeSplit)
             }
             .allowsHitTesting(!store.isBenchmarkRunning)
             .accessibilityHidden(store.isBenchmarkRunning)
@@ -187,96 +156,49 @@ public struct RootWorkspaceView: View {
         .tint(NotatorTokens.accentPrimary)
     }
 
-    @ViewBuilder
-    private func rootNewNotePopoverOverlay(anchors: [PopoverAnchorID: Anchor<CGRect>]) -> some View {
-        GeometryReader { overlayGeo in
-            let containerW = max(overlayGeo.size.width, 320)
-            let containerH = max(overlayGeo.size.height, 320)
-            let margin = NotatorTokens.Layout.chromeInset
-            let cardWidth = min(356, max(containerW - margin * 2, 260))
-            let triggerRect: CGRect = if let anchor = anchors[.newNoteButton] {
-                overlayGeo[anchor]
-            } else {
-                CGRect(x: 240, y: 14, width: 44, height: 44)
-            }
-            let maxLeadingX = max(margin, containerW - cardWidth - margin)
-            let leadingX = min(max(triggerRect.minX - 24, margin), maxLeadingX)
-            let topY = max(margin, triggerRect.maxY + 10)
-            let maxCardHeight = max(240, containerH - topY - margin)
-            let originX = min(max((triggerRect.midX - leadingX) / max(cardWidth, 1), 0.08), 0.92)
-            let anchorOrigin = UnitPoint(x: originX, y: 0.0)
-
-            ZStack(alignment: .topLeading) {
-                if store.isNewNoteSetupPresented {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            dismissNewNoteSetup()
-                        }
-
-                    ViewThatFits(in: .vertical) {
-                        newNotePopoverCard(width: cardWidth)
-
-                        ScrollView(.vertical, showsIndicators: false) {
-                            newNotePopoverCard(width: cardWidth)
-                        }
-                        .frame(width: cardWidth, height: maxCardHeight)
-                    }
-                    .frame(maxHeight: maxCardHeight)
-                    .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.popoverRadius, style: .continuous))
-                    .solidPopoverSurface(cornerRadius: NotatorTokens.Layout.popoverRadius)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .asymmetric(
-                                insertion: .scale(scale: 0.90, anchor: anchorOrigin)
-                                    .combined(with: .opacity)
-                                    .combined(with: .offset(y: -4)),
-                                removal: .scale(scale: 0.94, anchor: anchorOrigin)
-                                    .combined(with: .opacity)
-                            )
-                    )
-                    .padding(EdgeInsets(top: topY, leading: leadingX, bottom: 0, trailing: 0))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(
-                store.isNewNoteSetupPresented
-                    ? (reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.18, bounce: 0.08))
-                    : .easeOut(duration: 0.12),
-                value: store.isNewNoteSetupPresented
-            )
-            .onChange(of: store.columnVisibility) { _, vis in
-                if vis == .detailOnly {
-                    dismissNewNoteSetup()
-                }
-            }
-            .onChange(of: isPortraitDrawerOpen) { _, open in
-                if !open {
-                    dismissNewNoteSetup()
-                }
-            }
-        }
-    }
-
-    private func newNotePopoverCard(width: CGFloat) -> some View {
-        NewNoteSetupPopover(store: store) { preset in
-            dismissNewNoteSetup()
-            store.createNotebook(preset: preset)
+    private func sidebarToggle(isSplit: Bool) -> some View {
+        let isOpen = isSplit ? store.columnVisibility != .detailOnly : isPortraitDrawerOpen
+        let followsEditor = !isOpen && store.activeNotebook != nil
+        let hidden = followsEditor && store.focusMode
+        let faded = followsEditor && store.isChromeAutoFaded
+        return Button {
+            store.dismissPopoverIfNeeded()
             withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                store.columnVisibility = .detailOnly
-                isPortraitDrawerOpen = false
-                drawerDragTranslation = 0
+                if isSplit {
+                    store.columnVisibility = isOpen ? .detailOnly : .all
+                } else {
+                    isPortraitDrawerOpen.toggle()
+                    drawerDragTranslation = 0
+                }
             }
+        } label: {
+            Image(systemName: "sidebar.left")
+                .font(.body.weight(.medium))
+                .foregroundStyle(NotatorTokens.inkPrimary)
+                .frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
+                .background {
+                    if !isOpen && store.activeNotebook == nil {
+                        Color.clear.floatingPillSurface()
+                    }
+                }
+                .contentShape(Rectangle())
         }
-        .frame(width: width)
+        .buttonStyle(NotatorPressButtonStyle())
+        .accessibilityLabel("Toggle Library Sidebar")
+        .accessibilityValue(isOpen ? "Open" : "Closed")
+        .opacity(hidden ? 0 : faded ? 0.22 : 1)
+        .allowsHitTesting(!hidden && !faded)
+        .accessibilityHidden(hidden || faded)
+        .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: faded)
+        .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: hidden)
+        .padding(NotatorTokens.Layout.chromeInset)
     }
 
-    private func dismissNewNoteSetup() {
-        guard store.isNewNoteSetupPresented else { return }
-        withAnimation(.easeOut(duration: 0.12)) {
-            store.isNewNoteSetupPresented = false
+    private func closeSidebar() {
+        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
+            store.columnVisibility = .detailOnly
+            isPortraitDrawerOpen = false
+            drawerDragTranslation = 0
         }
     }
 
@@ -292,20 +214,17 @@ public struct RootWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func detailContent(onToggleSidebar: @escaping () -> Void) -> some View {
+    private func detailContent(reservesSidebarToggle: Bool) -> some View {
         if store.activeNotebook != nil {
-            EditorCanvasScreen(store: store, onToggleSidebar: onToggleSidebar)
+            EditorCanvasScreen(store: store, reservesSidebarToggle: reservesSidebarToggle)
         } else {
             LibraryGridView(
                 store: store,
-                onToggleSidebar: onToggleSidebar,
+                reservesSidebarToggle: reservesSidebarToggle,
+                onNoteCreated: closeSidebar,
                 onOpenNotebook: { id in
                     store.openNotebook(id: id)
-                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                        store.columnVisibility = .detailOnly
-                        isPortraitDrawerOpen = false
-                        drawerDragTranslation = 0
-                    }
+                    closeSidebar()
                 }
             )
         }
@@ -315,7 +234,6 @@ public struct RootWorkspaceView: View {
 // MARK: - Direct-Touch-Only Left-Edge Drawer Gesture (Never Steals Apple Pencil Touches)
 
 private struct DirectTouchEdgePanOverlay: UIViewRepresentable {
-    let isOpen: Bool
     let edgeWidth: CGFloat
     var onDragChanged: (_ translationX: CGFloat) -> Void
     var onDragEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void

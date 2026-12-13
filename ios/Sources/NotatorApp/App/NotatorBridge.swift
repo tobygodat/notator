@@ -3,6 +3,16 @@ import CoreGraphics
 import Foundation
 import os
 
+extension EraserMode {
+    var coreTool: NotatorToolKind {
+        switch self {
+        case .stroke: NOTATOR_TOOL_ERASER_STROKE
+        case .standard, .precision: NOTATOR_TOOL_ERASER_PRECISION
+        case .layer: NOTATOR_TOOL_ERASER_LAYER
+        }
+    }
+}
+
 /// Owns the C `NotatorEngine*` pointer lifetime cleanly without needing isolated `deinit`.
 private final class EngineHandle {
     let raw: OpaquePointer

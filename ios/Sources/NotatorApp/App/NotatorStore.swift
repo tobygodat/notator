@@ -148,6 +148,11 @@ public final class NotatorStore {
     }
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
     private(set) var previousTool: ToolKind = .eraser
+    @ObservationIgnored var penDockFrame: CGRect = .null
+    private static let floatingKey = "notator.floatingDock"
+    var floatingDock = CGPoint(x: 0.5, y: 0.5) {
+        didSet { defaults.set([Double(floatingDock.x), Double(floatingDock.y)], forKey: Self.floatingKey) }
+    }
     public var dockEdge: DockEdge = .bottom {
         didSet { defaults.set(dockEdge.rawValue, forKey: Self.dockKey) }
     }
@@ -160,9 +165,7 @@ public final class NotatorStore {
     public var canvasRevision: Int = 0
     public var thumbnailRevision: Int = 0
 
-    // Default quick-create preset + root-anchored New Note setup popover state
-    public var defaultNewNotePreset: NewNotePreset = NewNotePreset()
-    public var isNewNoteSetupPresented: Bool = false
+    private(set) var newNoteStyles = NewNoteStyles()
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
@@ -258,10 +261,15 @@ public final class NotatorStore {
         self.defaults = defaults
         self.bridge = bridge
         self.renderer = MetalInkRenderer()
+        newNoteStyles = NewNoteStyles(defaults: defaults)
         if let data = defaults.data(forKey: Self.toolsKey),
            let settings = try? PropertyListDecoder().decode(ToolSettings.self, from: data) {
             toolSettings = settings
             previousTool = settings.activeTool == .eraser ? settings.previousDrawingTool : .eraser
+        }
+        if let point = defaults.array(forKey: Self.floatingKey) as? [Double], point.count == 2,
+           point.allSatisfy({ (0...1).contains($0) }) {
+            floatingDock = CGPoint(x: point[0], y: point[1])
         }
         if let value = defaults.string(forKey: Self.dockKey), let edge = DockEdge(rawValue: value) {
             dockEdge = edge
@@ -544,14 +552,16 @@ public final class NotatorStore {
         title: String = "Untitled Note",
         folderId: String? = nil
     ) -> String? {
-        createNotebook(
+        guard let id = createNotebook(
             title: title,
             folderId: folderId,
             surface: preset.surface,
             template: preset.template,
             widthPt: preset.widthPoints,
             heightPt: preset.heightPoints
-        )
+        ) else { return nil }
+        newNoteStyles.record(preset, defaults: defaults)
+        return id
     }
 
     public func openNotebook(id: String) {
@@ -1337,7 +1347,7 @@ public final class NotatorStore {
     }
 
     public func applyPenPreset(at index: Int) {
-        guard toolSettings.penPresets.indices.contains(index) else { return }
+        guard !isUsingTemporaryEraser, toolSettings.penPresets.indices.contains(index) else { return }
         if toolSettings.activeTool == .lasso {
             bridge.lassoClear()
             lassoSelectedCount = 0

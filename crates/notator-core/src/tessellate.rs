@@ -27,7 +27,7 @@ pub(crate) struct RibProfile {
     alpha: f32,
     /// Pencil paper-tooth grain intensity [0..1].
     grain: f32,
-    /// Unit ribbon cross-axis direction (normal for round brushes, nib axis for chisel/calligraphy).
+    /// Unit ribbon cross-axis perpendicular to travel.
     axis_x: f32,
     axis_y: f32,
 }
@@ -208,24 +208,12 @@ fn evaluate_rib(
                 .clamp(0.14, 1.0);
             (hw, alpha, grain, nx, ny)
         }
-        NotatorToolKind::Highlighter => {
-            // Smooth chisel tip oriented by filtered azimuth + Pencil Pro barrel roll.
-            let chisel_angle =
-                sample.azimuth_y.atan2(sample.azimuth_x) + sample.roll_angle + FRAC_PI_2 * 0.78;
-            let cx = chisel_angle.cos();
-            let cy = chisel_angle.sin();
-            let dot = cx * nx + cy * ny;
-            let (ax, ay) = if dot.abs() < 0.25 {
-                (nx, ny)
-            } else if dot < 0.0 {
-                (-cx, -cy)
-            } else {
-                (cx, cy)
-            };
-            (base_r.max(2.0), style.color[3], 0.0, ax, ay)
-        }
+        // A chisel tied to azimuth can flip sides when the path turns parallel to it.
+        // Keep a constant swath perpendicular to travel, with flat cuts only at the ends.
+        NotatorToolKind::Highlighter => (base_r.max(2.0), style.color[3], 0.0, nx, ny),
         NotatorToolKind::EraserStroke
         | NotatorToolKind::EraserPrecision
+        | NotatorToolKind::EraserLayer
         | NotatorToolKind::Lasso => (base_r, style.color[3], 0.0, nx, ny),
     };
 
@@ -576,19 +564,6 @@ fn emit_stroke_segment(
     i: usize,
     style: StrokeStyle,
 ) {
-    if style.tool == NotatorToolKind::Highlighter {
-        emit_ribbon_quad(
-            out,
-            bounds,
-            samples[i],
-            ribs[i],
-            samples[i + 1],
-            ribs[i + 1],
-            style.color,
-        );
-        return;
-    }
-
     let (d_seg, _) = segment_dir_len(samples[i], samples[i + 1]);
     let n_seg = (-d_seg.1, d_seg.0);
 
@@ -1284,6 +1259,21 @@ pub(crate) fn tessellate_predicted_tail_into(
 
     let mut bounds = NotatorRect::EMPTY;
 
+    if style.tool == NotatorToolKind::Highlighter {
+        if !anchor.single_point_active {
+            let incoming = (anchor.last_sample.tangent_x, anchor.last_sample.tangent_y);
+            let (outgoing, _) = segment_dir_len(scratch.samples[0], scratch.samples[1]);
+            emit_round_join(
+                out_vertices, &mut bounds, anchor.last_sample, anchor.last_rib,
+                style.color, incoming, outgoing,
+            );
+        }
+        for i in 0..scratch.samples.len() - 1 {
+            emit_stroke_segment(out_vertices, &mut bounds, &scratch.samples, &scratch.ribs, i, style);
+        }
+        return bounds;
+    }
+
     // Emit ONLY forward continuation quads (no start cap, no overlap over [n-2..n-1]).
     for i in 0..scratch.samples.len() - 1 {
         emit_ribbon_quad(
@@ -1297,20 +1287,18 @@ pub(crate) fn tessellate_predicted_tail_into(
         );
     }
 
-    if style.tool != NotatorToolKind::Highlighter {
-        let last_idx = scratch.samples.len() - 1;
-        emit_semicircle_cap(
-            out_vertices,
-            &mut bounds,
-            scratch.samples[last_idx],
-            scratch.ribs[last_idx],
-            style.color,
-            (
-                scratch.samples[last_idx].tangent_x,
-                scratch.samples[last_idx].tangent_y,
-            ),
-        );
-    }
+    let last_idx = scratch.samples.len() - 1;
+    emit_semicircle_cap(
+        out_vertices,
+        &mut bounds,
+        scratch.samples[last_idx],
+        scratch.ribs[last_idx],
+        style.color,
+        (
+            scratch.samples[last_idx].tangent_x,
+            scratch.samples[last_idx].tangent_y,
+        ),
+    );
 
     bounds
 }
@@ -1448,6 +1436,41 @@ mod tests {
                 "{context}: vertex[{idx}] mismatch (max_diff={max_diff}): inc={va:?} vs full={vb:?}"
             );
         }
+    }
+
+    #[test]
+    fn marker_turns_keep_full_width_and_flat_ends_at_32_percent() {
+        let style = StrokeStyle {
+            density: 0,
+            tool: NotatorToolKind::Highlighter,
+            width_pt: 16.0,
+            color: [0.95, 0.82, 0.36, 0.32],
+            pressure_sensitivity: 0.0,
+            tilt_sensitivity: 0.0,
+        };
+        let mut points = sample_line(0.22, 1.3, 0.0);
+        for (i, p) in points.iter_mut().enumerate().skip(7) {
+            p.x = 34.0;
+            p.y = 20.0 + (i - 6) as f32 * 4.0;
+        }
+        let live = tessellate_stroke(&points, style, false);
+        let radius = style.width_pt / 2.0 + AA_FEATHER_PT;
+        assert!((live.bounds.min_x - 10.0).abs() < 0.001, "flat entry");
+        assert!((live.bounds.max_y - 52.0).abs() < 0.001, "flat exit");
+        assert!(live.vertices.iter().all(|v| v.a == 0.32));
+        assert!(live.vertices.iter().any(|v| v.y > 44.0 && v.x > 34.0 + radius - 0.01));
+        assert!(live.vertices.iter().any(|v| v.x > 39.0 && v.y < 15.0), "filled outside turn");
+
+        for (i, p) in points.iter_mut().enumerate() {
+            p.azimuth_x = (i as f32).cos();
+            p.azimuth_y = (i as f32).sin();
+            p.roll_angle = 0.8;
+        }
+        let committed = tessellate_stroke(&points, style, true);
+        assert_vertices_close(&live.vertices, &committed.vertices, "marker after lift");
+        let mut incremental = IncrementalTessellator::new(style, points[0]);
+        incremental.append_points(&points, 1);
+        assert_vertices_close(&live.vertices, incremental.vertices(), "live marker");
     }
 
     #[test]

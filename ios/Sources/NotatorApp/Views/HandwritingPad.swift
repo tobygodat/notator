@@ -285,9 +285,9 @@ final class HandwritingInputView: UIView {
     }
 }
 
-extension InkStyle {
+extension PenTip {
     /// Render one shared penmanship sample through each real brush, once on first use.
-    @MainActor static let previews: [InkStyle: CGPath] = {
+    @MainActor static let previews: [PenTip: CGPath] = {
         guard let engine = TrialEngine() else { return [:] }
         let samples = (0..<61).map { index in
             var sample = NotatorInputSample()
@@ -301,8 +301,11 @@ extension InkStyle {
             return sample
         }
         let trial = InkTrial(samples: samples, pencil: true)
-        return Dictionary(uniqueKeysWithValues: allCases.map { style in
-            (style, engine.render([trial], settings: style.applying(to: ToolSettings())))
+        return Dictionary(uniqueKeysWithValues: writingTips.map { tip in
+            var settings = ToolSettings()
+            settings.selectPenTip(tip)
+            settings.activeStrokeWidthMM = 1.2
+            return (tip, engine.render([trial], settings: settings))
         })
     }()
 }
