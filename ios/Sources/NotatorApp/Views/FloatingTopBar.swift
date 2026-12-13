@@ -192,6 +192,29 @@ struct FloatingTopBar: View {
 
             dividerHairline
 
+            if let share = store.agentShare {
+                Button {
+                    share.checkAnswer()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "paperplane.fill")
+                        if availableWidth >= 880 {
+                            Text("Check Answer").lineLimit(1)
+                        }
+                    }
+                    .font(NotatorTokens.Typography.controlLabel)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .foregroundStyle(NotatorTokens.accentText)
+                    .background(NotatorTokens.accentSubtle, in: Capsule())
+                    .frame(minWidth: 44, minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Check Answer")
+                .disabled(!share.ready || share.checking)
+                .accessibilityHint(share.drawing ? "Sharing this page with drawing enabled" : "Sharing this page read only")
+            }
+
             // Custom Anchored Overflow Menu Trigger (`•••`)
             Button {
                 let closing = isOverflowHighlightActive

@@ -2798,6 +2798,95 @@ impl NotatorEngine {
         dirty
     }
 
+    pub(crate) fn add_agent_ink(
+        &mut self,
+        id: &str,
+        size: NotatorPoint2D,
+        points: &[NotatorPoint2D],
+        lengths: &[u32],
+    ) -> NotatorRect {
+        let Some(page) = self.page.as_mut() else {
+            return NotatorRect::EMPTY;
+        };
+        if page.page_id != id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+            || !(1.0..=14400.0).contains(&size.x)
+            || !(1.0..=14400.0).contains(&size.y)
+            || !(1..=32).contains(&lengths.len())
+            || points.len() > 1024
+            || lengths.iter().any(|&n| !(2..=512).contains(&n))
+            || lengths.iter().sum::<u32>() as usize != points.len()
+            || points
+                .iter()
+                .any(|p| !(0.0..=size.x).contains(&p.x) || !(0.0..=size.y).contains(&p.y))
+        {
+            return NotatorRect::EMPTY;
+        }
+        // Bound tessellation work as well as payload size before touching history.
+        let mut paths = Vec::with_capacity(lengths.len());
+        let mut start = 0;
+        let mut length = 0.0;
+        for &count in lengths {
+            let end = start + count as usize;
+            let path = &points[start..end];
+            let distance: f32 = path
+                .windows(2)
+                .map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y))
+                .sum();
+            length += distance;
+            if distance < 0.1 || length > 4096.0 {
+                return NotatorRect::EMPTY;
+            }
+            paths.push(path);
+            start = end;
+        }
+        let style = StrokeStyle {
+            density: 0,
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            color: [0.85, 0.38, 0.23, 1.0],
+            pressure_sensitivity: 0.0,
+            tilt_sensitivity: 0.0,
+        };
+        let mut dirty = NotatorRect::EMPTY;
+        let mut added = Vec::with_capacity(paths.len());
+        for path in paths {
+            let samples = path
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    StrokePoint::from_input(NotatorInputSample {
+                        x: p.x,
+                        y: p.y,
+                        timestamp: i as f64 / 120.0,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let stroke = CommittedStroke::new(page.alloc_id(), style, samples);
+            dirty = dirty.union(stroke.bounds);
+            page.push_stroke(stroke.clone());
+            added.push(stroke);
+        }
+        page.push_undo(UndoCommand::AddStrokes(added));
+        dirty
+    }
+
+    pub(crate) fn share_snapshot(&mut self, id: &str) -> Option<Vec<SnapshotStroke>> {
+        self.clear_error();
+        let page = self.page.as_ref()?;
+        if page.page_id != id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+        {
+            return None;
+        }
+        Some(page.snapshot_strokes(None))
+    }
+
     pub fn page_stroke_count(&self) -> u32 {
         self.page.as_ref().map_or(0, |p| p.strokes.len() as u32)
     }
@@ -2898,6 +2987,57 @@ mod tests {
             .collect();
         engine.stroke_append(&rest);
         engine.stroke_end()
+    }
+
+    #[test]
+    fn agent_paths_fail_atomically_and_never_interrupt_a_stroke() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let id = engine
+            .create_notebook(
+                "Test",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap()
+            .first_page_id;
+        engine.open_page(&id).unwrap();
+        let size = NotatorPoint2D::new(612.0, 792.0);
+        let a = NotatorPoint2D::new(10.0, 10.0);
+        let b = NotatorPoint2D::new(25.0, 25.0);
+        let bad = NotatorPoint2D::new(f32::NAN, 10.0);
+        assert!(
+            engine
+                .add_agent_ink(&id, size, &[a, b, a, bad], &[2, 2])
+                .is_empty()
+        );
+        assert!(engine.add_agent_ink(&id, size, &[a, b], &[3]).is_empty());
+        assert!(
+            engine
+                .add_agent_ink("wrong", size, &[a, b], &[2])
+                .is_empty()
+        );
+        assert!(
+            engine
+                .add_agent_ink(&id, size, &[a, size, a, size, a, size], &[6])
+                .is_empty()
+        );
+        engine.stroke_begin(NotatorInputSample::default());
+        assert!(engine.share_snapshot(&id).is_none());
+        assert!(engine.add_agent_ink(&id, size, &[a, b], &[2]).is_empty());
+        engine.stroke_cancel();
+        assert_eq!(engine.page_stroke_count(), 0);
+        assert!(!engine.can_undo());
+        assert!(
+            !engine
+                .add_agent_ink(&id, size, &[a, b, b, a], &[2, 2])
+                .is_empty()
+        );
+        assert_eq!(engine.page_stroke_count(), 2);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.redo();
+        assert_eq!(engine.page_stroke_count(), 2);
     }
 
     #[test]

@@ -217,6 +217,14 @@ struct EditorCanvasScreen: View {
                     VStack {
                         HStack {
                             Spacer()
+                            if let share = store.agentShare {
+                                Button("Stop Sharing", systemImage: "stop.circle") { share.stop() }
+                                    .labelStyle(.iconOnly)
+                                    .frame(width: 48, height: 48)
+                                    .foregroundStyle(NotatorTokens.accentText)
+                                    .floatingPillSurface(cornerRadius: 24)
+                                    .padding(.top, NotatorTokens.Layout.chromeInset)
+                            }
                             Button {
                                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
                                     store.restoreWritingControls()
@@ -439,6 +447,9 @@ struct EditorCanvasScreen: View {
             if let error = store.pdfImportError {
                 Text(error)
             }
+        }
+        .sheet(isPresented: $store.showingAgentSheet) {
+            AgentSharingSheet(store: store)
         }
         .sheet(item: $shareSheetURL) { item in
             ActivityShareSheet(items: [item.url])

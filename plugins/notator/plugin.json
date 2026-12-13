@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "notator",
+  "version": "0.1.0",
+  "description": "Read a shared Notator page, check handwritten answers and draw with permission."
+}

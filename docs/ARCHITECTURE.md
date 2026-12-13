@@ -71,4 +71,8 @@ The Rust core tests the eraser path against the original stroke centerlines, inc
 
 ## External services
 
-None. Notator is local-first with no backend API, analytics SDK, or background OCR/AI service.
+Notator runs locally by default. [Agent sharing](AGENT_SHARING.md) is a foreground, opt-in WebSocket connection to a user-run bridge. The bridge exposes MCP over HTTP and stdio. Each conversation gets an independent capability and a separate one-use iPad credential. No library database, page IDs or original PDF files go to the bridge.
+
+`AgentShare` invalidates drawing revisions on edits. The existing save handoff coalesces updates. `notator_snapshot_new` retains immutable committed point buffers for the current page. `AnswerRenderer` draws paper or a single PDF background and simplified ink off the main actor. A generation check discards superseded renders. The bridge retains only the latest image. A Check Answer event is separate from ordinary updates.
+
+Agent paths are validated against the current revision and page on the iPad. Rust bounds and validates the complete batch before allocating stroke IDs, reuses the document’s AddStrokes undo command and returns a dirty rectangle. The normal asynchronous save pipeline persists the edit. No sharing work runs in the Metal draw callback.

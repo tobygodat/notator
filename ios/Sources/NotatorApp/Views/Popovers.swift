@@ -1620,6 +1620,19 @@ struct OverflowMenuPopover: View {
                 onExportPDF()
             }
 
+            menuActionRow(
+                title: store.agentShare == nil ? "Share with Agent…" : "Stop Sharing",
+                symbol: store.agentShare == nil ? "person.crop.circle.badge.plus" : "stop.circle",
+                isSelected: store.agentShare != nil
+            ) {
+                dismiss()
+                if let share = store.agentShare {
+                    share.stop()
+                } else {
+                    store.showingAgentSheet = true
+                }
+            }
+
             menuActionRow(title: "Import PDF Pages…", symbol: "doc.badge.plus") {
                 dismiss()
                 onImportPDFPages()
