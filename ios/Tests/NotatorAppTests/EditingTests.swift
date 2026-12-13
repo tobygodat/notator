@@ -167,6 +167,7 @@ final class EditingTests: XCTestCase {
 
     func testDockHoldIsConfinedToEraserAndOnlyAcceptsDirectTouch() throws {
         try withPage { store, _, _, _ in
+            store.dockEdge = .left
             let size = CGSize(width: 834, height: 768)
             let host = UIHostingController(rootView: FloatingPenDock(store: store, containerSize: size))
             let window = UIWindow(frame: CGRect(origin: .zero, size: size))
@@ -190,6 +191,27 @@ final class EditingTests: XCTestCase {
             XCTAssertEqual(surface.bounds.size, CGSize(width: 44, height: 44))
             let center = surface.convert(CGPoint(x: 22, y: 22), to: host.view)
             XCTAssertTrue(host.view.hitTest(center, with: nil) === surface)
+        }
+    }
+
+    func testBroadFingerTapSelectsEraserWithoutArmingTemporaryHold() throws {
+        try withPage { store, _, _, _ in
+            let target = EraserDockTarget(store: store, reduceMotion: true).makeCoordinator()
+            let finger = Contact()
+            finger.kind = .direct
+            let tap = Tap()
+            let hold = Hold()
+            for radius: CGFloat in [36.882, 54.64] {
+                finger.radius = radius
+                XCTAssertFalse(target.gestureRecognizer(hold, shouldReceive: finger))
+                XCTAssertTrue(target.gestureRecognizer(tap, shouldReceive: finger))
+            }
+            target.tap()
+            XCTAssertEqual(store.toolSettings.activeTool, .eraser)
+            XCTAssertFalse(store.isUsingTemporaryEraser)
+            XCTAssertEqual(store.activePopover, .none)
+            target.tap()
+            XCTAssertEqual(store.activePopover, .toolSettings(.eraser))
         }
     }
 
