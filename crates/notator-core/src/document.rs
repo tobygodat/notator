@@ -1266,9 +1266,10 @@ impl NotatorEngine {
                     && let Some(ref mut active_mut) = self.active_ink
                 {
                     if let Some(kinematics) = check_scribble_kinematics(&active_mut.points) {
-                        let hit_tol = (style.width_pt * 1.5).max(6.0);
+                        // Keep the margin within one screen point even with a wide nib or zoomed paper.
+                        let hit_tol = 1.0 / active_mut.filter.zoom.max(1.0);
                         page.spatial.query_rect_into(
-                            kinematics.window_bounds.expand(hit_tol + 4.0),
+                            kinematics.window_bounds.expand(hit_tol),
                             &mut self.spatial_scratch_ids,
                         );
                         let candidates = self.spatial_scratch_ids.iter().filter_map(|id| {
@@ -2903,6 +2904,37 @@ mod tests {
         // 4. PDF vector export JSON
         let export_json = engine.export_page_strokes_json(&nb.first_page_id).unwrap();
         assert!(export_json.contains("\"is_highlighter\":true"));
+    }
+
+    #[test]
+    fn zoomed_scribble_with_a_wide_nib_spares_a_nearby_dot() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Dots", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        for y in [60.0, 60.75] {
+            draw_stroke(&mut engine, &[(50.0, y)], 0.01);
+        }
+
+        engine.set_brush(NotatorBrushConfig {
+            width_pt: 8.0,
+            smoothing: 0.0,
+            ..Default::default()
+        });
+        let samples: [_; 11] = std::array::from_fn(|i| NotatorInputSample {
+            x: [38.0, 50.0, 62.0, 50.0][i % 4],
+            y: 60.0,
+            timestamp: i as f64 * 0.02,
+            ..Default::default()
+        });
+        engine.stroke_begin_at_zoom(samples[0], 4.0);
+        let preview = engine.stroke_append(&samples[1..]);
+        assert_eq!(preview.scribble_target_count, 1);
+        assert_eq!(engine.stroke_end().erased_by_scribble, 1);
+        let strokes = &engine.page.as_ref().unwrap().strokes;
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].points[0].y, 60.75);
     }
 
     #[test]

@@ -37,10 +37,53 @@ final class EditingTests: XCTestCase {
         var kind = TouchType.pencil
         var point = CGPoint.zero
         var radius: CGFloat = 8
+        var time: TimeInterval = 0
+        override var timestamp: TimeInterval { time }
         override var type: TouchType { kind }
         override var majorRadius: CGFloat { radius }
         override func location(in view: UIView?) -> CGPoint { point }
         override func preciseLocation(in view: UIView?) -> CGPoint { point }
+    }
+
+    func testScribbleSparesNearbyLetters() throws {
+        try withPage { store, canvas, _, _ in
+            let page = try XCTUnwrap(store.activePage)
+            let pencil = Contact()
+            @MainActor func move(_ x: CGFloat, _ y: CGFloat) {
+                pencil.time += 1.0 / 120
+                pencil.point = canvas.camera.pageToScreen(CGPoint(x: x, y: y))
+            }
+            @MainActor func stems() throws -> [Int] {
+                try XCTUnwrap(store.bridge.exportPageStrokes(pageId: page.id))
+                    .strokes.map { Int($0.points[0].x.rounded()) }
+            }
+            for x: CGFloat in [116, 130, 142, 156] {
+                move(x, 160)
+                canvas.touchesBegan([pencil], with: nil)
+                move(x, 184)
+                canvas.touchesEnded([pencil], with: nil)
+            }
+            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+
+            move(120, 167)
+            canvas.touchesBegan([pencil], with: nil)
+            for pass in 0..<5 {
+                for step in 1...8 {
+                    let x = pass.isMultiple(of: 2) ? 120 + step * 4 : 152 - step * 4
+                    move(CGFloat(x), 167 + CGFloat(pass * 8 + step) / 4)
+                    canvas.touchesMoved([pencil], with: nil)
+                }
+            }
+            let highlight = store.bridge.snapshotScribbleHighlightVertices()
+            XCTAssertFalse(highlight.isEmpty)
+            XCTAssertTrue(highlight.allSatisfy { $0.x > 120 && $0.x < 152 })
+            canvas.touchesEnded([pencil], with: nil)
+            XCTAssertEqual(try stems(), [116, 156])
+            store.performUndo()
+            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+            store.performRedo()
+            XCTAssertEqual(try stems(), [116, 156])
+        }
     }
 
     private final class Hold: UILongPressGestureRecognizer {
