@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Notator Tutor</title>
+  <style>
+    html {
+      color-scheme: light dark;
+      background: light-dark(#faf9f5, #22221e);
+      color: light-dark(#292824, #f5f2e9);
+    }
+    body {
+      width: 276px;
+      padding: 20px;
+      margin: 0;
+      font:
+        14px/1.45 -apple-system,
+        sans-serif;
+    }
+    h1 {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      font:
+        24px Georgia,
+        serif;
+      margin: 0;
+    }
+    svg {
+      color: #c15f3c;
+    }
+    p {
+      margin: 16px 0 18px;
+    }
+    button {
+      width: 100%;
+      min-height: 38px;
+      border: 0;
+      color: white;
+      background: #a84729;
+      border-radius: 20px;
+      font:
+        600 14px -apple-system,
+        sans-serif;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: auto;
+    }
+    button:focus-visible {
+      outline-offset: 3px;
+    }
+    button[data-linked="true"] {
+      background: transparent;
+      color: inherit;
+      border: 1px solid currentColor;
+    }
+  </style>
+  <h1>
+    <svg
+      viewBox="0 0 28 28"
+      width="28"
+      height="28"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+    >
+      <path d="M9 3H4v5m15-5h5v5M9 25H4v-5m15 5h5v-5M7 14c6-11 3 11 8 0s0 8 6 0" /></svg
+    >Notator Tutor
+  </h1>
+  <p role="status">Checking this conversation…</p>
+  <button disabled>Link to Notator</button>
+  <script src="panel.js"></script>
+</html>

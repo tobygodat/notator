@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Notator Tutor",
+  "version": "0.1.0",
+  "description": "Link Check Answer to one open ChatGPT or Claude conversation on this Mac.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm38Q6SOInBFDWODEU6llr3jZox+kE8tWe5MdKcAS047AB6gJa+oUvzQgvjEbDMcmaG+ruckLyQZXSdNKBLlpGwoPfN+cQSSZrLxNor0ppCLlVJinlMXN9fGk54ZTK1tB7y0LsfQlUMbNkbUJ4qfVslta5amOTabj+n4tJ5QXZrIQfFM5zeavct4zU5Cbo7dTEOJnrdvO6DsZdOaiNRRiMI6k0V31ZcORZsOMn1BS9itWeZg7qhHWAGUeQ7cV8fZrKn8sJPgKf2S3XEnAbR52pvE1EWKxzyqScPuhQyJOph0+aJl89BSemo4q1+/MdpVUqZVkbb3Hq0EehwIcZLADCQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_title": "Link Notator to this conversation",
+    "default_popup": "panel.html"
+  },
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  }
+}
