@@ -4,6 +4,74 @@
     @testable import NotatorApp
 
     @MainActor final class InkSimulatorTests: XCTestCase {
+        // Measure the mesh sent to Metal before adding the temporary predicted tail.
+        // The trace is distinct from the one timed by the on-screen replay.
+        func testTipTrackingOnCoalescedHandwriting() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let bridge = NotatorBridge(databaseURL: dir.appendingPathComponent("ink.sqlite"))
+            defer {
+                bridge.close()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            let id = try XCTUnwrap(
+                bridge.createNotebook(
+                    title: "Tracking", folderId: nil, surface: .warmAlabaster, template: .blank
+                ))
+            let page = try XCTUnwrap(bridge.getNotebookDetail(id: id)?.pages.first)
+            XCTAssertTrue(bridge.openPage(id: page.id))
+            let trace = HandwritingReplay(seed: 902_371)
+            XCTAssertEqual(trace.strokes.count, 22)
+            var results: [String: Double] = [:]
+            for tool in [ToolKind.pen, .pencil] {
+                var settings = ToolSettings()
+                settings.activeTool = tool
+                settings.scribbleToEraseEnabled = false
+                bridge.setBrush(settings.toCBrushConfig(for: .warmAlabaster))
+                var gaps: [Double] = []
+                for stroke in trace.strokes {
+                    let points = stroke.samples
+                    _ = bridge.strokeBegin(points[0], zoom: 1.25)
+                    for i in stride(from: 1, to: points.count, by: 2) {
+                        let end = min(i + 1, points.count - 1)
+                        _ = bridge.strokeAppend(Array(points[i...end]))
+                        let input = points[end]
+                        bridge.withActiveVertices { vertices in
+                            let n = vertices.count
+                            guard n >= 6 else { return XCTFail("Missing contact") }
+                            let a = vertices[n - 3]
+                            let b = vertices[n - 1]
+                            let x: Float
+                            let y: Float
+                            if tool == .pencil {
+                                // Invert the final sweep's padded local UV transform.
+                                let p = vertices[n - 6]
+                                let q = vertices[n - 5]
+                                let r = vertices[n - 4]
+                                let t = (p.edge_dist - 1) / (r.u - q.u)
+                                x = (p.x + r.x) / 2 + (r.x - q.x) * t
+                                y = (p.y + r.y) / 2 + (r.y - q.y) * t
+                            } else if a.u == 0 && a.v == 0 {
+                                x = a.x
+                                y = a.y
+                            } else {
+                                x = (a.x + b.x) / 2
+                                y = (a.y + b.y) / 2
+                            }
+                            gaps.append(1.25 * Double(hypot(x - input.x, y - input.y)))
+                        }
+                    }
+                    _ = bridge.strokeCancel()
+                }
+                XCTAssertEqual(gaps.count, trace.strokes.reduce(0) { $0 + $1.samples.count / 2 })
+                XCTAssertTrue(gaps.allSatisfy(\.isFinite))
+                results[tool.rawValue] = InkBenchmarkRunner.percentiles(gaps).p95
+            }
+            let report = XCTAttachment(data: try JSONEncoder().encode(results), uniformTypeIdentifier: "public.json")
+            report.name = "TipTracking"
+            report.lifetime = .keepAlways
+            add(report)
+        }
+
         func testLiveHandwritingForBothTools() async throws {
             XCTAssertEqual(Bundle.main.bundleIdentifier, "com.tobygodat.notator.inksimulator")
             let id = UUID().uuidString
