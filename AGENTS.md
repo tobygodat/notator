@@ -21,7 +21,8 @@ Ensure `~/.cargo/bin` is on `PATH` when running Cargo from non-login shells.
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `./scripts/build-rust-ios.sh`
 - `./scripts/build-ios.sh`
-- Prove visible or input changes on an iPad Simulator (via the linked MacBook Pro) or a registered physical iPad, and attach screenshots to the PR:
+- Use `./scripts/test-ink-simulator.py` for ink reproduction. Use Simulator for device QA unless Toby explicitly requests a physical iPad for the current run. Never fall back to a connected iPad.
+- Prove visible or input changes on the iPad Simulator and attach screenshots to the PR:
   - Open the library sidebar, create a note, rename it inline, and verify the thumbnail updates in grid view.
   - Draw with Pen, Pencil, and Highlighter in both Light (Warm Parchment) and Dark (Warm Charcoal) appearances, then verify 2-finger tap Undo and 3-finger tap Redo.
   - Trigger Scribble-to-Erase over existing ink and Hold-to-Snap on a drawn shape, and confirm each commits as one undo step.

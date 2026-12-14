@@ -175,6 +175,7 @@ public struct InkBenchmarkReport: Codable, Sendable, Identifiable {
     public let validationFailures: Int
     public let penLiftUs: BenchmarkPercentiles
     public let blockingSaveUs: BenchmarkPercentiles
+    public let handwriting: HandwritingSummary?
 
     public func encodedJSON(pretty: Bool = true) -> String {
         let encoder = JSONEncoder()
@@ -197,6 +198,7 @@ private struct BenchmarkFrameSample {
     var drewPDFBase = false
     var workload: ToolKind? // nil is the camera workload
     var samplesPerStroke = 0
+    var leftHand: Bool?
     var renderWallMs: Double?
     var inFlightWaitMs: Double?
     var vertexUploadBytes: Int?
@@ -344,7 +346,7 @@ private final class AsyncGPUCollector: @unchecked Sendable {
 
 // MARK: - Deterministic SplitMix64 PRNG
 
-private struct SplitMix64 {
+struct SplitMix64 {
     private var state: UInt64
 
     init(seed: UInt64) {
@@ -418,6 +420,11 @@ final class InkBenchmarkRunner {
     private var zoomFrame = 0
     private var zoomingOut = false
     private var validationFailures = 0
+    private var replay: HandwritingReplay?
+    private var handwriting: HandwritingSummary?
+    private var replayStart: CFTimeInterval = 0
+    private var prediction = PencilPrediction()
+    private var baselineCount: Int { replay == nil ? Self.seededStrokeCount : 0 }
 
     private var samplesBuffer: [BenchmarkFrameSample] = []
     private var collector: AsyncGPUCollector?
@@ -440,7 +447,11 @@ final class InkBenchmarkRunner {
     }
 
     static var isLaunchBenchmarkRequested: Bool {
-        ProcessInfo.processInfo.arguments.contains("--perf-bench")
+        launchReplayRequested || ProcessInfo.processInfo.arguments.contains("--perf-bench")
+    }
+
+    static var launchReplayRequested: Bool {
+        ProcessInfo.processInfo.arguments.contains("--replay-handwriting")
     }
 
     static var launchIterations: Int {
@@ -460,13 +471,15 @@ final class InkBenchmarkRunner {
         canvasView: MetalInkCanvasUIView,
         iterations: Int = 5,
         usePDF: Bool,
+        replayHandwriting: Bool = false,
         onProgress: @escaping (_ iteration: Int, _ totalIterations: Int, _ status: String) -> Void,
         onComplete: @escaping (InkBenchmarkReport) -> Void
     ) {
         guard !isRunning else { return }
         self.store = store
         self.canvasView = canvasView
-        self.totalIterations = min(20, max(1, iterations))
+        self.totalIterations = replayHandwriting ? 1 : min(20, max(1, iterations))
+        replay = replayHandwriting ? HandwritingReplay() : nil
         validationFailures = 0
         pdfBaseReady = false
         pdfWarmupStart = nil
@@ -487,7 +500,7 @@ final class InkBenchmarkRunner {
 
         // Create isolated benchmark notebook so real user notes remain untouched
         guard let benchId = store.createNotebook(
-            title: "120Hz Benchmark",
+            title: replayHandwriting ? "Handwriting Replay" : "120Hz Benchmark",
             surface: .warmAlabaster,
             template: .dotted
         ) else {
@@ -501,7 +514,7 @@ final class InkBenchmarkRunner {
             return
         }
         benchmarkPageId = page.id
-        if usePDF {
+        if usePDF && !replayHandwriting {
             do {
                 let asset = try Self.makeBenchmarkPDF()
                 benchmarkPDFAssetId = asset
@@ -519,22 +532,32 @@ final class InkBenchmarkRunner {
                 return
             }
         }
-        store.toolSettings = ToolSettings()
-        store.syncBrush()
-
-        onProgress(0, totalIterations, "Seeding 200 dense strokes…")
-        guard seedDensePage(bridge: store.bridge),
-              store.bridge.openPage(id: page.id),
-              Int(store.bridge.pageStrokeCount()) == Self.seededStrokeCount else {
-            failSetup()
-            return
+        if let replay {
+            var settings = store.toolSettings
+            if settings.activeTool != .pencil { settings.activeTool = .pen }
+            settings.scribbleToEraseEnabled = false
+            store.toolSettings = settings
+            handwriting = HandwritingSummary(
+                seed: replay.seed, tool: settings.activeTool.rawValue, strokes: replay.strokes.count,
+                samples: replay.strokes.reduce(0) { $0 + $1.samples.count }
+            )
+        } else {
+            store.toolSettings = ToolSettings()
+            store.syncBrush()
+            onProgress(0, totalIterations, "Seeding 200 dense strokes…")
+            guard seedDensePage(bridge: store.bridge),
+                  store.bridge.openPage(id: page.id),
+                  Int(store.bridge.pageStrokeCount()) == Self.seededStrokeCount else {
+                failSetup()
+                return
+            }
         }
         store.syncBrush()
         canvasView.invalidateAllTiles()
 
         // Pre-allocate zero-alloc buffers for the full run
         let estFramesPerIter = Self.strokeLengths.reduce(0) { $0 + ($1 / Self.samplesPerFrame) + 6 }
-        let maxCapacity = (estFramesPerIter * Self.tools.count + 2 * Self.maxZoomFrames) * self.totalIterations
+        let maxCapacity = replay?.duration ?? ((estFramesPerIter * Self.tools.count + 2 * Self.maxZoomFrames) * self.totalIterations)
         samplesBuffer.removeAll(keepingCapacity: true)
         samplesBuffer.reserveCapacity(maxCapacity)
         pendingEstimations.removeAll(keepingCapacity: true)
@@ -542,7 +565,7 @@ final class InkBenchmarkRunner {
         batchScratch.removeAll(keepingCapacity: true)
         batchScratch.reserveCapacity(16)
         estScratch.removeAll(keepingCapacity: true)
-        estScratch.reserveCapacity(16)
+        estScratch.reserveCapacity(64)
         predScratch.removeAll(keepingCapacity: true)
         predScratch.reserveCapacity(8)
 
@@ -556,7 +579,7 @@ final class InkBenchmarkRunner {
             gpuCollector.recordPresentedTime(presentedTime, frameId: frameId)
         }
 
-        buildIterationPlan(iteration: 0)
+        if replay == nil { buildIterationPlan(iteration: 0) }
         phase = .warmup
         warmupRemaining = Self.warmupFrames
         currentIteration = 0
@@ -718,6 +741,15 @@ final class InkBenchmarkRunner {
                 }
                 pdfWarmupStart = nil
                 canvasView.fitPageToViewport(animated: false)
+                if replay != nil {
+                    // A notebook switch can rebind the previous canvas brush during warmup.
+                    store.syncBrush()
+                    phase = .running
+                    replayStart = frameTimestamp
+                    prevLinkTimestamp = frameTimestamp
+                    onProgress?(1, 1, "Right hand")
+                    return nil
+                }
                 zoomingOut = false
                 zoomFrame = 0
                 phase = .zoom
@@ -797,14 +829,27 @@ final class InkBenchmarkRunner {
             let dtMs = prevLinkTimestamp > 0 ? (frameTimestamp - prevLinkTimestamp) * 1000.0 : (1000.0 / 120.0)
             prevLinkTimestamp = frameTimestamp
 
+            let trace = replay?.strokes[currentStrokeIdx]
+            var due: Int?
+            if let replay, let trace {
+                let tick = Int(max(0, (frameTimestamp - replayStart) * 240 + 0.00001))
+                handwriting?.checkContacts(in: replay, through: tick)
+                guard tick >= trace.start + currentSampleIdx else { return nil }
+                // Bound catch-up after a stall without dropping any contact points.
+                due = min(tick - trace.start + 1, currentSampleIdx + 16)
+                if !strokeActive, trace.leftHand, currentStrokeIdx > 0, !replay.strokes[currentStrokeIdx - 1].leftHand {
+                    onProgress?(1, 1, "Left hand")
+                }
+            }
+
             let frameId = frameCounter
             frameCounter += 1
-
-            let strokeSpec = activeStrokePlan[currentStrokeIdx]
+            let tool = trace == nil ? activeStrokePlan[currentStrokeIdx].tool : store.toolSettings.activeTool
+            let count = trace?.samples.count ?? activeStrokePlan[currentStrokeIdx].sampleCount
             var sample = BenchmarkFrameSample(
                 iteration: currentIteration + 1,
                 frameId: frameId,
-                workload: strokeSpec.tool, samplesPerStroke: strokeSpec.sampleCount,
+                workload: tool, samplesPerStroke: count, leftHand: trace?.leftHand,
                 isMidStroke: true,
                 displayLinkDtMs: dtMs
             )
@@ -815,13 +860,17 @@ final class InkBenchmarkRunner {
             // 1. Begin stroke if needed
             if !strokeActive {
                 canvasView.setStrokeActive(true)
-                if store.toolSettings.activeTool != strokeSpec.tool {
-                    store.toolSettings.activeTool = strokeSpec.tool
+                if store.toolSettings.activeTool != tool {
+                    store.toolSettings.activeTool = tool
                     store.syncBrush()
                 }
-                let firstPt = evalStrokePoint(strokeSpec, index: 0, timestamp: syntheticFrameStart - Double(Self.samplesPerFrame) / 240)
+                let firstPt = trace?.samples[0] ?? evalStrokePoint(
+                    activeStrokePlan[currentStrokeIdx], index: 0,
+                    timestamp: syntheticFrameStart - Double(Self.samplesPerFrame) / 240
+                )
+                if trace != nil { prediction.begin(firstPt) }
                 let t0 = CACurrentMediaTime()
-                let res = bridge.strokeBegin(firstPt)
+                let res = bridge.strokeBegin(firstPt, zoom: trace == nil ? 1 : canvasView.camera.zoom)
                 sample.rustAppendUs += (CACurrentMediaTime() - t0) * 1_000_000.0
                 if res.committed_changed != 0 {
                     canvasView.handleCommittedDirtyRect(res.dirty_rect, deferIfStrokeActive: true)
@@ -832,12 +881,21 @@ final class InkBenchmarkRunner {
 
             // 2. Append 240Hz coalesced batch for this frame
             batchScratch.removeAll(keepingCapacity: true)
-            let endIdx = min(currentSampleIdx + Self.samplesPerFrame, strokeSpec.sampleCount)
+            let endIdx = min(due ?? (currentSampleIdx + Self.samplesPerFrame), count)
             for idx in currentSampleIdx..<endIdx {
+                if let trace {
+                    var provisional = trace.samples[idx]
+                    let delay = 1 + Int(provisional.estimation_id % 3)
+                    pendingEstimations.append((frameId + delay, provisional))
+                    provisional.force = 0.75 * provisional.force + 0.25 * trace.samples[idx-1].force
+                    provisional.altitude += 0.02
+                    batchScratch.append(provisional)
+                    continue
+                }
                 let estId = nextEstimationId
                 nextEstimationId &+= 1
                 let s = evalStrokePoint(
-                    strokeSpec,
+                    activeStrokePlan[currentStrokeIdx],
                     index: idx,
                     timestamp: syntheticFrameStart - Double(endIdx - 1 - idx) * (1.0 / 240.0),
                     estId: estId
@@ -866,7 +924,7 @@ final class InkBenchmarkRunner {
             var writeIdx = 0
             for readIdx in 0..<pendingEstimations.count {
                 let item = pendingEstimations[readIdx]
-                if item.deliverFrame <= frameId {
+                if item.deliverFrame <= frameId || (trace != nil && endIdx == count) {
                     estScratch.append(item.sample)
                 } else {
                     pendingEstimations[writeIdx] = item
@@ -878,6 +936,7 @@ final class InkBenchmarkRunner {
             }
             if !estScratch.isEmpty {
                 let t0 = CACurrentMediaTime()
+                handwriting?.corrections += estScratch.count
                 let estRes = bridge.updateEstimatedSamples(estScratch)
                 sample.rustEstPatchUs = (CACurrentMediaTime() - t0) * 1_000_000.0
                 if estRes.committed_changed != 0 && !estRes.dirty_rect.isEmpty {
@@ -886,15 +945,26 @@ final class InkBenchmarkRunner {
             }
 
             // 4. Inject 2 ephemeral predicted touches ahead of nib (or commit on pen lift)
-            if currentSampleIdx < strokeSpec.sampleCount {
+            if currentSampleIdx < count {
                 predScratch.removeAll(keepingCapacity: true)
-                for p in 0..<2 {
-                    predScratch.append(evalStrokePoint(
-                        strokeSpec,
-                        index: currentSampleIdx + p,
-                        timestamp: syntheticFrameStart + Double(p + 1) * (1.0 / 240.0),
-                        isPredicted: true
-                    ))
+                if let trace {
+                    if store.toolSettings.reduceLatency {
+                        HandwritingReplay.predict(trace.samples, through: endIdx-1, into: &predScratch)
+                        if let fallback = prediction.bridgeGap(
+                            after: batchScratch, zoom: canvasView.camera.zoom, hasPrediction: !predScratch.isEmpty
+                        ) {
+                            predScratch.append(fallback)
+                        }
+                        handwriting?.predictions += predScratch.count
+                    }
+                } else {
+                    for p in 0..<2 {
+                        predScratch.append(evalStrokePoint(
+                            activeStrokePlan[currentStrokeIdx], index: currentSampleIdx + p,
+                            timestamp: syntheticFrameStart + Double(p + 1) * (1.0 / 240.0),
+                            isPredicted: true
+                        ))
+                    }
                 }
                 let t0 = CACurrentMediaTime()
                 _ = bridge.strokeSetPredicted(predScratch)
@@ -918,12 +988,13 @@ final class InkBenchmarkRunner {
                 currentSampleIdx = 0
                 currentStrokeIdx += 1
 
-                if currentStrokeIdx >= activeStrokePlan.count {
+                let totalStrokes = replay?.strokes.count ?? activeStrokePlan.count
+                if currentStrokeIdx >= totalStrokes {
                     // End of iteration: persist once cleanly like debounced idle save
                     let saveT0 = CACurrentMediaTime()
                     let saved = bridge.saveActivePage()
                     sample.blockingSaveUs = (CACurrentMediaTime() - saveT0) * 1_000_000.0
-                    if !saved || Int(bridge.pageStrokeCount()) != Self.seededStrokeCount + activeStrokePlan.count {
+                    if !saved || Int(bridge.pageStrokeCount()) != baselineCount + totalStrokes {
                         validationFailures += 1
                     }
 
@@ -1046,11 +1117,14 @@ final class InkBenchmarkRunner {
             ))
         }
 
+        if let replay, let handwriting {
+            validationFailures += handwriting.contactFailures + replay.contacts.count - handwriting.contactsChecked
+        }
         let pdfFrames = samplesBuffer.filter(\.drewPDFBase).count
         if benchmarkPDFAssetId != nil { validationFailures += samplesBuffer.count - pdfFrames }
         let animatedFrames = samplesBuffer.filter(\.cameraAnimating).count
         let reduceMotion = UIAccessibility.isReduceMotionEnabled
-        if !reduceMotion && animatedFrames == 0 { validationFailures += 1 }
+        if replay == nil && !reduceMotion && animatedFrames == 0 { validationFailures += 1 }
         let formatter = ISO8601DateFormatter()
         let report = InkBenchmarkReport(
             timestampISO: formatter.string(from: Date()),
@@ -1060,7 +1134,7 @@ final class InkBenchmarkRunner {
             inputLoopMode: loopMode,
             activeFrameLoopLabel: loopLabel,
             presentationSupport: gpuSnapshot.presentationSupport,
-            seededStrokeCount: Self.seededStrokeCount,
+            seededStrokeCount: baselineCount,
             iterationsCompleted: iterSummaries.count,
             totalFrames: samplesBuffer.count,
             effectiveHz: effectiveHz,
@@ -1088,7 +1162,7 @@ final class InkBenchmarkRunner {
             physFootprintMB: Self.residentPhysFootprintMB(),
             thermalState: thermal,
             iterations: iterSummaries,
-            workloadVersion: 2, usesPDF: benchmarkPDFAssetId != nil,
+            workloadVersion: replay == nil ? 2 : 3, usesPDF: benchmarkPDFAssetId != nil,
             animatedZoomFrames: animatedFrames, reduceMotionEnabled: reduceMotion,
             unresolvedGPUFrames: gpuSnapshot.gpuByFrame.filter { $0 == -1 }.count,
             gpuExecutionFailures: gpuSnapshot.gpuByFrame.filter { $0 == -2 }.count,
@@ -1098,7 +1172,8 @@ final class InkBenchmarkRunner {
             validationFailures: validationFailures + samplesBuffer.filter { $0.renderWallMs == nil }.count
                 + gpuSnapshot.gpuByFrame.filter { $0 == -2 }.count,
             penLiftUs: Self.percentiles(lifts.map(\.strokeEndSaveUs)),
-            blockingSaveUs: Self.percentiles(lifts.compactMap(\.blockingSaveUs))
+            blockingSaveUs: Self.percentiles(lifts.compactMap(\.blockingSaveUs)),
+            handwriting: handwriting
         )
 
         emitReport(report)
@@ -1108,18 +1183,23 @@ final class InkBenchmarkRunner {
     }
 
     private func workloadSummaries(_ snapshot: AsyncPresentationSnapshot) -> [BenchmarkWorkloadSummary] {
-        func summarize(_ tool: ToolKind?, length: Int) -> BenchmarkWorkloadSummary {
-            let frames = samplesBuffer.filter { $0.workload == tool && $0.samplesPerStroke == length }
+        func summarize(_ tool: ToolKind?, length: Int, leftHand: Bool? = nil) -> BenchmarkWorkloadSummary {
+            let frames = samplesBuffer.filter { frame in
+                if let leftHand { return frame.leftHand == leftHand }
+                return frame.workload == tool && frame.samplesPerStroke == length
+            }
             var intervals: [Double] = []
             var latency: [Double] = []
             var gpu: [Double] = []
             var previousPresentation: Double?
             var previousIteration = 0
+            var previousWasLift = false
             for frame in frames {
-                if frame.iteration != previousIteration {
+                if frame.iteration != previousIteration || (leftHand != nil && previousWasLift) {
                     previousPresentation = nil
                     previousIteration = frame.iteration
                 }
+                previousWasLift = !frame.isMidStroke
                 let i = frame.frameId
                 guard i < snapshot.gpuByFrame.count else { continue }
                 if snapshot.gpuByFrame[i] >= 0 { gpu.append(snapshot.gpuByFrame[i]) }
@@ -1133,7 +1213,8 @@ final class InkBenchmarkRunner {
                 previousPresentation = presented
             }
             return BenchmarkWorkloadSummary(
-                workload: tool?.rawValue ?? "zoom", samplesPerStroke: length,
+                workload: leftHand.map { $0 ? "Left hand" : "Right hand" } ?? tool?.rawValue ?? "zoom",
+                samplesPerStroke: length,
                 framesWithPDFBase: frames.filter(\.drewPDFBase).count,
                 drawableWaitUs: Self.percentiles(frames.compactMap { $0.renderWallMs != nil ? $0.nextDrawableWaitUs : nil }),
                 frames: frames.count,
@@ -1152,6 +1233,9 @@ final class InkBenchmarkRunner {
                 },
                 dirtyTiles: frames.reduce(0) { $0 + $1.dirtyTileCount }
             )
+        }
+        if replay != nil {
+            return [false, true].map { summarize(nil, length: 0, leftHand: $0) }
         }
         return [summarize(nil, length: 0)] + Self.tools.flatMap { tool in
             Self.strokeLengths.map { summarize(tool, length: $0) }
@@ -1182,6 +1266,10 @@ final class InkBenchmarkRunner {
         isRunning = false
         phase = .idle
 
+        if strokeActive, store?.activePage?.id == benchmarkPageId {
+            _ = store?.bridge.strokeCancel()
+            strokeActive = false
+        }
         canvasView?.setStrokeActive(false)
         canvasView?.setBenchmarkActive(false)
         canvasView?.benchmarkFrameTick = nil
@@ -1189,6 +1277,8 @@ final class InkBenchmarkRunner {
         store?.renderer?.onFrameGPUCompleted = nil
         store?.renderer?.onFramePresented = nil
         collector = nil
+        replay = nil
+        handwriting = nil
         samplesBuffer.removeAll(keepingCapacity: false)
         pendingEstimations.removeAll(keepingCapacity: false)
         activeStrokePlan.removeAll(keepingCapacity: false)
@@ -1983,6 +2073,22 @@ struct BenchmarkResultsSheet: View {
 
     @State private var copiedJSON: Bool = false
 
+    private var rerunLabel: some View {
+        Label("Run Again", systemImage: "arrow.clockwise")
+            .font(NotatorTokens.Typography.menuRow)
+            .foregroundStyle(NotatorTokens.inkPrimary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(NotatorTokens.surfaceControl)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
+            )
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -2032,13 +2138,20 @@ struct BenchmarkResultsSheet: View {
 
                     // Pipeline Breakdown Card
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Synthetic 120Hz Pipeline Breakdown")
+                        Text(report.handwriting == nil ? "Synthetic 120Hz Pipeline Breakdown" : "Simulated handwriting · 240 Hz input")
                             .font(NotatorTokens.Typography.popoverHeader)
                             .foregroundStyle(NotatorTokens.inkPrimary)
 
                         Divider().overlay(NotatorTokens.borderSubtle)
 
                         let screenBudgetMs = (1000.0 / Double(max(report.screenMaxFps, 1))) * 1.15
+                        if let replay = report.handwriting {
+                            statRow(replay.tool.capitalized, "\(replay.strokes) strokes · \(replay.samples) points")
+                            statRow("Predictions / corrections", "\(replay.predictions) / \(replay.corrections)")
+                            statRow("Palm contacts rejected", "\(replay.palmsRejected)")
+                            statRow("Pan rollbacks / gestures allowed", "\(replay.pansRestored) / \(replay.gesturesAllowed)")
+                            statRow("Gesture checks passed", "\(replay.contactsChecked - replay.contactFailures) / \(replay.contactsChecked)")
+                        }
                         statRow("Page", report.usesPDF ? "Annotated PDF" : "Dotted paper")
                         statRow("Frame loop", report.activeFrameLoopLabel)
                         statRow(
@@ -2080,8 +2193,11 @@ struct BenchmarkResultsSheet: View {
                         statRow("Workload validation failures", "\(report.validationFailures)")
                         Divider().overlay(NotatorTokens.borderSubtle)
                         Text("Render time by workload · p95").font(NotatorTokens.Typography.popoverHeader)
-                        ForEach(report.workloads.filter { $0.samplesPerStroke == 1500 || $0.workload == "zoom" }, id: \.workload) { row in
-                            statRow(row.workload == "zoom" ? (report.reduceMotionEnabled ? "Zoom · Reduce Motion" : "Zoom to width and back") : "\(row.workload.capitalized) · 1,500 samples",
+                        ForEach(report.workloads.filter { report.handwriting != nil || $0.samplesPerStroke == 1500 || $0.workload == "zoom" }, id: \.workload) { row in
+                            let label = row.workload == "zoom"
+                                ? (report.reduceMotionEnabled ? "Zoom · Reduce Motion" : "Zoom to width and back")
+                                : "\(row.workload.capitalized) · 1,500 samples"
+                            statRow(report.handwriting == nil ? label : row.workload,
                                     String(format: "%.2f ms", row.renderWallMs.p95))
                         }
                         statRow("Resident phys_footprint", String(format: "%.1f MB", report.physFootprintMB))
@@ -2118,23 +2234,15 @@ struct BenchmarkResultsSheet: View {
                         }
                         .buttonStyle(NotatorPressButtonStyle())
 
-                        Menu {
-                            Button("Run on paper") { onRerun(false) }
-                            Button("Run on PDF") { onRerun(true) }
-                        } label: {
-                            Label("Run Again", systemImage: "arrow.clockwise")
-                                .font(NotatorTokens.Typography.menuRow)
-                                .foregroundStyle(NotatorTokens.inkPrimary)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(NotatorTokens.surfaceControl)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
-                                )
+                        Group {
+                            if report.handwriting != nil {
+                                Button { onRerun(false) } label: { rerunLabel }
+                            } else {
+                                Menu {
+                                    Button("Run on paper") { onRerun(false) }
+                                    Button("Run on PDF") { onRerun(true) }
+                                } label: { rerunLabel }
+                            }
                         }
                         .buttonStyle(NotatorPressButtonStyle())
                     }
@@ -2142,7 +2250,7 @@ struct BenchmarkResultsSheet: View {
                 .padding(20)
             }
             .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
-            .navigationTitle("120Hz Ink Benchmark")
+            .navigationTitle(report.handwriting == nil ? "120Hz Ink Benchmark" : "Handwriting Replay")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
