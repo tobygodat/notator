@@ -226,7 +226,7 @@ final class WritingStripCanvasUIView: UIView {
 
     private func updateAdvanceZoneColors() {
         let isDark = traitCollection.userInterfaceStyle == .dark ||
-            (!currentPage.hasPDFBackground && currentPage.paperSurface.isDark)
+            currentPage.paperSurface.isDark
         let accent = UIColor(hex: 0xD97757)
         advanceZoneFillLayer.backgroundColor = accent.withAlphaComponent(isDark ? 0.11 : 0.065).cgColor
         advanceZoneDividerLayer.strokeColor = accent.withAlphaComponent(isDark ? 0.55 : 0.42).cgColor
@@ -758,10 +758,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     private func syncBrushToCore() {
-        let effectiveSurface: NotatorTokens.PaperSurface = currentPage.hasPDFBackground
-            ? .purePaper
-            : currentPage.paperSurface
-        bridge.setBrush(toolSettings.toCBrushConfig(for: effectiveSurface))
+        bridge.setBrush(toolSettings.toCBrushConfig(for: currentPage.paperSurface))
     }
 
     // MARK: - Gestures (Pan, Pinch Zoom, 2/3-Finger Undo/Redo, 120Hz Hover, Pencil Interaction)
