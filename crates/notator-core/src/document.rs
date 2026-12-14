@@ -21,7 +21,7 @@ use crate::storage::{
     FolderInfo, NotebookDetail, NotebookSummary, PageInfo, Storage, TagInfo, is_in_memory_db_path,
 };
 use crate::tessellate::{
-    IncrementalTessellator, PredictedTailScratch, TessellatedStroke, compute_pdf_point_widths,
+    IncrementalTessellator, PredictedTailScratch, TessellatedStroke, pdf_stroke,
     tessellate_predicted_tail_into, tessellate_stroke,
 };
 use crate::types::{
@@ -255,6 +255,18 @@ struct ActiveInkStroke {
     snapped: Option<SnappedShape>,
     snap_options: ShapeSnapOptions,
     scribble_targets: Vec<u64>,
+}
+
+impl ActiveInkStroke {
+    // Judge the last few contacts together so one transient tilt estimate
+    // cannot turn side-of-lead hatching into an erase or snap gesture.
+    fn is_shading(&self) -> bool {
+        if self.style.tool != NotatorToolKind::Pencil || self.style.tilt_sensitivity == 0.0 {
+            return false;
+        }
+        let tail = &self.points[self.points.len().saturating_sub(12)..];
+        tail.iter().filter(|p| p.altitude < 0.61).count() * 2 > tail.len()
+    }
 }
 
 struct ActiveEraserGesture {
@@ -1538,7 +1550,9 @@ impl NotatorEngine {
                     && let Some(ref page) = self.page
                     && let Some(ref mut active_mut) = self.active_ink
                 {
-                    if let Some(kinematics) = check_scribble_kinematics(&active_mut.points) {
+                    if !active_mut.is_shading()
+                        && let Some(kinematics) = check_scribble_kinematics(&active_mut.points)
+                    {
                         // Keep the margin within one screen point even with a wide nib or zoomed paper.
                         let hit_tol = 1.0 / active_mut.filter.zoom.max(1.0);
                         page.spatial.query_rect_into(
@@ -1807,6 +1821,12 @@ impl NotatorEngine {
             };
         }
 
+        if active.is_shading() {
+            return NotatorStrokeUpdateResult {
+                active_vertex_count: active.tess.vertices().len() as u32,
+                ..Default::default()
+            };
+        }
         let Some(snapped) = fit_shape_with_options(&active.points, options) else {
             return NotatorStrokeUpdateResult {
                 active_vertex_count: active.tess.vertices().len() as u32,
@@ -1933,7 +1953,7 @@ impl NotatorEngine {
         };
 
         // Scribble-to-Erase: atomically remove targeted strokes WITHOUT committing scribble!
-        if !active.scribble_targets.is_empty() {
+        if !active.scribble_targets.is_empty() && !active.is_shading() {
             let target_set: HashSet<u64> = active.scribble_targets.iter().copied().collect();
             let mut removed = Vec::new();
             let mut dirty = active_bounds.union(pred_dirty);
@@ -3066,7 +3086,8 @@ impl NotatorEngine {
         let export_strokes = stored
             .into_iter()
             .map(|s| {
-                let pts = compute_pdf_point_widths(&s.points, s.style)
+                let (line, opacity) = pdf_stroke(&s.points, s.style);
+                let pts = line
                     .into_iter()
                     .map(|(x, y, w)| ExportPoint { x, y, w })
                     .collect();
@@ -3075,7 +3096,7 @@ impl NotatorEngine {
                     r: s.style.color[0],
                     g: s.style.color[1],
                     b: s.style.color[2],
-                    a: s.style.color[3],
+                    a: opacity,
                     width_pt: s.style.width_pt,
                     is_highlighter: s.style.tool.is_highlighter(),
                     points: pts,
@@ -3133,6 +3154,43 @@ mod tests {
             .collect();
         engine.stroke_append(&rest);
         engine.stroke_end()
+    }
+
+    #[test]
+    fn shading_over_ink_draws_while_upright_scribbling_erases() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine.create_notebook(
+            "Graphite", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank,
+        ).unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        draw_stroke(&mut engine, &[(50., 100.), (120., 100.), (180., 100.)], 0.01);
+        engine.set_brush(NotatorBrushConfig {
+            tool: NotatorToolKind::Pencil,
+            tilt_sensitivity: 1.,
+            ..Default::default()
+        });
+        for altitude in [0.35, 1.15] {
+            let samples: Vec<_> = (0..=40).map(|i| {
+                let t = (i % 16) as f32;
+                NotatorInputSample {
+                    x: 150. - (8. - t).abs() * 10.,
+                    y: if i % 16 < 8 { 92. + 2. * t } else { 108. - 2. * (t - 8.) },
+                    timestamp: i as f64 * 0.008, altitude, ..Default::default()
+                }
+            }).collect();
+            engine.stroke_begin(samples[0]);
+            engine.stroke_append(&samples[1..]);
+            let result = engine.stroke_end();
+            if altitude < 0.5 {
+                assert_eq!(result.erased_by_scribble, 0);
+                assert_eq!(engine.page_stroke_count(), 2);
+                engine.undo();
+                assert_eq!(engine.page_stroke_count(), 1);
+            } else {
+                assert_eq!(result.erased_by_scribble, 1);
+                assert_eq!(engine.page_stroke_count(), 0);
+            }
+        }
     }
 
     #[test]

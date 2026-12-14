@@ -597,7 +597,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
 
         let rgba = resolvedStrokeSIMD(for: surface)
         let tiltSensitivity: Float = switch activeTool {
-        case .pencil: pencilTiltToShade ? pencilSoftness : 0.0
+        case .pencil: pencilTiltToShade ? 1.0 : 0.0
         case .pen where penTip == .fountain || penTip == .brush || penTip == .ballpoint: tipSharpness
         default: 0.0
         }
@@ -615,8 +615,8 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             color_g: rgba.y,
             color_b: rgba.z,
             color_a: rgba.w,
-            smoothing: cleanInk ? smoothing : 0.0,
-            pressure_sensitivity: pressureDynamics,
+            smoothing: cleanInk ? (activeTool == .pencil ? 0.16 : smoothing) : 0,
+            pressure_sensitivity: activeTool == .pencil ? pencilSoftness : pressureDynamics,
             tilt_sensitivity: tiltSensitivity,
             scribble_to_erase_enabled: scribbleToEraseEnabled ? 1 : 0,
             hold_to_snap_enabled: holdSnap ? 1 : 0,

@@ -108,7 +108,10 @@ typedef struct NotatorInputSample {
  * emit radial fans with uv = (0, 0) at center and unit circle (cos, sin) on rim. `edge_dist`
  * stores the rib core `half_width` in pt (AA feather = 0.75 pt), so fragment shaders evaluate
  * exact analytic signed distance as:
- *   sd = edge_dist - length(uv) * (edge_dist + 0.75) */
+ *   sd = edge_dist - length(uv) * (edge_dist + 0.75)
+ * Pencil (grain > 0) instead emits a six-vertex sweep in unit nib coordinates.
+ * Its centerline runs from u = -(edge_dist - 1) to +(edge_dist - 1), v = 0.
+ * The quad includes transparent padding outside the unit disc at each end. */
 typedef struct NotatorInkVertex {
     float x;         /* canvas x in points */
     float y;         /* canvas y in points */
@@ -118,7 +121,7 @@ typedef struct NotatorInkVertex {
     float g;         /* green [0.0, 1.0] */
     float b;         /* blue [0.0, 1.0] */
     float a;         /* alpha [0.0, 1.0] */
-    float edge_dist; /* core stroke half-width in points; shader evaluates sd = edge_dist - length(uv) * (edge_dist + 0.75) */
+    float edge_dist; /* core half-width in points, or Pencil sweep extent in nib units */
     float grain;     /* pencil paper-tooth intensity [0.0, 1.0] */
 } NotatorInkVertex;
 
@@ -130,7 +133,7 @@ typedef struct NotatorBrushConfig {
     float           color_b;
     float           color_a;
     float           smoothing;                 /* [0.0, 1.0] One-Euro stabilization strength */
-    float           pressure_sensitivity;      /* [0.0, 1.0] */
+    float           pressure_sensitivity;      /* [0.0, 1.0] Pencil lead softness or pen pressure response */
     float           tilt_sensitivity;          /* [0.0, 1.0] */
     uint8_t         scribble_to_erase_enabled; /* 1 = enabled, 0 = disabled */
     uint8_t         hold_to_snap_enabled;      /* 1 = enabled, 0 = disabled */
