@@ -163,9 +163,12 @@ impl OneEuro2D {
             && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
         {
             let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
-            // Trust sustained motion, but keep steering through velocity dips on loops.
+            // The velocity EMA lags at takeoff and can cancel out on tight loops.
+            // Preserve fast strokes there and ease in earlier on sustained motion.
             let instant = step_d / dt;
-            let travel = ((instant.min(0.5 * (instant + speed)) - 90.0) / 180.0).clamp(0.0, 1.0);
+            let brisk = (instant - 108.0) / 252.0;
+            let sustained = (instant.min(0.5 * (instant + speed)) - 90.0) / 180.0;
+            let travel = brisk.max(sustained).clamp(0.0, 1.0);
             let (tx, ty) = (0.5 * (px + cx), 0.5 * (py + cy));
             let lag = (x - fx) * tx + (y - fy) * ty;
             let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
