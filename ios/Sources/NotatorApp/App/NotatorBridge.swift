@@ -497,6 +497,14 @@ public final class NotatorBridge {
         return notator_active_is_highlighter(engine)
     }
 
+    func activeVertexPrefix(revision: inout UInt64) -> Int {
+        guard let engine else {
+            revision = 0
+            return 0
+        }
+        return notator_active_vertex_prefix(engine, &revision)
+    }
+
     public func withActiveVertices(_ body: (UnsafeBufferPointer<NotatorInkVertex>) -> Void) {
         guard let engine else {
             body(UnsafeBufferPointer(start: nil, count: 0))

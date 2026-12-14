@@ -460,6 +460,8 @@ impl StrokePoint {
 pub struct StrokeStyle {
     /// Additional quarter-steps above 1× at capture. Zero preserves legacy geometry.
     pub density: u8,
+    /// Screen-space dynamics and an elliptical Fountain nib for new Pen strokes.
+    pub pen_v2: bool,
     pub tool: NotatorToolKind,
     pub width_pt: f32,
     pub color: [f32; 4],
@@ -477,6 +479,7 @@ impl From<NotatorBrushConfig> for StrokeStyle {
     fn from(b: NotatorBrushConfig) -> Self {
         Self {
             density: 0,
+            pen_v2: matches!(b.tool, NotatorToolKind::FountainPen | NotatorToolKind::Ballpoint | NotatorToolKind::BrushPen),
             tool: b.tool,
             width_pt: b.width_pt.clamp(0.25, 128.0),
             color: [

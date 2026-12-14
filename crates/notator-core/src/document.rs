@@ -1168,6 +1168,9 @@ impl NotatorEngine {
                 let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
                 let mut filter = StrokeFilter::new(smoothing);
                 filter.zoom = zoom;
+                if style.pen_v2 || style.tool == NotatorToolKind::Monoline {
+                    filter.enable_pen_response();
+                }
                 let pt = filter.filter_sample(sample);
                 let mut points = Vec::with_capacity(64);
                 points.push(pt);
@@ -1716,7 +1719,7 @@ impl NotatorEngine {
         }
 
         // 3. Finalize Active Ink Stroke (or atomic Scribble-to-Erase!).
-        let Some(active) = self.active_ink.take() else {
+        let Some(mut active) = self.active_ink.take() else {
             return NotatorStrokeUpdateResult {
                 dirty_rect: pred_dirty,
                 ..Default::default()
@@ -1771,7 +1774,6 @@ impl NotatorEngine {
             .map_or(NotatorShapeKind::None, |s| s.kind);
         let mut points = active.points;
         let zoom = active.filter.zoom;
-        let mut needs_retess = false;
         if snapped_kind == NotatorShapeKind::None && active.style.tool.is_ink_tool() {
             let is_highlighter = active.style.tool.is_highlighter();
             let trim = if !is_highlighter {
@@ -1779,28 +1781,29 @@ impl NotatorEngine {
             } else {
                 Default::default()
             };
-            if trim.any() {
-                needs_retess = true;
-            }
-            if active.live_smoothed && !trim.any() {
-                needs_retess |= smooth_window_at_zoom(
-                    &mut points, &active.raw_points, active.smoothing, zoom, true,
-                ).is_some();
-            }
+            // A head trim changes the entire spline. Ordinary lifts only affect
+            // the final controls, including the phantom endpoint after a tail cut.
+            let mut first_changed = if trim.head {
+                Some(0)
+            } else if trim.tail {
+                Some(points.len().saturating_sub(1))
+            } else if active.live_smoothed {
+                smooth_window_at_zoom(&mut points, &active.raw_points, active.smoothing, zoom, true)
+            } else {
+                None
+            };
             if !trim.tail && active.smoothing > 1e-3 && points.len() >= 2 {
                 let mut raw_buf = [(0.0f32, 0.0f32); RAW_TAIL_CAP];
                 let raw_len = active.raw_tail.copy_chronological(&mut raw_buf);
-                if catch_up_at_zoom(&mut points, &raw_buf[..raw_len], !is_highlighter, zoom) {
-                    needs_retess = true;
+                if let Some(start) = catch_up_at_zoom(&mut points, &raw_buf[..raw_len], !is_highlighter, zoom) {
+                    first_changed = Some(first_changed.map_or(start, |i| i.min(start)));
                 }
             }
+            if let Some(start) = first_changed {
+                active.tess.rebuild_from_raw_index(&points, start);
+            }
         }
-        let mut finalized = if needs_retess {
-            tessellate_stroke(&points, active.style, true)
-        } else {
-            active.tess.finalize_into_committed()
-        };
-        finalized.vertices.shrink_to_fit();
+        let finalized = active.tess.finalize_into_committed();
         points.shrink_to_fit();
         let committed = CommittedStroke::from_tessellated(id, active.style, points, finalized);
         let dirty = active_bounds.union(committed.bounds).union(pred_dirty);
@@ -1986,6 +1989,12 @@ impl NotatorEngine {
         self.active_ink
             .as_ref()
             .map_or(&[], |a| a.tess.vertices())
+    }
+
+    pub(crate) fn active_prefix(&self, revision: u64) -> (u64, usize) {
+        self.active_ink.as_ref().map_or((0, 0), |active| {
+            active.tess.unchanged_prefix(revision)
+        })
     }
 
     pub fn active_is_highlighter(&self) -> bool {
@@ -3638,6 +3647,50 @@ mod tests {
     }
 
     #[test]
+    fn corrected_pen_lifts_match_rebuilding_every_vertex_at_each_zoom() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine.create_notebook("Pen", None, NotatorPaperSurface::PurePaper, NotatorPaperTemplate::Blank).unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        for tool in [NotatorToolKind::FountainPen, NotatorToolKind::Ballpoint, NotatorToolKind::BrushPen, NotatorToolKind::Pencil] {
+            engine.set_brush(NotatorBrushConfig {
+                tool, smoothing: 0.35, scribble_to_erase_enabled: 0, ..Default::default()
+            });
+            for zoom in [1.0, 2.5, 6.0] {
+                let sample = |i: u64| {
+                    let t = i as f32;
+                    NotatorInputSample {
+                        x: 50.0 + (1.3 * t + 4.0 * (0.21 * t).sin()) / zoom,
+                        y: 100.0 + 10.0 * (0.21 * t).cos() / zoom,
+                        roll_angle: 0.02 * t,
+                        timestamp: i as f64 / 240.0,
+                        force: 0.5 + 0.2 * (0.1 * t).sin(),
+                        estimation_id: i + 1,
+                        ..Default::default()
+                    }
+                };
+                engine.stroke_begin_at_zoom(sample(0), zoom);
+                let (initial, _) = engine.active_prefix(0);
+                for i in (1..301).step_by(2) {
+                    engine.stroke_append(&[sample(i), sample(i + 1)]);
+                }
+                assert_eq!(engine.active_prefix(initial).1, 0);
+                let (revision, _) = engine.active_prefix(0);
+                let before = engine.active_vertices().to_vec();
+                engine.update_estimated_sample(NotatorInputSample { force: 0.95, ..sample(90) });
+                engine.stroke_append(&[sample(301), sample(302)]);
+                let (_, prefix) = engine.active_prefix(revision);
+                assert!(prefix > 0 && prefix < before.len() / 2);
+                assert!(before[..prefix] == engine.active_vertices()[..prefix]);
+                engine.stroke_end();
+                let st = engine.page.as_ref().unwrap().strokes.last().unwrap();
+                let fresh = tessellate_stroke(&st.points, st.style, true);
+                assert!(st.vertices.as_slice() == fresh.vertices, "{tool:?} at {zoom}x");
+                assert_eq!(st.bounds, fresh.bounds);
+            }
+        }
+    }
+
+    #[test]
     fn live_mesh_matches_fresh_tessellation_after_each_input_batch() {
         let samples: Vec<_> = (0..320)
             .map(|i: usize| {
@@ -3670,6 +3723,7 @@ mod tests {
             // Include batches larger than the smoothing window.
             for size in [1, 2, 3, 1, 5, 1, 57, 4, 1, 3].into_iter().cycle() {
                 let end = (cursor + size).min(samples.len());
+                let (revision, _) = engine.active_prefix(0);
                 let before = engine.active_vertices().to_vec();
                 let predicted = engine.predicted_vertices().to_vec();
                 let update = engine.stroke_append(&samples[cursor..end]);
@@ -3681,6 +3735,7 @@ mod tests {
                 assert!(after == fresh.vertices, "{tool:?} smoothing={smoothing} at {end}");
 
                 let common = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+                assert!(engine.active_prefix(revision).1 <= common);
                 let dirty = update.dirty_rect;
                 for v in before[common..].iter().chain(&after[common..]).chain(&predicted) {
                     assert!(
