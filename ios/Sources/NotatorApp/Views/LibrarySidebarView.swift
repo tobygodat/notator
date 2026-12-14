@@ -15,6 +15,9 @@ struct LibrarySidebarView: View {
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
     @State private var isPDFImporterPresented: Bool = false
+    @State private var isBackupImporterPresented: Bool = false
+    @State private var pendingRestoreBackupURL: URL? = nil
+    @State private var exportedBackupShareItem: IdentifiableURL? = nil
     @FocusState private var folderFieldFocused: Bool
 
     var body: some View {
@@ -232,44 +235,92 @@ struct LibrarySidebarView: View {
                 .padding(.bottom, 20)
             }
 
-            // Quiet footer PDF import row (keeps header sparse, 46pt touch target)
+            // Quiet footer row: optional iCloud sync status + Import PDF + Library Backup menu
             VStack(spacing: 0) {
                 Rectangle()
                     .fill(NotatorTokens.borderSubtle)
                     .frame(height: 1)
 
-                Button {
-                    store.isNewNoteSetupPresented = false
-                    isPDFImporterPresented = true
-                } label: {
-                    HStack(spacing: 12) {
-                        if store.isImportingPDF {
-                            ProgressView()
-                                .tint(NotatorTokens.accentPrimary)
-                                .frame(width: 24)
-                        } else {
-                            Image(systemName: "doc.badge.plus")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(NotatorTokens.inkSecondary)
-                                .frame(width: 24)
-                        }
+                if let syncLabel = store.coordinator.cloudSync.status.sidebarLabel {
+                    HStack(spacing: 8) {
+                        Image(systemName: store.coordinator.cloudSync.status.systemImage)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(syncStatusTint)
+                            .frame(width: 20)
 
-                        Text(store.isImportingPDF ? "Importing PDF…" : "Import PDF")
-                            .font(NotatorTokens.Typography.sidebarSection)
-                            .foregroundStyle(NotatorTokens.inkPrimary)
+                        Text(syncLabel)
+                            .font(NotatorTokens.Typography.sectionLabel)
+                            .foregroundStyle(NotatorTokens.inkSecondary)
                             .lineLimit(1)
 
                         Spacer()
                     }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 46)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 22)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .accessibilityElement(children: .combine)
                 }
-                .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
-                .disabled(store.isImportingPDF)
+
+                HStack(spacing: 6) {
+                    Button {
+                        store.isNewNoteSetupPresented = false
+                        isPDFImporterPresented = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            if store.isImportingPDF {
+                                ProgressView()
+                                    .tint(NotatorTokens.accentPrimary)
+                                    .frame(width: 24)
+                            } else {
+                                Image(systemName: "doc.badge.plus")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(NotatorTokens.inkSecondary)
+                                    .frame(width: 24)
+                            }
+
+                            Text(store.isImportingPDF ? "Importing PDF…" : "Import PDF")
+                                .font(NotatorTokens.Typography.sidebarSection)
+                                .foregroundStyle(NotatorTokens.inkPrimary)
+                                .lineLimit(1)
+
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 46)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
+                    .disabled(store.isImportingPDF)
+                    .accessibilityLabel("Import PDF as New Notebook")
+
+                    Menu {
+                        Button {
+                            if let url = store.exportLibraryBackup() {
+                                exportedBackupShareItem = IdentifiableURL(url: url)
+                            }
+                        } label: {
+                            Label("Export Backup…", systemImage: "square.and.arrow.up")
+                        }
+
+                        Button {
+                            isBackupImporterPresented = true
+                        } label: {
+                            Label("Restore Backup…", systemImage: "arrow.counterclockwise")
+                        }
+                    } label: {
+                        Image(systemName: "externaldrive")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(NotatorTokens.inkSecondary)
+                            .frame(
+                                width: NotatorTokens.Layout.minTouchTarget,
+                                height: NotatorTokens.Layout.minTouchTarget
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Library Backup")
+                }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .accessibilityLabel("Import PDF as New Notebook")
             }
         }
         .background(NotatorTokens.surfaceSidebar.ignoresSafeArea())
@@ -283,6 +334,53 @@ struct LibrarySidebarView: View {
                 if store.pdfImportError == nil {
                     onNoteCreated()
                 }
+            }
+        }
+        .fileImporter(
+            isPresented: $isBackupImporterPresented,
+            allowedContentTypes: [.data],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                pendingRestoreBackupURL = url
+            }
+        }
+        .sheet(item: $exportedBackupShareItem) { item in
+            ActivityShareSheet(items: [item.url])
+        }
+        .confirmationDialog(
+            "Restore Library Backup?",
+            isPresented: Binding(
+                get: { pendingRestoreBackupURL != nil },
+                set: { if !$0 { pendingRestoreBackupURL = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Restore and Replace Library", role: .destructive) {
+                if let url = pendingRestoreBackupURL {
+                    pendingRestoreBackupURL = nil
+                    _ = store.restoreLibraryBackup(from: url)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRestoreBackupURL = nil
+            }
+        } message: {
+            Text("This replaces all notes, folders, tags, and imported PDFs on this device with the selected backup.")
+        }
+        .alert(
+            "Backup Error",
+            isPresented: Binding(
+                get: { store.backupError != nil },
+                set: { if !$0 { store.backupError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                store.backupError = nil
+            }
+        } message: {
+            if let error = store.backupError {
+                Text(error)
             }
         }
         .alert(
@@ -344,6 +442,19 @@ struct LibrarySidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
+    }
+
+    private var syncStatusTint: Color {
+        switch store.coordinator.cloudSync.status {
+        case .quotaExceeded, .error:
+            NotatorTokens.semanticDestructive
+        case .synced:
+            NotatorTokens.semanticSuccess
+        case .syncing:
+            NotatorTokens.accentPrimary
+        default:
+            NotatorTokens.inkSecondary
+        }
     }
 
     private func commitNewFolder() {

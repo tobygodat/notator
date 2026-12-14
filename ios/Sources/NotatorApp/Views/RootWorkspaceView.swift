@@ -181,6 +181,54 @@ public struct RootWorkspaceView: View {
                         Spacer()
                     }
                     .transition(.opacity)
+                } else if let saveError = store.lastSaveError {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(NotatorTokens.semanticDestructive)
+                                .accessibilityHidden(true)
+
+                            Text("Couldn’t save changes")
+                                .font(NotatorTokens.Typography.menuRow)
+                                .foregroundStyle(NotatorTokens.inkPrimary)
+                                .lineLimit(1)
+
+                            Button {
+                                store.flushPendingPageSave(force: true)
+                            } label: {
+                                Text("Retry")
+                                    .font(NotatorTokens.Typography.sectionLabel)
+                                    .foregroundStyle(NotatorTokens.accentText)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 34)
+                                    .background(Capsule().fill(NotatorTokens.accentSubtle))
+                            }
+                            .buttonStyle(NotatorPressButtonStyle())
+                            .accessibilityLabel("Retry Save")
+
+                            Button {
+                                store.lastSaveError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(NotatorTokens.inkSecondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NotatorPressButtonStyle())
+                            .accessibilityLabel("Dismiss Save Error")
+                        }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 8)
+                        .frame(minHeight: NotatorTokens.Layout.minTouchTarget)
+                        .solidPopoverSurface(cornerRadius: 22)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityHint(saveError)
+                        .padding(.top, NotatorTokens.Layout.chromeInset + NotatorTokens.Layout.topPillHeight + 10)
+                        Spacer()
+                    }
+                    .transition(.opacity)
                 }
             }
         }

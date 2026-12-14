@@ -287,11 +287,13 @@ pub struct PageDocument {
     redo_stack: Vec<UndoCommand>,
     pub dirty: bool,
     last_enqueued_gen: u64,
+    base_blob_hash: Option<String>,
+    conflict_redirect_page_id: Option<String>,
     next_stroke_id: u64,
 }
 
 impl PageDocument {
-    fn from_stored(page_id: String, stored: Vec<StoredStroke>) -> Self {
+    fn from_stored(page_id: String, stored: Vec<StoredStroke>, base_blob_hash: Option<String>) -> Self {
         let mut strokes = Vec::with_capacity(stored.len());
         let mut stroke_index_by_id = HashMap::with_capacity(stored.len());
         let mut spatial = SpatialIndex::new();
@@ -313,6 +315,8 @@ impl PageDocument {
             redo_stack: Vec::new(),
             dirty: false,
             last_enqueued_gen: 0,
+            base_blob_hash,
+            conflict_redirect_page_id: None,
             next_stroke_id: max_id + 1,
         }
     }
@@ -811,11 +815,22 @@ impl NotatorEngine {
             Ok(true)
         } else {
             let blob = encode_page_snapshot(&strokes);
-            let saved = storage.save_page_blob(&page.page_id, &blob)?;
-            if saved {
+            let target_id = page
+                .conflict_redirect_page_id
+                .as_deref()
+                .unwrap_or(&page.page_id);
+            let outcome =
+                storage.save_page_blob_checked(target_id, &blob, page.base_blob_hash.as_deref())?;
+            if outcome.changed {
                 page.dirty = false;
+                if let Some(conflict_id) = outcome.conflict_copy_page_id {
+                    page.conflict_redirect_page_id = Some(conflict_id);
+                }
+                if let Some(hash) = outcome.new_blob_hash {
+                    page.base_blob_hash = Some(hash);
+                }
             }
-            Ok(saved)
+            Ok(outcome.changed)
         }
     }
 
@@ -924,14 +939,24 @@ impl NotatorEngine {
             .iter()
             .position(|p| p.page_id == page_id)
         {
-            self.neighbor_pages.remove(pos)
+            let doc = self.neighbor_pages.remove(pos);
+            if let Some(ref writer) = self.writer
+                && let Some(ref hash) = doc.base_blob_hash
+            {
+                writer.set_base_blob_hash_if_absent(page_id, hash.clone());
+            }
+            doc
         } else {
             // Wait for any pending/in-flight background write for this page before reading from SQLite,
             // without permanently locking out reopening an already-evicted page whose earlier write failed.
             self.flush_page_if_pending(page_id)?;
             let blob = self.storage.load_page_blob(page_id)?;
+            let blob_hash = crate::sync::sha256_hex(&blob);
             let stored = decode_page_strokes(&blob)?;
-            PageDocument::from_stored(page_id.to_string(), stored)
+            if let Some(ref writer) = self.writer {
+                writer.set_base_blob_hash(page_id, blob_hash.clone());
+            }
+            PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash))
         };
 
         self.reset_ephemeral_state();
@@ -1013,6 +1038,202 @@ impl NotatorEngine {
         self.writer
             .as_ref()
             .and_then(BackgroundPageWriter::last_error)
+    }
+
+    /// Flushes all dirty/queued page writes and checkpoints the SQLite WAL cleanly.
+    pub fn checkpoint_storage(&mut self) -> Result<(), String> {
+        self.flush_saves()?;
+        self.storage.checkpoint_wal()
+    }
+
+    /// Returns all distinct non-empty `pdf_asset_id` values currently referenced by any page.
+    pub fn referenced_pdf_asset_ids(&mut self) -> Result<Vec<String>, String> {
+        self.clear_error();
+        self.storage.referenced_pdf_asset_ids()
+    }
+
+    /// Evicts `page_id` from the neighbor cache and, if it is the currently open page with no
+    /// active ink/eraser gesture AND no unsaved local edits, reloads its strokes from SQLite
+    /// so sibling windows stay in sync without discarding unsaved local strokes.
+    pub fn reload_cached_page(&mut self, page_id: &str) -> Result<bool, String> {
+        self.clear_error();
+        let writer = self.writer.as_ref();
+        self.neighbor_pages.retain(|p| {
+            p.page_id != page_id
+                || p.dirty
+                || (p.last_enqueued_gen > 0
+                    && writer.is_some_and(|w| w.has_failed_generation(&p.page_id, p.last_enqueued_gen)))
+        });
+        let Some(ref open_page) = self.page else {
+            return Ok(false);
+        };
+        if open_page.page_id != page_id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || open_page.dirty
+            || self.page_has_failed_save(open_page)
+        {
+            return Ok(false);
+        }
+        self.flush_page_if_pending(page_id)?;
+        let blob = self.storage.load_page_blob(page_id)?;
+        let blob_hash = crate::sync::sha256_hex(&blob);
+        let stored = decode_page_strokes(&blob)?;
+        if let Some(ref writer) = self.writer {
+            writer.set_base_blob_hash(page_id, blob_hash.clone());
+        }
+        self.reset_ephemeral_state();
+        self.page = Some(PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash)));
+        Ok(true)
+    }
+
+    // ---- CloudKit Sync Engine Facade ----
+
+    pub fn set_notebook_auto_blank(&mut self, notebook_id: &str, is_auto_blank: bool) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.set_notebook_auto_blank(notebook_id, is_auto_blank)
+    }
+
+    pub fn upsert_pdf_asset(
+        &mut self,
+        asset_id: &str,
+        sha256: &str,
+        byte_size: i64,
+        page_count: i32,
+        local_state: i32,
+    ) -> Result<(), String> {
+        self.clear_error();
+        self.storage
+            .upsert_pdf_asset(asset_id, sha256, byte_size, page_count, local_state)
+    }
+
+    pub fn set_pdf_asset_local_state(&mut self, asset_id: &str, local_state: i32) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.set_pdf_asset_local_state(asset_id, local_state)
+    }
+
+    pub fn list_pdf_assets(&mut self) -> Result<Vec<crate::sync::PdfAssetRecord>, String> {
+        self.clear_error();
+        self.storage.list_pdf_assets()
+    }
+
+    pub fn upsert_scratch_sheet(
+        &mut self,
+        notebook_id: &str,
+        width_pt: f32,
+        height_pt: f32,
+        strokes_blob: &[u8],
+    ) -> Result<(), String> {
+        self.clear_error();
+        self.storage
+            .upsert_scratch_sheet(notebook_id, width_pt, height_pt, strokes_blob)
+    }
+
+    pub fn get_scratch_sheet_blob(&mut self, notebook_id: &str) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.get_scratch_sheet_blob(notebook_id)
+    }
+
+    pub fn sync_set_state(&mut self, key: &str, value: &[u8]) -> Result<(), String> {
+        self.clear_error();
+        self.storage.sync_set_state(key, value)
+    }
+
+    pub fn sync_get_state(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.sync_get_state(key)
+    }
+
+    pub fn sync_pending_changes(&mut self, limit: u32) -> Result<Vec<crate::sync::PendingSyncChange>, String> {
+        self.clear_error();
+        self.flush_saves()?;
+        self.storage.sync_pending_changes(limit)
+    }
+
+    pub fn sync_read_record_blob(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        if record_type == "Page" {
+            self.flush_page_if_pending(record_id)?;
+        }
+        self.storage.sync_read_record_blob(record_type, record_id)
+    }
+
+    pub fn sync_read_system_fields(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.sync_read_system_fields(record_type, record_id)
+    }
+
+    pub fn sync_mark_pushed(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+        pushed_local_revision: u64,
+        pushed_blob_hash: Option<&str>,
+        system_fields: Option<&[u8]>,
+    ) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.sync_mark_pushed(
+            record_type,
+            record_id,
+            pushed_local_revision,
+            pushed_blob_hash,
+            system_fields,
+        )
+    }
+
+    pub fn sync_apply_remote_batch(
+        &mut self,
+        changes: &[crate::sync::RemoteSyncChange],
+        blobs: &[&[u8]],
+    ) -> Result<crate::sync::SyncApplySummary, String> {
+        self.clear_error();
+        self.flush_saves()?;
+        let summary = self.storage.sync_apply_remote_batch(changes, blobs)?;
+        for page_id in &summary.affected_page_ids {
+            let writer = self.writer.as_ref();
+            self.neighbor_pages.retain(|p| {
+                p.page_id != *page_id
+                    || p.dirty
+                    || (p.last_enqueued_gen > 0
+                        && writer.is_some_and(|w| w.has_failed_generation(&p.page_id, p.last_enqueued_gen)))
+            });
+            if self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.page_id == *page_id && !p.dirty && !self.page_has_failed_save(p))
+                && self.active_ink.is_none()
+                && self.active_eraser.is_none()
+            {
+                if let Ok(blob) = self.storage.load_page_blob(page_id)
+                    && let Ok(stored) = decode_page_strokes(&blob)
+                {
+                    let blob_hash = crate::sync::sha256_hex(&blob);
+                    if let Some(ref writer) = self.writer {
+                        writer.set_base_blob_hash(page_id, blob_hash.clone());
+                    }
+                    self.reset_ephemeral_state();
+                    self.page = Some(PageDocument::from_stored(page_id.clone(), stored, Some(blob_hash)));
+                } else {
+                    self.page = None;
+                    self.reset_ephemeral_state();
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn sync_reset_cloud_metadata(&mut self, mark_all_dirty: bool) -> Result<(), String> {
+        self.clear_error();
+        self.flush_saves()?;
+        self.storage.sync_reset_cloud_metadata(mark_all_dirty)
     }
 
     fn reset_ephemeral_state(&mut self) {
@@ -1957,10 +2178,14 @@ impl NotatorEngine {
             let Ok(blob) = self.storage.load_page_blob(page_id) else {
                 return &self.query_scratch_vertices;
             };
+            let blob_hash = crate::sync::sha256_hex(&blob);
             let Ok(stored) = decode_page_strokes(&blob) else {
                 return &self.query_scratch_vertices;
             };
-            let doc = PageDocument::from_stored(page_id.to_string(), stored);
+            if let Some(ref writer) = self.writer {
+                writer.set_base_blob_hash(page_id, blob_hash.clone());
+            }
+            let doc = PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash));
             self.insert_neighbor_page(doc);
         }
 

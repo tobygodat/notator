@@ -12,5 +12,6 @@ pub mod spatial;
 pub mod spline;
 pub mod sqlite;
 pub mod storage;
+pub mod sync;
 pub mod tessellate;
 pub mod types;

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Metal
 #if canImport(UIKit)
@@ -10,11 +11,24 @@ public struct ImportedPDFInfo: Sendable {
     public let assetId: String
     public let title: String
     public let pageSizes: [CGSize]
+    public let sha256: String
+    public let byteSize: Int64
+    public let wasNewlyCreated: Bool
 
-    public init(assetId: String, title: String, pageSizes: [CGSize]) {
+    public init(
+        assetId: String,
+        title: String,
+        pageSizes: [CGSize],
+        sha256: String = "",
+        byteSize: Int64 = 0,
+        wasNewlyCreated: Bool = true
+    ) {
         self.assetId = assetId
         self.title = title
         self.pageSizes = pageSizes
+        self.sha256 = sha256
+        self.byteSize = byteSize
+        self.wasNewlyCreated = wasNewlyCreated
     }
 }
 
@@ -110,25 +124,43 @@ public final class PDFDocumentStore {
             withIntermediateDirectories: true
         )
 
-        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let assetId = "pdf_\(hex)"
+        // Stream-hash the PDF with SHA-256 so assets are content-addressed and automatically
+        // deduplicated across notebooks and synced CloudKit devices.
+        let (sha256, byteSize) = try Self.computeSHA256(of: sourceURL)
+        let assetId = "pdf_\(sha256)"
         let destURL = assetURL(for: assetId)
+        let alreadyExisted = FileManager.default.fileExists(atPath: destURL.path)
 
-        try FileManager.default.copyItem(at: sourceURL, to: destURL)
+        if !alreadyExisted {
+            let tmpURL = storageDirectory.appendingPathComponent(".\(assetId).\(UUID().uuidString).tmp")
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: tmpURL)
+                try FileManager.default.moveItem(at: tmpURL, to: destURL)
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw error
+            }
+        }
 
         guard let doc = CGPDFDocument(destURL as CFURL) else {
-            try? FileManager.default.removeItem(at: destURL)
+            if !alreadyExisted {
+                try? FileManager.default.removeItem(at: destURL)
+            }
             throw PDFDocumentStoreError.unreadableDocument(sourceURL)
         }
 
         if doc.isEncrypted && !doc.isUnlocked {
-            try? FileManager.default.removeItem(at: destURL)
+            if !alreadyExisted {
+                try? FileManager.default.removeItem(at: destURL)
+            }
             throw PDFDocumentStoreError.encryptedDocument(sourceURL)
         }
 
         let pageCount = doc.numberOfPages
         guard pageCount > 0 else {
-            try? FileManager.default.removeItem(at: destURL)
+            if !alreadyExisted {
+                try? FileManager.default.removeItem(at: destURL)
+            }
             throw PDFDocumentStoreError.emptyDocument(sourceURL)
         }
 
@@ -150,7 +182,53 @@ public final class PDFDocumentStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let title = rawTitle.isEmpty ? "Imported PDF" : rawTitle
 
-        return ImportedPDFInfo(assetId: assetId, title: title, pageSizes: pageSizes)
+        return ImportedPDFInfo(
+            assetId: assetId,
+            title: title,
+            pageSizes: pageSizes,
+            sha256: sha256,
+            byteSize: byteSize,
+            wasNewlyCreated: !alreadyExisted
+        )
+    }
+
+    /// Returns whether the backing PDF file for `assetId` is currently present on local disk.
+    public nonisolated func hasLocalAsset(assetId: String) -> Bool {
+        FileManager.default.fileExists(atPath: assetURL(for: assetId).path)
+    }
+
+    /// Installs a downloaded CloudKit `CKAsset` PDF file atomically into `storageDirectory`.
+    public func storeDownloadedAsset(assetId: String, from fileURL: URL) throws {
+        try FileManager.default.createDirectory(
+            at: storageDirectory,
+            withIntermediateDirectories: true
+        )
+        let destURL = assetURL(for: assetId)
+        let tmpURL = storageDirectory.appendingPathComponent(".\(assetId).\(UUID().uuidString).tmp")
+        try FileManager.default.copyItem(at: fileURL, to: tmpURL)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            _ = try FileManager.default.replaceItemAt(destURL, withItemAt: tmpURL)
+        } else {
+            try FileManager.default.moveItem(at: tmpURL, to: destURL)
+        }
+        docCache.removeValue(forKey: assetId)
+    }
+
+    /// Computes lowercase hex SHA-256 and byte length by streaming 64 KB chunks.
+    public nonisolated static func computeSHA256(of fileURL: URL) throws -> (sha256: String, byteSize: Int64) {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var total: Int64 = 0
+        while true {
+            let chunk = try handle.read(upToCount: 65_536) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            total += Int64(chunk.count)
+        }
+        let digest = hasher.finalize()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return (hex, total)
     }
 
     /// Returns the 0-based `CGPDFPage` for `assetId` from the bounded LRU document cache.
@@ -338,6 +416,37 @@ public final class PDFDocumentStore {
         if FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Removes any stored `.pdf` asset files in `storageDirectory` that are not in `referencedIds`.
+    /// Returns the asset IDs of orphaned PDF files deleted.
+    @discardableResult
+    public func pruneUnreferencedAssetIDs(keeping referencedIds: Set<String>) -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: storageDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var removedIds: [String] = []
+        for url in entries where url.pathExtension.lowercased() == "pdf" {
+            let assetId = url.deletingPathExtension().lastPathComponent
+            guard !assetId.isEmpty, !referencedIds.contains(assetId) else { continue }
+            docCache.removeValue(forKey: assetId)
+            if (try? FileManager.default.removeItem(at: url)) != nil {
+                removedIds.append(assetId)
+            }
+        }
+        return removedIds
+    }
+
+    /// Removes any stored `.pdf` asset files in `storageDirectory` that are not in `referencedIds`.
+    /// Returns the number of orphaned PDF files deleted.
+    @discardableResult
+    public func pruneUnreferencedAssets(keeping referencedIds: Set<String>) -> Int {
+        pruneUnreferencedAssetIDs(keeping: referencedIds).count
     }
 
     /// Purges cached `CGPDFDocument` handles and releases the reusable tile scratch buffer.
