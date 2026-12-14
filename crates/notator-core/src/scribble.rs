@@ -1,5 +1,5 @@
-use crate::spatial::polylines_intersect;
-use crate::types::{NotatorRect, StrokePoint};
+use crate::spatial::{EraserSweep, polylines_intersect};
+use crate::types::{NotatorInputSample, NotatorRect, StrokePoint};
 
 /// Time window in seconds over which rapid direction reversals are counted.
 const REVERSAL_WINDOW_SEC: f64 = 0.70;
@@ -29,7 +29,7 @@ pub struct ScribbleKinematics {
     pub window_start_idx: usize,
 }
 
-/// Share the same jitter-resistant turns between gesture recognition and target selection.
+/// Ignore short movements when counting direction changes.
 #[derive(Default)]
 struct Motion {
     anchor: usize,
@@ -144,23 +144,57 @@ pub fn check_scribble_kinematics(active_points: &[StrokePoint]) -> Option<Scribb
     })
 }
 
-/// A single overshoot can touch the same letter on both sides of a turn.
-/// Require another hit after at least one full intervening pass.
-fn repeatedly_crosses(window: &[StrokePoint], stroke: &[StrokePoint], tol: f32) -> bool {
-    let mut motion = Motion::default();
-    let mut start = 0;
-    let mut hit = false;
-    for index in 1..window.len() {
-        let turn = motion.anchor;
-        if let Some((_, true)) = motion.advance(window, index) {
-            if hit {
-                return polylines_intersect(&window[turn..], stroke, tol);
-            }
-            hit = polylines_intersect(&window[start..=turn], stroke, tol);
-            start = turn;
+pub(crate) enum ScribblePath<'a> {
+    Initial(&'a [StrokePoint], ScribbleKinematics),
+    Sweep { start: (f32, f32), samples: &'a [NotatorInputSample] },
+}
+
+impl<'a> ScribblePath<'a> {
+    // Only the first hit needs reversals. Until lift, follow the actual nib,
+    // including the segment from the previous contact to this batch.
+    pub(crate) fn for_update(
+        points: &'a [StrokePoint],
+        previous_contact: (f32, f32),
+        samples: &'a [NotatorInputSample],
+        continuing: bool,
+    ) -> Option<Self> {
+        if continuing {
+            Some(Self::Sweep { start: previous_contact, samples })
+        } else {
+            check_scribble_kinematics(points).map(|k| Self::Initial(points, k))
         }
     }
-    false
+
+    pub(crate) fn bounds(&self) -> NotatorRect {
+        match self {
+            Self::Initial(_, k) => k.window_bounds,
+            Self::Sweep { start, samples } => {
+                let mut bounds = NotatorRect::from_point(start.0, start.1, 0.0);
+                for s in *samples {
+                    bounds.include_point(s.x, s.y);
+                }
+                bounds
+            }
+        }
+    }
+
+    pub(crate) fn hits(&self, stroke: &[StrokePoint], tolerance: f32) -> bool {
+        match self {
+            Self::Initial(points, k) => {
+                let window = &points[k.window_start_idx.min(points.len())..];
+                polylines_intersect(window, stroke, tolerance)
+            }
+            Self::Sweep { start, samples } => {
+                let mut previous = *start;
+                samples.iter().any(|s| {
+                    let end = (s.x, s.y);
+                    let sweep = EraserSweep { start: previous, end };
+                    previous = end;
+                    sweep.hits(stroke, tolerance)
+                })
+            }
+        }
+    }
 }
 
 /// Stage-2 geometric intersection test, called only after `check_scribble_kinematics` succeeds.
@@ -173,27 +207,20 @@ pub fn find_scribble_targets<'a, I>(
 where
     I: IntoIterator<Item = (u64, &'a [StrokePoint], NotatorRect)>,
 {
-    let mut analysis = ScribbleAnalysis {
-        is_scribble: false,
+    let path = ScribblePath::Initial(active_points, kinematics);
+    let tolerance = hit_tolerance_pt.clamp(0.0, 1.0);
+    let area = path.bounds().expand(tolerance);
+    let target_stroke_ids: Vec<_> = candidate_strokes
+        .into_iter()
+        .filter(|&(_, pts, bounds)| area.intersects(bounds) && path.hits(pts, tolerance))
+        .map(|(id, _, _)| id)
+        .collect();
+    ScribbleAnalysis {
+        is_scribble: !target_stroke_ids.is_empty(),
         reversal_count: kinematics.reversal_count,
         compactness_ratio: kinematics.compactness_ratio,
-        target_stroke_ids: Vec::new(),
-    };
-
-    let scribble_window = &active_points[kinematics.window_start_idx.min(active_points.len())..];
-    let tol = hit_tolerance_pt.clamp(0.0, 1.0);
-    let scribble_bounds = kinematics.window_bounds.expand(tol);
-    for (stroke_id, stroke_pts, stroke_bounds) in candidate_strokes {
-        if !scribble_bounds.intersects(stroke_bounds) {
-            continue;
-        }
-        if repeatedly_crosses(scribble_window, stroke_pts, tol) {
-            analysis.target_stroke_ids.push(stroke_id);
-        }
+        target_stroke_ids,
     }
-
-    analysis.is_scribble = !analysis.target_stroke_ids.is_empty();
-    analysis
 }
 
 /// Zero-ML, sub-frame Scribble-to-Erase detector.
@@ -204,7 +231,7 @@ where
 /// 2. Compactness ratio `path_length / bbox_diagonal >= 2.4`.
 /// 3. Backtracking oscillation over overlapping footprint (not monotonic left-to-right writing
 ///    like `m`/`w` where each zigzag advances horizontally without overlapping prior passes).
-/// 4. Repeated passes over the same committed stroke, with at most 1 pt of tolerance.
+/// 4. Contact with at least one committed stroke, with at most 1 pt of tolerance.
 pub fn detect_scribble<'a, I>(
     active_points: &[StrokePoint],
     candidate_strokes: I,
@@ -227,7 +254,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::NotatorInputSample;
 
     fn polyline(coords: &[(f32, f32)], duration_sec: f64) -> Vec<StrokePoint> {
         let mut pts = Vec::new();
@@ -297,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn scribble_ignores_a_single_overshoot_and_a_near_miss() {
+    fn scribble_hits_a_single_turn_and_a_single_pass_but_spares_near_misses() {
         let scribble = polyline(
             &[
                 (20.0, 10.0),
@@ -309,15 +335,17 @@ mod tests {
             ],
             0.35,
         );
-        // One turnaround crosses the right stem twice. The left stem is always 3 pt away.
-        for x in [17.0, 55.0] {
-            let stem = polyline(&[(x, 5.0), (x, 25.0)], 0.2);
-            let result = detect_scribble(&scribble, [(1, stem.as_slice(), bounds_of(&stem))], 6.0);
-            assert!(!result.is_scribble, "erased stem at {x}");
-        }
-        let stem = polyline(&[(35.0, 5.0), (35.0, 25.0)], 0.2);
-        let result = detect_scribble(&scribble, [(1, stem.as_slice(), bounds_of(&stem))], 1.0);
-        assert_eq!(result.target_stroke_ids, [1]);
+        let left = polyline(&[(17.0, 5.0), (17.0, 25.0)], 0.2);
+        let middle = polyline(&[(35.0, 5.0), (35.0, 25.0)], 0.2);
+        let turn = polyline(&[(55.0, 5.0), (55.0, 25.0)], 0.2);
+        let dot = [scribble[3]];
+        let right = polyline(&[(62.0, 5.0), (62.0, 25.0)], 0.2);
+        let candidates = [left.as_slice(), &middle, &turn, &dot, &right]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pts)| (i as u64, pts, bounds_of(pts)));
+        let result = detect_scribble(&scribble, candidates, 6.0);
+        assert_eq!(result.target_stroke_ids, [1, 2, 3]);
     }
 
     #[test]
