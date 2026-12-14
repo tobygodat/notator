@@ -63,6 +63,7 @@ final class MetalInkRenderer {
     // while keeping queue depth <= 2 frames (eliminating 3-frame CAMetalLayer FIFO stall).
     private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
     private var frameRingIndex: Int = 0
+    private var frameRevisions = [UInt64](repeating: 0, count: maxFramesInFlight)
     private var frameArenas: [MTLBuffer?] = Array(repeating: nil, count: maxFramesInFlight)
 
     private struct VisiblePageTiles {
@@ -116,50 +117,68 @@ final class MetalInkRenderer {
     var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
     var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
-    /// Per-frame linear bump allocator over a bounded reusable MTLBuffer slot (`<= 1 MB`).
+    /// Per-frame bump allocator, retaining up to 1 MiB per slot (2 MiB for long live strokes).
     /// Burst frames (e.g. full-page dirty tile rasterization) spill into transient overflow chunks
     /// freed automatically on GPU completion instead of pinning multi-MB buffers forever.
     private struct FrameVertexArena {
         var reusableBuffer: MTLBuffer?
+        var revision: UInt64
         private var activeBuffer: MTLBuffer?
         private var usingReusableBuffer: Bool = true
         var offset: Int = 0
         var totalBytesWritten: Int = 0
 
-        init(reusableBuffer: MTLBuffer?) {
+        init(reusableBuffer: MTLBuffer?, revision: UInt64) {
+            self.revision = revision
             self.reusableBuffer = reusableBuffer
             self.activeBuffer = reusableBuffer
             self.usingReusableBuffer = true
         }
 
-        mutating func write(
+        @MainActor mutating func write(
             bytes: UnsafeRawPointer,
             count: Int,
-            device: MTLDevice
+            device: MTLDevice,
+            livePen: NotatorBridge? = nil
         ) -> (MTLBuffer, Int)? {
             guard count > 0 else { return nil }
             let alignedOffset = (offset + 15) & ~15
+            // Only a live mesh at byte zero can reuse this slot's previous prefix.
+            // Any tile upload at zero, buffer growth or eviction loses that proof.
+            var skip = 0
+            if alignedOffset == 0 {
+                if let livePen {
+                    let prefix = livePen.activeVertexPrefix(revision: &revision)
+                    skip = min(count, prefix * MemoryLayout<NotatorInkVertex>.stride)
+                } else {
+                    revision = 0
+                }
+            }
             if let existing = activeBuffer, alignedOffset + count <= existing.length {
-                existing.contents().advanced(by: alignedOffset).copyMemory(from: bytes, byteCount: count)
+                if skip < count {
+                    existing.contents().advanced(by: alignedOffset + skip)
+                        .copyMemory(from: bytes.advanced(by: skip), byteCount: count - skip)
+                }
                 offset = alignedOffset + count
-                totalBytesWritten += count
+                totalBytesWritten += count - skip
                 return (existing, alignedOffset)
             }
 
             // Earlier draw calls in this command buffer remain backed by the previous
             // MTLBuffer (retained by MTLRenderCommandEncoder until commandBuffer finishes).
             let reusableLen = reusableBuffer?.length ?? 0
-            if usingReusableBuffer &&
-                reusableLen < MetalInkRenderer.maxRetainedArenaBytes &&
-                count <= MetalInkRenderer.maxRetainedArenaBytes
-            {
-                let grownLen = min(
-                    max(count, max(reusableLen * 2, MetalInkRenderer.defaultArenaBytes)),
-                    MetalInkRenderer.maxRetainedArenaBytes
-                )
+            let limit = MetalInkRenderer.maxRetainedArenaBytes * (livePen == nil ? 1 : 2)
+            if usingReusableBuffer && reusableLen < limit && count <= limit {
+                // Leave room for the next input batch, even when the first frame
+                // sees a long line that is already larger than the default slot.
+                var grownLen = max(reusableLen * 2, MetalInkRenderer.defaultArenaBytes)
+                while grownLen < count { grownLen *= 2 }
+                grownLen = min(grownLen, limit)
                 guard let newBuf = device.makeBuffer(length: grownLen, options: .storageModeShared) else {
+                    revision = 0
                     return nil
                 }
+                if alignedOffset != 0 { revision = 0 }
                 newBuf.contents().copyMemory(from: bytes, byteCount: count)
                 reusableBuffer = newBuf
                 activeBuffer = newBuf
@@ -169,6 +188,7 @@ final class MetalInkRenderer {
             }
 
             // Transient burst overflow chunk: never doubles exponentially and never replaces `reusableBuffer`.
+            if alignedOffset == 0 { revision = 0 }
             let overflowLen = max(count, MetalInkRenderer.maxRetainedArenaBytes)
             guard let overflowBuf = device.makeBuffer(length: overflowLen, options: .storageModeShared) else {
                 return nil
@@ -179,16 +199,6 @@ final class MetalInkRenderer {
             offset = count
             totalBytesWritten += count
             return (overflowBuf, 0)
-        }
-
-        func nextReusableBuffer(device: MTLDevice) -> MTLBuffer? {
-            guard let buf = reusableBuffer else { return nil }
-            if buf.length > MetalInkRenderer.maxRetainedArenaBytes {
-                return totalBytesWritten <= MetalInkRenderer.defaultArenaBytes
-                    ? device.makeBuffer(length: MetalInkRenderer.defaultArenaBytes, options: .storageModeShared)
-                    : nil
-            }
-            return buf
         }
     }
 
@@ -271,6 +281,7 @@ final class MetalInkRenderer {
         for i in 0..<frameArenas.count {
             if let buf = frameArenas[i], buf.length > Self.defaultArenaBytes {
                 frameArenas[i] = nil
+                frameRevisions[i] = 0
             }
         }
     }
@@ -386,7 +397,7 @@ final class MetalInkRenderer {
         if let renderStart { metrics.inFlightWaitMs = (CACurrentMediaTime() - renderStart) * 1000 }
         let ringSlot = frameRingIndex
         frameRingIndex = (frameRingIndex + 1) % Self.maxFramesInFlight
-        var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot])
+        var arena = FrameVertexArena(reusableBuffer: frameArenas[ringSlot], revision: frameRevisions[ringSlot])
         var committed = false
         var offscreenCommandBufferToCommitOnAbort: MTLCommandBuffer? = nil
         defer {
@@ -394,7 +405,8 @@ final class MetalInkRenderer {
             visiblePageTilesScratch.removeAll(keepingCapacity: true)
             visibleUnderlayTilesScratch.removeAll(keepingCapacity: true)
             mipmapPendingTexturesScratch.removeAll(keepingCapacity: true)
-            frameArenas[ringSlot] = arena.nextReusableBuffer(device: device)
+            frameArenas[ringSlot] = arena.reusableBuffer
+            frameRevisions[ringSlot] = arena.revision
             if !committed {
                 if let offscreenCB = offscreenCommandBufferToCommitOnAbort {
                     let sem = inFlightSemaphore
@@ -403,6 +415,8 @@ final class MetalInkRenderer {
                     }
                     offscreenCB.commit()
                 } else {
+                    // No submission consumed this slot. The other slot may still be in flight.
+                    frameRingIndex = ringSlot
                     inFlightSemaphore.signal()
                 }
                 if state.benchmarkFrameId >= 0 {
@@ -1392,7 +1406,8 @@ final class MetalInkRenderer {
         state.bridge.withActiveVertices { vertices in
             encodeVertices(
                 vertices, pipeline: pipeline, encoder: encoder, viewProj: viewProj,
-                page: page, zoom: zoom, opacityScale: 1.0, overrideColor: .zero, arena: &arena
+                page: page, zoom: zoom, opacityScale: 1.0, overrideColor: .zero, arena: &arena,
+                livePen: pipeline === shaders.inkPipeline ? state.bridge : nil
             )
         }
         state.bridge.withPredictedVertices { vertices in
@@ -1633,11 +1648,12 @@ final class MetalInkRenderer {
         zoom: Float,
         opacityScale: Float,
         overrideColor: SIMD4<Float>,
-        arena: inout FrameVertexArena
+        arena: inout FrameVertexArena,
+        livePen: NotatorBridge? = nil
     ) {
         guard let base = buffer.baseAddress, buffer.count >= 3 else { return }
         let byteCount = buffer.count * MemoryLayout<NotatorInkVertex>.stride
-        guard let (vb, offset) = arena.write(bytes: base, count: byteCount, device: device) else { return }
+        guard let (vb, offset) = arena.write(bytes: base, count: byteCount, device: device, livePen: livePen) else { return }
 
         encoder.setRenderPipelineState(pipeline)
 
@@ -1897,8 +1913,8 @@ final class MetalInkRenderer {
 
         case .pen where state.toolSettings.penTip == .fountain:
             let sharpness = CGFloat(state.toolSettings.tipSharpness)
-            let aspect = 0.65 - 0.30 * sharpness
-            rx = Float(max(baseRadius * 1.25, 3.4))
+            let aspect = 0.80 - 0.34 * sharpness
+            rx = Float(max(baseRadius * (1.10 + 0.15 * sharpness), 3.4))
             ry = Float(max(baseRadius * aspect, 1.8))
             cursorKind = 1
             nibRotation = Float(0.733 + hover.rollAngle)

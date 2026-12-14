@@ -150,6 +150,7 @@ impl QuantizedStyle {
     fn to_style(self) -> StrokeStyle {
         StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::from_u32(self.tool as u32)
                 .unwrap_or(NotatorToolKind::FountainPen),
             width_pt: self.width_q as f32 / 16.0,
@@ -333,6 +334,19 @@ fn encode_strokes_impl<S: StrokeEncodeView>(strokes: &[S]) -> Vec<u8> {
     raw.extend_from_slice(&azim_stream);
     raw.extend_from_slice(&roll_stream);
 
+    // Older NTR3 readers stop after the seven streams. An optional bit per
+    // stroke keeps old and new ink distinct even when they share a palette entry.
+    if strokes.iter().any(|stroke| stroke.style().pen_v2) {
+        raw.extend_from_slice(b"PEN2");
+        for chunk in strokes.chunks(8) {
+            let mut bits = 0u8;
+            for (i, stroke) in chunk.iter().enumerate() {
+                bits |= u8::from(stroke.style().pen_v2) << i;
+            }
+            raw.push(bits);
+        }
+    }
+
     let compressed = lz4_flex::compress_prepend_size(&raw);
     let mut out = Vec::with_capacity(MAGIC.len() + compressed.len());
     out.extend_from_slice(&MAGIC);
@@ -499,6 +513,13 @@ pub fn decode_page_strokes(blob: &[u8]) -> Result<Vec<StoredStroke>, String> {
     let alt_slice = cur.read_exact(alt_len)?;
     let azim_slice = cur.read_exact(azim_len)?;
     let roll_slice = cur.read_exact(roll_len)?;
+    if raw[cur.pos..].starts_with(b"PEN2") {
+        cur.read_exact(4)?;
+        let flags = cur.read_exact(stroke_count.div_ceil(8))?;
+        for (i, header) in headers.iter_mut().enumerate() {
+            header.style.pen_v2 = flags[i / 8] & (1 << (i % 8)) != 0;
+        }
+    }
 
     let mut delta_idx = 0usize;
     let mut alt_idx = 0usize;
@@ -616,6 +637,7 @@ mod tests {
                 id: s + 1,
                 style: StrokeStyle {
                     density: (s % 32) as u8,
+                    pen_v2: s % 3 == 1,
                     tool: NotatorToolKind::FountainPen,
                     width_pt: 2.2,
                     color: [0.102, 0.098, 0.094, 1.0],
@@ -625,6 +647,9 @@ mod tests {
                 points: pts,
             });
         }
+
+        let legacy = encode_page_strokes(&strokes[..1]);
+        assert!(!decode_page_strokes(&legacy).unwrap()[0].style.pen_v2);
 
         let encoded = encode_page_strokes(&strokes);
         println!(
@@ -645,6 +670,7 @@ mod tests {
             assert_eq!(orig.id, dec.id);
             assert_eq!(orig.style.tool, dec.style.tool);
             assert_eq!(orig.style.density, dec.style.density);
+            assert_eq!(orig.style.pen_v2, dec.style.pen_v2);
             assert_eq!(orig.points.len(), dec.points.len());
             for (op, dp) in orig.points.iter().zip(dec.points.iter()) {
                 assert!((op.x - dp.x).abs() <= 0.06, "x drift: {} vs {}", op.x, dp.x);

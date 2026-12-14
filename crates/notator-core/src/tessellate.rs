@@ -1,4 +1,7 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::PI;
+#[cfg(test)]
+use std::f32::consts::FRAC_PI_2;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::spline::{
     CLEAN_MIN_DIST_PT, SplineSample, dedup_at_scale,
@@ -19,7 +22,7 @@ pub struct TessellatedStroke {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RibProfile {
-    /// Half-width along the stroke normal in points (core ink radius, after exit taper).
+    /// Core radius after taper, before the optional nib transform.
     half_width: f32,
     /// Spatially smoothed pre-taper half-width carried forward for O(tail) incremental parity.
     base_half_width: f32,
@@ -30,6 +33,46 @@ pub(crate) struct RibProfile {
     /// Unit ribbon cross-axis perpendicular to travel.
     axis_x: f32,
     axis_y: f32,
+    nib: Option<FountainNib>,
+}
+
+/// Columns of the nib transform are perpendicular. Store Q = A Aᵀ so a
+/// normal n maps to its point of tangency Qn / sqrt(n·Qn) on the ellipse.
+#[derive(Debug, Clone, Copy)]
+struct FountainNib {
+    xx: f32,
+    xy: f32,
+    yy: f32,
+    area_scale: f32,
+}
+
+impl FountainNib {
+    fn new(major: f32, minor: f32, sin: f32, cos: f32) -> Self {
+        let delta = major * major - minor * minor;
+        Self {
+            xx: minor * minor + delta * cos * cos,
+            xy: delta * sin * cos,
+            yy: minor * minor + delta * sin * sin,
+            area_scale: major * minor,
+        }
+    }
+
+    fn support(self, nx: f32, ny: f32) -> (f32, f32, f32) {
+        let x = self.xx * nx + self.xy * ny;
+        let y = self.xy * nx + self.yy * ny;
+        let radius = (nx * x + ny * y).max(1e-8).sqrt();
+        (x / radius, y / radius, radius)
+    }
+}
+
+impl RibProfile {
+    fn cross_axis(self) -> (f32, f32, f32) {
+        if let Some(nib) = self.nib {
+            nib.support(self.axis_x, self.axis_y)
+        } else {
+            (self.axis_x, self.axis_y, 1.0)
+        }
+    }
 }
 
 /// Snapshot of the last real contact for starting the predicted continuation.
@@ -116,6 +159,14 @@ fn width_smooth_length_pt(tool: NotatorToolKind) -> f32 {
     }
 }
 
+fn fountain_axes(sharpness: f32) -> (f32, f32) {
+    (1.10 + 0.15 * sharpness, 0.80 - 0.34 * sharpness)
+}
+
+fn dynamics_scale(style: StrokeStyle) -> f32 {
+    if style.pen_v2 { style.capture_scale() } else { 1.0 }
+}
+
 fn evaluate_rib(
     sample: SplineSample,
     style: StrokeStyle,
@@ -130,20 +181,32 @@ fn evaluate_rib(
     let p_sens = style.pressure_sensitivity.clamp(0.0, 1.0);
     let t_sens = style.tilt_sensitivity.clamp(0.0, 1.0);
 
+    let scale = dynamics_scale(style);
+    let sample = SplineSample {
+        speed_pt_per_sec: sample.speed_pt_per_sec * scale,
+        arc_len: sample.arc_len * scale,
+        ..sample
+    };
+    let mut nib = None;
     let speed_norm = (sample.speed_pt_per_sec / 1200.0).clamp(0.0, 1.0);
 
     let (raw_base_hw, alpha, grain, axis_x, axis_y) = match style.tool {
         NotatorToolKind::FountainPen => {
-            // Expressive perceptual pressure curve calibrated to real Apple Pencil force +
-            // classic 42-deg calligraphic nib rotated cleanly by Pencil Pro barrel roll
-            // (immune to upright hand-azimuth jitter). `t_sens` drives Tip Sharpness contrast.
-            let pressure_scale = (1.0 - p_sens) + p_sens * (0.28 + 1.32 * perceptual_pressure(sample.force));
-            let nib_angle = 0.733_f32 + sample.roll_angle;
-            let nib_x = nib_angle.cos();
-            let nib_y = nib_angle.sin();
-            let cross_align = (nib_x * nx + nib_y * ny).abs();
-            let contrast = 0.24 + 0.34 * t_sens;
-            let aspect_scale = (1.0 - 0.62 * contrast) + contrast * cross_align;
+            let (sin, cos) = (0.733 + sample.roll_angle).sin_cos();
+            let pressure_scale = if style.pen_v2 {
+                // Project the ellipse onto the path normal *after* smoothing load.
+                // The nib turns with the hand, without dragging old widths around a loop.
+                let (major, minor) = fountain_axes(t_sens);
+                nib = Some(FountainNib::new(major, minor, sin, cos));
+                let f = sample.force.clamp(0.0, 2.0);
+                1.0 + p_sens * 1.70 * (f / (f + 0.50) - 0.5)
+            } else {
+                let cross_align = (cos * nx + sin * ny).abs();
+                let contrast = 0.24 + 0.34 * t_sens;
+                let aspect = (1.0 - 0.62 * contrast) + contrast * cross_align;
+                let load = (1.0 - p_sens) + p_sens * (0.28 + 1.32 * perceptual_pressure(sample.force));
+                load * aspect
+            };
 
             // Subtle velocity crispness on brisk strokes + graceful fast entry lead-in.
             let vel_crisp = 1.0 - 0.10 * speed_norm;
@@ -156,7 +219,7 @@ fn evaluate_rib(
                 1.0
             };
 
-            let hw = (base_r * pressure_scale * aspect_scale * vel_crisp * entry_taper).max(0.2);
+            let hw = (base_r * pressure_scale * vel_crisp * entry_taper).max(0.2);
             (hw, style.color[3], 0.0, nx, ny)
         }
         NotatorToolKind::BrushPen => {
@@ -220,17 +283,18 @@ fn evaluate_rib(
     let base_half_width = if tau > 0.0
         && let Some(prev_hw) = prev_base_half_width
     {
-        let ds = step_arc_len.max(0.0);
+        let ds = step_arc_len.max(0.0) * scale;
         let alpha_w = 1.0 - (-ds / tau).exp();
         (prev_hw + alpha_w * (raw_base_hw - prev_hw)).max(0.2)
     } else {
         raw_base_hw
     };
 
-    let exit_taper = evaluate_exit_taper(sample, style, progress_from_end_pt, is_finished);
+    let exit_taper = evaluate_exit_taper(sample, style, progress_from_end_pt * scale, is_finished);
     let half_width = (base_half_width * exit_taper).max(0.18);
 
     RibProfile {
+        nib,
         half_width,
         base_half_width,
         alpha,
@@ -295,8 +359,10 @@ fn emit_ribbon_quad(
     let outer0 = r0.half_width + AA_FEATHER_PT;
     let outer1 = r1.half_width + AA_FEATHER_PT;
 
+    let (x0, y0, _) = r0.cross_axis();
+    let (x1, y1, _) = r1.cross_axis();
     let l0 = make_vertex(
-        (s0.x + r0.axis_x * outer0, s0.y + r0.axis_y * outer0),
+        (s0.x + x0 * outer0, s0.y + y0 * outer0),
         (0.0, 1.0),
         color,
         r0.alpha,
@@ -304,7 +370,7 @@ fn emit_ribbon_quad(
         r0.grain,
     );
     let ri0 = make_vertex(
-        (s0.x - r0.axis_x * outer0, s0.y - r0.axis_y * outer0),
+        (s0.x - x0 * outer0, s0.y - y0 * outer0),
         (0.0, -1.0),
         color,
         r0.alpha,
@@ -312,7 +378,7 @@ fn emit_ribbon_quad(
         r0.grain,
     );
     let l1 = make_vertex(
-        (s1.x + r1.axis_x * outer1, s1.y + r1.axis_y * outer1),
+        (s1.x + x1 * outer1, s1.y + y1 * outer1),
         (0.0, 1.0),
         color,
         r1.alpha,
@@ -320,7 +386,7 @@ fn emit_ribbon_quad(
         r1.grain,
     );
     let ri1 = make_vertex(
-        (s1.x - r1.axis_x * outer1, s1.y - r1.axis_y * outer1),
+        (s1.x - x1 * outer1, s1.y - y1 * outer1),
         (0.0, -1.0),
         color,
         r1.alpha,
@@ -412,27 +478,36 @@ fn emit_disc(
         return emit_graphite(out, bounds, [sample; 2], [rib; 2], style);
     }
     let color = style.color;
-    let segments = cap_segments_for_radius(rib.half_width) * 2;
-    let outer_r = rib.half_width + AA_FEATHER_PT;
+    // A stationary tap has no travel direction. Stamp the rolled nib directly.
+    let (radius, major, minor, sin, cos) = if style.pen_v2 && style.tool == NotatorToolKind::FountainPen {
+        let (major, minor) = fountain_axes(style.tilt_sensitivity);
+        let (sin, cos) = (0.733 + sample.roll_angle).sin_cos();
+        (rib.base_half_width, major, minor, sin, cos)
+    } else {
+        (rib.half_width, 1.0, 1.0, 0.0, 1.0)
+    };
+    let segments = cap_segments_for_radius(radius * major) * 2;
+    let outer_r = radius + AA_FEATHER_PT;
     let center = make_vertex(
         (sample.x, sample.y),
         (0.0, 0.0),
         color,
         rib.alpha,
-        rib.half_width,
+        radius,
         rib.grain,
     );
     let mut prev = None;
     for i in 0..=segments {
         let theta = (i as f32 / segments as f32) * 2.0 * PI;
-        let cos_t = theta.cos();
-        let sin_t = theta.sin();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let dx = cos_t * outer_r * major;
+        let dy = sin_t * outer_r * minor;
         let v = make_vertex(
-            (sample.x + cos_t * outer_r, sample.y + sin_t * outer_r),
+            (sample.x + cos * dx - sin * dy, sample.y + sin * dx + cos * dy),
             (cos_t, sin_t),
             color,
             rib.alpha,
-            rib.half_width,
+            radius,
             rib.grain,
         );
         if let Some(p) = prev {
@@ -456,41 +531,34 @@ fn emit_semicircle_cap(
 ) -> usize {
     let segments = cap_segments_for_radius(rib.half_width);
     let outer_r = rib.half_width + AA_FEATHER_PT;
-    let base_angle = rib.axis_y.atan2(rib.axis_x);
-    let center = make_vertex(
-        (sample.x, sample.y),
-        (0.0, 0.0),
-        color,
-        rib.alpha,
-        rib.half_width,
-        rib.grain,
-    );
-    // Choose sign so semicircle points along `dir`.
-    let mid_test = base_angle + FRAC_PI_2;
-    let sign = if mid_test.cos() * dir.0 + mid_test.sin() * dir.1 >= 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
+    let (ax, ay, radius) = rib.cross_axis();
+    // The conjugate radius lies along travel and preserves the ellipse area.
+    let cap_depth = rib.nib.map_or(1.0, |nib| nib.area_scale / radius);
     let start_len = out.len();
-    let mut prev = None;
-    for i in 0..=segments {
-        let frac = i as f32 / segments as f32;
-        let local_ang = frac * PI;
-        let theta = base_angle + sign * local_ang;
-        // Local radial UV: (0, +1) at +axis seam, (1, 0) at apex, (0, -1) at -axis seam.
-        let v = make_vertex(
-            (sample.x + theta.cos() * outer_r, sample.y + theta.sin() * outer_r),
-            (local_ang.sin(), local_ang.cos()),
-            color,
-            rib.alpha,
-            rib.half_width,
-            rib.grain,
-        );
-        if let Some(p) = prev {
-            push_tri(out, bounds, center, p, v);
-        }
-        prev = Some(v);
+    // A fan from the rim keeps one unbroken edge against the ribbon. A
+    // center vertex on this seam can leave a single uncovered pixel after
+    // the GPU snaps the three vertices to its subpixel grid.
+    let rim = |i: usize| {
+        let (u, v) = if i == segments {
+            (0.0, -1.0)
+        } else {
+            (i as f32 / segments as f32 * PI).sin_cos()
+        };
+        let depth = u * cap_depth;
+        make_vertex(
+            (
+                sample.x + (ax * v + dir.0 * depth) * outer_r,
+                sample.y + (ay * v + dir.1 * depth) * outer_r,
+            ),
+            (u, v), color, rib.alpha, rib.half_width, rib.grain,
+        )
+    };
+    let first = rim(0);
+    let mut prev = rim(1);
+    for i in 2..=segments {
+        let next = rim(i);
+        push_tri(out, bounds, first, prev, next);
+        prev = next;
     }
     out.len() - start_len
 }
@@ -533,7 +601,7 @@ fn classify_round_joint(samples: &[SplineSample], ribs: &[RibProfile], idx: usiz
     let (d_in, len_in) = segment_dir_len(samples[idx - 1], samples[idx]);
     let (d_out, len_out) = segment_dir_len(samples[idx], samples[idx + 1]);
     let dot = (d_in.0 * d_out.0 + d_in.1 * d_out.1).clamp(-1.0, 1.0);
-    let outer = ribs[idx].half_width + AA_FEATHER_PT;
+    let outer = (ribs[idx].half_width + AA_FEATHER_PT) * if ribs[idx].nib.is_some() { 1.25 } else { 1.0 };
     let min_len = len_in.min(len_out);
 
     let must_split = if dot < 0.92 {
@@ -604,8 +672,10 @@ fn emit_round_join(
         let frac = s as f32 / segments as f32;
         let local_ang = frac * theta;
         let ang = start_angle + sweep * frac;
+        let (ny, nx) = ang.sin_cos();
+        let (x, y, _) = rib.nib.map_or((nx, ny, 1.0), |nib| nib.support(nx, ny));
         let v = make_vertex(
-            (sample.x + ang.cos() * outer_r, sample.y + ang.sin() * outer_r),
+            (sample.x + x * outer_r, sample.y + y * outer_r),
             (local_ang.sin(), local_ang.cos()),
             color,
             rib.alpha,
@@ -675,6 +745,39 @@ fn emit_stroke_segment(
     }
 }
 
+// Renderers can skip frames or alternate between two GPU buffers. Keep
+// enough recent edits for both and fall back to a full copy for older ones.
+#[derive(Debug, Clone, Default)]
+struct MeshHistory {
+    changes: [(u64, usize); 16],
+    latest: usize,
+}
+
+impl MeshHistory {
+    fn record(&mut self, unchanged: usize) {
+        // Tokens must not alias across strokes, pages or different bridges.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.latest = (self.latest + 1) % self.changes.len();
+        self.changes[self.latest] = (NEXT.fetch_add(1, Ordering::Relaxed), unchanged);
+    }
+
+    fn since(&self, token: u64, count: usize) -> (u64, usize) {
+        let current = self.changes[self.latest].0;
+        let mut prefix = count;
+        if token != 0 {
+            for age in 0..self.changes.len() {
+                let idx = (self.latest + self.changes.len() - age) % self.changes.len();
+                let (revision, unchanged) = self.changes[idx];
+                if revision == token {
+                    return (current, prefix);
+                }
+                prefix = prefix.min(unchanged);
+            }
+        }
+        (current, 0)
+    }
+}
+
 /// Persistent incremental tessellator for an active in-progress stroke.
 ///
 /// Maintains deduplicated control points, spline samples, rib profiles, and flat GPU vertices
@@ -682,6 +785,7 @@ fn emit_stroke_segment(
 /// producing bit-for-bit identical output to `tessellate_stroke`.
 #[derive(Debug, Clone)]
 pub(crate) struct IncrementalTessellator {
+    history: MeshHistory,
     style: StrokeStyle,
     clean: Vec<StrokePoint>,
     clean_raw_indices: Vec<usize>,
@@ -700,6 +804,7 @@ pub(crate) struct IncrementalTessellator {
 impl IncrementalTessellator {
     pub fn new(style: StrokeStyle, first_point: StrokePoint) -> Self {
         let mut tess = Self {
+            history: MeshHistory::default(),
             style,
             clean: Vec::with_capacity(64),
             clean_raw_indices: Vec::with_capacity(64),
@@ -717,6 +822,10 @@ impl IncrementalTessellator {
     #[inline]
     pub fn vertices(&self) -> &[NotatorInkVertex] {
         &self.vertices
+    }
+
+    pub fn unchanged_prefix(&self, revision: u64) -> (u64, usize) {
+        self.history.since(revision, self.vertices.len())
     }
 
     #[inline]
@@ -829,6 +938,7 @@ impl IncrementalTessellator {
     /// Re-tessellates segments `rebuild_seg .. clean.len()-1` in place (`O(tail)`).
     fn rebuild_from_segment(&mut self, rebuild_seg: usize, is_finished: bool) -> NotatorRect {
         if self.clean.is_empty() {
+            self.history.record(0);
             self.seg_sample_start.clear();
             self.sample_vert_start.clear();
             self.samples.clear();
@@ -839,6 +949,7 @@ impl IncrementalTessellator {
         }
 
         if self.clean.len() == 1 {
+            self.history.record(0);
             self.seg_sample_start.clear();
             self.sample_vert_start.clear();
             self.samples.clear();
@@ -862,6 +973,7 @@ impl IncrementalTessellator {
             && self.seg_sample_start[rebuild_seg] - 2 < self.sample_vert_start.len();
 
         if !can_incremental {
+            self.history.record(0);
             // Full rebuild reusing existing Vec capacities.
             self.seg_sample_start.clear();
             self.sample_vert_start.clear();
@@ -966,6 +1078,7 @@ impl IncrementalTessellator {
         self.samples.truncate(sample_trunc);
         self.ribs.truncate(anchor);
         let trunc_seg = anchor - 1;
+        self.history.record(self.sample_vert_start[trunc_seg]);
         self.vertices.truncate(self.sample_vert_start[trunc_seg]);
         self.sample_vert_start.truncate(trunc_seg);
 
@@ -1054,7 +1167,7 @@ impl IncrementalTessellator {
             let total_len = self.samples.last().unwrap().arc_len;
             let mut taper_start = self.samples.len();
             while taper_start > 0
-                && (total_len - self.samples[taper_start - 1].arc_len) < taper_window
+                && (total_len - self.samples[taper_start - 1].arc_len) * dynamics_scale(self.style) < taper_window
             {
                 taper_start -= 1;
             }
@@ -1455,7 +1568,7 @@ pub(crate) fn pdf_stroke(points: &[StrokePoint], style: StrokeStyle) -> (Vec<(f3
             prev_base_hw = Some(rib.base_half_width);
             prev_arc = s.arc_len;
             alpha += rib.alpha;
-            let mut width = rib.half_width * 2.0;
+            let mut width = rib.half_width * 2.0 * rib.cross_axis().2;
             if style.tool == NotatorToolKind::Pencil {
                 let shade = graphite_shade(s.altitude, style.tilt_sensitivity);
                 let cross = s.azimuth_x * s.tangent_y - s.azimuth_y * s.tangent_x;
@@ -1472,7 +1585,7 @@ pub(crate) fn pdf_stroke(points: &[StrokePoint], style: StrokeStyle) -> (Vec<(f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::NotatorInputSample;
+    use crate::types::{NotatorBrushConfig, NotatorInputSample};
 
     fn sample_line(force: f32, altitude: f32, roll: f32) -> Vec<StrokePoint> {
         (0..15)
@@ -1543,9 +1656,63 @@ mod tests {
     }
 
     #[test]
+    fn rolled_fountain_nib_keeps_one_ellipse_across_stem_cap_and_dot() {
+        let style = StrokeStyle::from(NotatorBrushConfig {
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 6.0,
+            tilt_sensitivity: 0.75,
+            ..Default::default()
+        });
+        let (major, minor) = fountain_axes(style.tilt_sensitivity);
+        for angle in [0.0, 0.7, FRAC_PI_2, PI] {
+            let pts = sample_line(0.5, FRAC_PI_2, angle - 0.733);
+            let sample = make_initial_sample(&pts[..1]);
+            let rib = evaluate_rib(sample, style, 0.0, false, None, 0.0);
+            let (sin, cos) = angle.sin_cos();
+            let projected = ((sin * major).powi(2) + (cos * minor).powi(2)).sqrt();
+            assert!((rib.cross_axis().2 - projected).abs() < 1e-5);
+            let dot = tessellate_stroke(&pts[..1], style, true);
+            let mut cap = Vec::new();
+            let mut bounds = NotatorRect::EMPTY;
+            emit_semicircle_cap(&mut cap, &mut bounds, sample, rib, style.color, (1.0, 0.0));
+            for vertex in dot.vertices.iter().chain(&cap) {
+                if vertex.u == 0.0 && vertex.v == 0.0 { continue; }
+                let (x, y) = (vertex.x - sample.x, vertex.y - sample.y);
+                let u = (x * cos + y * sin) / major;
+                let v = (y * cos - x * sin) / minor;
+                assert!((u.hypot(v) - (3.0 + AA_FEATHER_PT)).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn pen_dynamics_follow_glass_speed_and_distance_only_on_new_ink() {
+        for tool in [NotatorToolKind::FountainPen, NotatorToolKind::Ballpoint, NotatorToolKind::BrushPen] {
+            let style = StrokeStyle::from(NotatorBrushConfig { tool, width_pt: 4.0, ..Default::default() });
+            let mut sample = make_initial_sample(&sample_line(0.55, FRAC_PI_2, 0.15));
+            sample.speed_pt_per_sec = 720.0;
+            sample.arc_len = 0.9;
+            let width = |density: u8, pen_v2, scale| {
+                let scaled = SplineSample {
+                    speed_pt_per_sec: sample.speed_pt_per_sec / scale,
+                    arc_len: sample.arc_len / scale,
+                    ..sample
+                };
+                let style = StrokeStyle { density, pen_v2, ..style };
+                evaluate_rib(scaled, style, 1.2 / scale, true, Some(1.1), 0.7 / scale).half_width
+            };
+            assert!(style.pen_v2);
+            assert_eq!(width(0, true, 1.0), width(12, true, 4.0));
+            assert_eq!(width(0, false, 1.0), width(12, false, 1.0));
+            assert_ne!(width(0, false, 1.0), width(12, false, 4.0));
+        }
+    }
+
+    #[test]
     fn marker_turns_keep_full_width_and_flat_ends_at_32_percent() {
         let style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::Highlighter,
             width_pt: 16.0,
             color: [0.95, 0.82, 0.36, 0.32],
@@ -1589,6 +1756,7 @@ mod tests {
         for tool in tools {
             let style = StrokeStyle {
                 density: 0,
+                pen_v2: false,
                 tool,
                 width_pt: if tool == NotatorToolKind::Highlighter {
                     16.0
@@ -1626,6 +1794,7 @@ mod tests {
         // Fountain pen pressure variance: heavy pressure wider than light pressure.
         let fp_style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::FountainPen,
             width_pt: 3.0,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1639,6 +1808,7 @@ mod tests {
         // Pencil tilt widens shading swath.
         let pencil_style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::Pencil,
             width_pt: 2.5,
             color: [0.2, 0.2, 0.2, 1.0],
@@ -1719,6 +1889,7 @@ mod tests {
         for tool in tools {
             let style = StrokeStyle {
                 density: 0,
+                pen_v2: matches!(tool, NotatorToolKind::FountainPen | NotatorToolKind::Ballpoint),
                 tool,
                 width_pt: if tool == NotatorToolKind::Highlighter {
                     16.0
@@ -1781,15 +1952,21 @@ mod tests {
     }
 
     #[test]
-    fn predicted_tail_has_zero_overlap_no_start_cap_and_exact_join() {
-        let style = StrokeStyle {
-            density: 0,
-            tool: NotatorToolKind::FountainPen,
-            width_pt: 3.0,
-            color: [0.1, 0.1, 0.1, 1.0],
-            pressure_sensitivity: 0.85,
-            tilt_sensitivity: 0.6,
-        };
+    fn predicted_tail_continues_across_the_whole_cap_seam() {
+        for pen_v2 in [false, true] {
+            check_predicted_seam(StrokeStyle {
+                density: 0,
+                pen_v2,
+                tool: NotatorToolKind::FountainPen,
+                width_pt: 3.0,
+                color: [0.1, 0.1, 0.1, 1.0],
+                pressure_sensitivity: 0.85,
+                tilt_sensitivity: 0.6,
+            });
+        }
+    }
+
+    fn check_predicted_seam(style: StrokeStyle) {
         let pts = sample_line(0.7, 0.9, 0.0);
         let active_pts = &pts[..12];
         let pred_pts = &pts[12..];
@@ -1802,38 +1979,28 @@ mod tests {
         assert!(!pred.vertices.is_empty());
         assert_eq!(pred.vertices.len() % 3, 0);
 
-        // No triangle in the predicted tail should extend backward behind active's last point.
-        let join_x = anchor.last_sample.x;
-        let min_pred_x = pred
-            .vertices
-            .iter()
-            .map(|v| v.x)
-            .fold(f32::INFINITY, f32::min);
-        assert!(
-            min_pred_x >= join_x - 0.01,
-            "predicted tail overlapped backward behind join_x={join_x}: min_pred_x={min_pred_x}"
-        );
+        // The tilted seam is oblique, so its endpoints can straddle the tip.
+        let seam_x = pred.vertices[0].x.min(pred.vertices[1].x);
+        assert!(pred.vertices.iter().all(|v| v.x >= seam_x - 0.01));
 
         // First predicted quad's starting left/right vertices match active's last rib bit-for-bit.
-        let active_end_cap_verts = cap_segments_for_radius(anchor.last_rib.half_width) * 3;
+        let active_end_cap_verts = (cap_segments_for_radius(anchor.last_rib.half_width) - 1) * 3;
         let last_active_quad_start = inc.vertices().len() - active_end_cap_verts - 6;
         let active_last_ri1 = inc.vertices()[last_active_quad_start + 2];
         let active_last_l1 = inc.vertices()[last_active_quad_start + 5];
 
-        let pred_first_l0 = pred.vertices[0];
-        let pred_first_ri0 = pred.vertices[1];
-        assert!((pred_first_l0.x - active_last_l1.x).abs() < 1e-5);
-        assert!((pred_first_l0.y - active_last_l1.y).abs() < 1e-5);
-        assert!((pred_first_l0.edge_dist - active_last_l1.edge_dist).abs() < 1e-5);
-        assert!((pred_first_ri0.x - active_last_ri1.x).abs() < 1e-5);
-        assert!((pred_first_ri0.y - active_last_ri1.y).abs() < 1e-5);
-        assert!((pred_first_ri0.edge_dist - active_last_ri1.edge_dist).abs() < 1e-5);
+        let cap = &inc.vertices()[inc.vertices().len() - 3..];
+        assert_eq!(cap[0], active_last_l1);
+        assert_eq!(cap[2], active_last_ri1);
+        assert_eq!(pred.vertices[0], active_last_l1);
+        assert_eq!(pred.vertices[1], active_last_ri1);
     }
 
     #[test]
     fn sharp_hairpin_corners_emit_bounded_round_joins_with_incremental_parity() {
         let style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::Ballpoint,
             width_pt: 2.5,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -1911,6 +2078,7 @@ mod tests {
         for tool in tools {
             let style = StrokeStyle {
                 density: 0,
+                pen_v2: false,
                 tool,
                 width_pt: 4.0,
                 color: [0.1, 0.1, 0.1, 1.0],
@@ -2018,6 +2186,7 @@ mod tests {
     fn predicted_tail_into_reuses_scratch_and_matches_allocating_helper() {
         let style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::FountainPen,
             width_pt: 3.0,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -2069,6 +2238,7 @@ mod tests {
         //    so overlapping letter loops never double-blend into dark knots.
         let bp_style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::Ballpoint,
             width_pt: 2.27,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -2084,6 +2254,7 @@ mod tests {
         // 2. FountainPen is immune to noisy upright azimuth jitter, while responding cleanly to Pencil Pro roll.
         let fp_style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::FountainPen,
             width_pt: 2.4,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -2112,6 +2283,7 @@ mod tests {
     fn analytic_circular_sdf_uvs_and_spatial_width_smoothing_hold() {
         let style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::FountainPen,
             width_pt: 2.6,
             color: [0.1, 0.1, 0.1, 1.0],
@@ -2147,6 +2319,7 @@ mod tests {
     fn brush_pen_pressure_dynamics_and_incremental_parity_hold() {
         let style = StrokeStyle {
             density: 0,
+            pen_v2: false,
             tool: NotatorToolKind::BrushPen,
             width_pt: 2.6,
             color: [0.1, 0.1, 0.1, 1.0],
