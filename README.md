@@ -58,6 +58,12 @@ On Linux, Metal shaders compile at first launch via `MTLDevice.makeLibrary(sourc
 - **iPad Simulator**: Build and launch from macOS (or a linked Mac over Tailscale) because Linux does not ship an iPadOS simulator.
 - **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install, or upload to TestFlight via `xtool` without UDID registration.
 
+## Change paper in a note or PDF
+
+Tap the page counter to open **Pages & Paper**. Choose **This Page** or **All Pages**, then tap a paper color or template. Each choice saves immediately. Selecting **Grid** keeps each page’s current color. Selecting **Pure** and **Blank** restores the original PDF appearance.
+
+**Charcoal** inverts PDF content, including images. The original file stays unchanged. PDF exports include the selected paper and your handwriting.
+
 ## Measure canvas performance
 
 From an open note, choose **More Options → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.

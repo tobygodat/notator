@@ -780,6 +780,16 @@ impl NotatorEngine {
         self.storage.extend_right_margin(page_id, margin_pt)
     }
 
+    pub fn set_notebook_appearance(
+        &mut self,
+        notebook_id: &str,
+        surface: Option<NotatorPaperSurface>,
+        template: Option<NotatorPaperTemplate>,
+    ) -> Result<bool, String> {
+        self.flush_saves()?;
+        self.storage.set_notebook_appearance(notebook_id, surface, template)
+    }
+
     pub fn set_page_appearance(
         &mut self,
         page_id: &str,

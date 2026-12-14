@@ -43,27 +43,16 @@ public enum VectorPDFExporter {
                 context.beginPage(withBounds: pageRect, pageInfo: [:])
                 let cg = context.cgContext
 
-                // 1. Background: original vector PDF page OR procedural paper surface + template
-                let isPDFPage: Bool
-                if let assetId = page.pdfAssetId, let pdfIdx = page.pdfPageIndex {
-                    isPDFPage = true
-                    if page.rightMarginPoints > 0 {
-                        cg.setFillColor(UIColor.white.cgColor)
-                        cg.fill(pageRect)
-                    }
-                    PDFDocumentStore.shared.drawPDFPage(
-                        assetId: assetId,
-                        pageIndex: pdfIdx,
-                        in: cg,
-                        targetRect: CGRect(x: 0, y: 0, width: CGFloat(page.widthPt), height: pageRect.height)
-                    )
-                } else {
-                    isPDFPage = false
+                drawBackground(
+                    in: cg, rect: pageRect, sourceWidth: CGFloat(page.widthPt),
+                    assetId: page.pdfAssetId, pageIndex: page.pdfPageIndex,
+                    surface: page.paperSurface, template: page.template
+                ) {
                     drawPaper(in: cg, rect: pageRect, surface: page.paperSurface, template: page.template)
                 }
 
                 // 2. Highlighters first (behind ink)
-                let effectivePaperIsDark = isPDFPage ? false : page.paperSurface.isDark
+                let effectivePaperIsDark = page.paperSurface.isDark
                 cg.saveGState()
                 cg.setBlendMode(effectivePaperIsDark ? .screen : .multiply)
                 for stroke in page.strokes where stroke.isHighlighter {
@@ -79,6 +68,39 @@ public enum VectorPDFExporter {
         }
 
         return outURL
+    }
+
+    @MainActor
+    static func drawBackground(
+        in cg: CGContext, rect: CGRect, sourceWidth: CGFloat, assetId: String?, pageIndex: Int?,
+        surface: NotatorTokens.PaperSurface, template: NotatorTokens.PaperTemplate,
+        drawPaper: () -> Void
+    ) {
+        guard let assetId, let pageIndex else {
+            drawPaper()
+            return
+        }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.setFillColor(UIColor.white.cgColor)
+        cg.fill(rect)
+        PDFDocumentStore.shared.drawPDFPage(
+            assetId: assetId, pageIndex: pageIndex, in: cg,
+            targetRect: CGRect(origin: rect.origin, size: CGSize(width: sourceWidth, height: rect.height))
+        )
+        guard surface != .purePaper || template != .blank else { return }
+
+        // Match pdf_paper_frag, including opaque white scans. Blend the complete
+        // paper once so the rules don't get tinted a second time by the fill.
+        if surface.isDark {
+            cg.setBlendMode(.difference)
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(rect)
+        }
+        cg.setBlendMode(surface.isDark ? .screen : .multiply)
+        cg.beginTransparencyLayer(auxiliaryInfo: nil)
+        drawPaper()
+        cg.endTransparencyLayer()
     }
 
     /// Shared CoreGraphics vector paper renderer (PDF export & library card previews).
@@ -108,9 +130,9 @@ public enum VectorPDFExporter {
 
         case .dotted:
             cg.setFillColor(ruleCG)
-            var y: CGFloat = 32 + sp * 0.5
+            var y = (ceil(32 / sp - 0.5) + 0.5) * sp
             while y <= rect.height - 28 {
-                var x: CGFloat = 24 + sp * 0.5
+                var x = (ceil(24 / sp - 0.5) + 0.5) * sp
                 while x <= rect.width - 24 {
                     cg.fillEllipse(in: CGRect(x: x - 0.85, y: y - 0.85, width: 1.7, height: 1.7))
                     x += sp

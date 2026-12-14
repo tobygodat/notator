@@ -1048,8 +1048,8 @@ final class MetalInkRenderer {
         }
         func compositeMarker() {
             guard let markerRect else { return }
-            let dark = !activePage.hasPDFBackground && activePage.paperSurface.isDark
-            encoder.setRenderPipelineState(dark ? shaders.premulBlitPipeline : shaders.pdfHighlighterBlitPipeline)
+            let dark = activePage.paperSurface.isDark
+            encoder.setRenderPipelineState(dark ? shaders.screenHighlighterPipeline : shaders.pdfHighlighterBlitPipeline)
             encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
             blitQuad(texture: highlighterAccumTexture, docRect: markerRect.offsetBy(
                 dx: activePageOrigin.x, dy: activePageOrigin.y
@@ -1069,7 +1069,20 @@ final class MetalInkRenderer {
 
             if entry.layers != .flattenedPaper {
                 // 1a. PDF background (Tier 1 mipmapped base page or instant white placeholder + Tier 2 Retina detail)
-                encoder.setRenderPipelineState(shaders.tileBlitPipeline)
+                let page = entry.layout.page
+                let styledPDF = entry.layers == .pdf && !page.isOriginalPDF
+                encoder.setRenderPipelineState(styledPDF ? shaders.pdfPaperPipeline : shaders.tileBlitPipeline)
+                func blitPDF(texture: MTLTexture, docRect: CGRect) {
+                    if styledPDF {
+                        // Sample the same page-space pattern across base, detail and extra margin.
+                        var paper = PaperUniforms(
+                            page: page, rect: docRect.offsetBy(dx: -docFrame.minX, dy: -docFrame.minY),
+                            pixelsPerPoint: Float(state.camera.zoom * scale)
+                        )
+                        encoder.setFragmentBytes(&paper, length: MemoryLayout<PaperUniforms>.stride, index: 1)
+                    }
+                    blitQuad(texture: texture, docRect: docRect)
+                }
                 if let base = entry.pdfBase {
                     metrics.drewPDFBase = true
                     encoder.setFragmentSamplerState(shaders.pdfTileSampler, index: 0)
@@ -1081,12 +1094,12 @@ final class MetalInkRenderer {
                             x: sourceFrame.maxX, y: docFrame.minY,
                             width: docFrame.maxX - sourceFrame.maxX, height: docFrame.height
                         )
-                        blitQuad(texture: whitePlaceholderTexture, docRect: margin)
+                        blitPDF(texture: whitePlaceholderTexture, docRect: margin)
                     }
-                    blitQuad(texture: base.texture, docRect: sourceFrame)
+                    blitPDF(texture: base.texture, docRect: sourceFrame)
                 } else if entry.layers == .pdf {
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
-                    blitQuad(texture: whitePlaceholderTexture, docRect: docFrame)
+                    blitPDF(texture: whitePlaceholderTexture, docRect: docFrame)
                 }
                 if let detail = entry.pdfDetail {
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
@@ -1096,12 +1109,13 @@ final class MetalInkRenderer {
                         width: detail.pageRect.width,
                         height: detail.pageRect.height
                     )
-                    blitQuad(texture: detail.texture, docRect: detailDocRect)
+                    blitPDF(texture: detail.texture, docRect: detailDocRect)
                 }
 
                 // Paper tiles include committed highlights. Transparent PDF highlights multiply over the PDF.
                 if entry.underlayCount > 0 {
-                    encoder.setRenderPipelineState(entry.layers == .layeredPaper ? shaders.tileBlitPipeline : shaders.pdfHighlighterBlitPipeline)
+                    let marker = page.paperSurface.isDark ? shaders.screenHighlighterPipeline : shaders.pdfHighlighterBlitPipeline
+                    encoder.setRenderPipelineState(entry.layers == .layeredPaper ? shaders.tileBlitPipeline : marker)
                     encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
                     let hlEnd = entry.underlayStart + entry.underlayCount
                     for i in entry.underlayStart..<hlEnd {
@@ -1568,17 +1582,7 @@ final class MetalInkRenderer {
         encoder.label = "Notator.TileRaster.\(tile.key.tileX)_\(tile.key.tileY)"
 
         encoder.setRenderPipelineState(shaders.paperPipeline)
-        var paperU = PaperUniforms(
-            fillColor: page.paperSurface.fillRGBA,
-            ruleColor: page.paperSurface.ruleRGBA,
-            marginColor: page.paperSurface.marginRGBA,
-            tileOriginPage: SIMD2<Float>(Float(tile.pageRect.minX), Float(tile.pageRect.minY)),
-            tileSizePage: SIMD2<Float>(Float(tile.pageRect.width), Float(tile.pageRect.height)),
-            pageSize: SIMD2<Float>(page.canvasWidthPoints, page.heightPoints),
-            spacing: page.template.spacingPoints,
-            templateKind: UInt32(page.template.rawValue),
-            pixelsPerPoint: pixelsPerPoint
-        )
+        var paperU = PaperUniforms(page: page, rect: tile.pageRect, pixelsPerPoint: pixelsPerPoint)
         encoder.setFragmentBytes(&paperU, length: MemoryLayout<PaperUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
@@ -1586,7 +1590,7 @@ final class MetalInkRenderer {
         // optical multiply on light paper keeps ink/rules crisp and matches live preview identically.
         if hasHighlighters {
             encoder.setRenderPipelineState(
-                page.paperSurface.isDark ? shaders.premulBlitPipeline : shaders.pdfHighlighterBlitPipeline
+                page.paperSurface.isDark ? shaders.screenHighlighterPipeline : shaders.pdfHighlighterBlitPipeline
             )
             encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
             var blitU = TileBlitUniforms(
@@ -1643,7 +1647,7 @@ final class MetalInkRenderer {
             zoomScale: zoom,
             opacityScale: opacityScale,
             overrideColor: overrideColor,
-            paperIsDark: (!page.hasPDFBackground && page.paperSurface.isDark) ? 1 : 0
+            paperIsDark: page.paperSurface.isDark ? 1 : 0
         )
         encoder.setVertexBuffer(vb, offset: offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<InkPassUniforms>.stride, index: 1)
@@ -1855,7 +1859,7 @@ final class MetalInkRenderer {
         let hover = state.hoverState
         let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 2.2)
         let tiltFactor = max(0.24, sin(hover.altitude))
-        let effectiveSurface: NotatorTokens.PaperSurface = activePage.hasPDFBackground ? .purePaper : activePage.paperSurface
+        let effectiveSurface: NotatorTokens.PaperSurface = activePage.paperSurface
         let paperIsDark = effectiveSurface.isDark
 
         let rx: Float

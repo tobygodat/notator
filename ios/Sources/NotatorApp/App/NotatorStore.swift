@@ -805,7 +805,7 @@ public final class NotatorStore {
         let lastPage = nb.pages.last
         let resolvedSurface: NotatorTokens.PaperSurface
         let resolvedTemplate: NotatorTokens.PaperTemplate
-        if let lastPage, !lastPage.hasPDFBackground {
+        if let lastPage, !lastPage.isOriginalPDF {
             resolvedSurface = lastPage.paperSurface
             resolvedTemplate = lastPage.template
         } else {
@@ -850,18 +850,9 @@ public final class NotatorStore {
     ) {
         guard let nb = activeNotebook else { return }
         let fallbackPage = activePage ?? nb.pages.last
-        let defaultSurface: NotatorTokens.PaperSurface = if let fallbackPage, !fallbackPage.hasPDFBackground {
-            fallbackPage.paperSurface
-        } else {
-            .warmAlabaster
-        }
-        let defaultTemplate: NotatorTokens.PaperTemplate = if let fallbackPage, !fallbackPage.hasPDFBackground {
-            fallbackPage.template
-        } else {
-            .dotted
-        }
-        let resolvedSurface = surface ?? defaultSurface
-        let resolvedTemplate = template ?? defaultTemplate
+        let paper = fallbackPage?.isOriginalPDF == true ? nil : fallbackPage
+        let resolvedSurface = surface ?? paper?.paperSurface ?? .warmAlabaster
+        let resolvedTemplate = template ?? paper?.template ?? .dotted
         let resolvedWidth = widthPt ?? fallbackPage?.widthPoints ?? 612
         let resolvedHeight = heightPt ?? fallbackPage?.heightPoints ?? 792
         guard bridge.addPage(
@@ -888,21 +879,30 @@ public final class NotatorStore {
 
     public func updateActivePageAppearance(
         surface: NotatorTokens.PaperSurface? = nil,
-        template: NotatorTokens.PaperTemplate? = nil
+        template: NotatorTokens.PaperTemplate? = nil,
+        allPages: Bool = false
     ) {
-        guard var nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else { return }
-        let current = nb.pages[activePageIndex]
-        let newSurface = surface ?? current.paperSurface
-        let newTemplate = template ?? current.template
-        guard bridge.setPageAppearance(id: current.id, surface: newSurface, template: newTemplate) else { return }
+        guard var nb = activeNotebook, let current = activePage,
+              commitActivePageOpenIfNeeded(for: current.id) else { return }
+        let saved = allPages
+            ? bridge.setNotebookAppearance(id: nb.id, surface: surface, template: template)
+            : bridge.setPageAppearance(
+                id: current.id, surface: surface ?? current.paperSurface, template: template ?? current.template
+            )
+        guard saved else {
+            showWhisper("Couldn’t save paper changes. Try again.")
+            return
+        }
 
-        nb.pages[activePageIndex].paperSurface = newSurface
-        nb.pages[activePageIndex].template = newTemplate
+        for index in nb.pages.indices where allPages || index == activePageIndex {
+            if let surface { nb.pages[index].paperSurface = surface }
+            if let template { nb.pages[index].template = template }
+        }
         activeNotebook = nb
         syncBrush()
-        canvasView?.invalidateAllTiles(pageId: current.id)
+        if let page = activePage { canvasView?.updateDocument(pages: nb.pages, activePage: page) }
         writingStripView?.requestRedraw()
-        markThumbnailsDirty(pageId: current.id)
+        markThumbnailsDirty(pageId: allPages ? nil : current.id)
         reloadLibrary()
     }
 
@@ -1365,11 +1365,7 @@ public final class NotatorStore {
     }
 
     public func syncBrush() {
-        let surface: NotatorTokens.PaperSurface = if let page = activePage {
-            page.hasPDFBackground ? .purePaper : page.paperSurface
-        } else {
-            .warmAlabaster
-        }
+        let surface = activePage?.paperSurface ?? .warmAlabaster
         bridge.setBrush(toolSettings.toCBrushConfig(for: surface))
     }
 
