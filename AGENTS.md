@@ -29,6 +29,7 @@ Ensure `~/.cargo/bin` is on `PATH` when running Cargo from non-login shells.
 
 ## Rules
 
+- Ship each TestFlight release to all existing internal and external groups using the README workflow. Only report it shipped once `node scripts/testflight.mjs verify VERSION BUILD` confirms approval and tester coverage.
 - Keep `AGENTS.md` under 80 lines. Move explanations, architecture details, and visual tokens to their owning files.
 - Never commit compiled static libraries (`ios/Vendor/*.a`), `.xcframework` bundles, `.ipa` files, or `.metallib` caches.
 - Linux has no offline `metal` compiler. Keep MSL shaders runtime-compiled via `MTLDevice.makeLibrary(source:options:)` and cached in an `MTLBinaryArchive`.

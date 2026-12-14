@@ -9,7 +9,7 @@ usage() {
 if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[1-9][0-9]{0,3}(\.[0-9]{1,2}){0,2}$ ]]; then
     usage
 fi
-internal_only="${TESTFLIGHT_INTERNAL_ONLY:-1}"
+internal_only="${TESTFLIGHT_INTERNAL_ONLY:-0}"
 if [[ $# -eq 2 ]]; then
     if [[ "$2" == "--external" ]]; then
         internal_only=0
@@ -39,6 +39,7 @@ cp "$root/ios/Vendor/libnotator_core.a" "$project/Vendor/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $1" "$project/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :UIDeviceFamily" "$project/Info.plist"
 bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$project/Info.plist")"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project/Info.plist")"
 
 (
     cd "$project"
@@ -68,3 +69,4 @@ fi
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" \
     -exportPath "$output/export"
 printf 'TestFlight IPA: %s\n' "$output/export/Notator.ipa"
+printf 'After upload and processing, distribute to every group with node scripts/testflight.mjs ship %s %s "What to test"\n' "$version" "$1"
