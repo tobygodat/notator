@@ -449,7 +449,7 @@ struct EditorCanvasScreen: View {
                 report: report,
                 onRerun: { usePDF in
                     store.latestBenchmarkReport = nil
-                    store.startBenchmark(iterations: 5, usePDF: usePDF)
+                    store.startBenchmark(iterations: 5, usePDF: usePDF, replayHandwriting: report.handwriting != nil)
                 },
                 onDismiss: {
                     store.latestBenchmarkReport = nil

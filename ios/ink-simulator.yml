@@ -1,0 +1,34 @@
+include:
+  - project.yml
+name: NotatorInkSimulator
+targets:
+  NotatorApp:
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tobygodat.notator.inksimulator
+        SUPPORTED_PLATFORMS: iphonesimulator
+  NotatorAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests/NotatorAppTests
+      - Tests/InkSimulator
+    dependencies:
+      - target: NotatorApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tobygodat.notator.inksimulator.tests
+        SUPPORTED_PLATFORMS: iphonesimulator
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CNotatorCore/include"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/NotatorApp.app/NotatorApp"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  InkSimulator:
+    build:
+      targets:
+        NotatorApp: all
+    test:
+      targets:
+        - NotatorAppTests

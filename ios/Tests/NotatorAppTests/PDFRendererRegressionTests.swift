@@ -1127,6 +1127,115 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertLessThan(tone(120..<230), stamped - 20)
     }
 
+    func testStopHandwritingReplayMidStrokeRestoresExistingInk() throws {
+        let fixture = try makeFixture(device: requireMetalDevice())
+        defer { fixture.cleanup() }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bridge = fixture.bridge
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        store.openNotebook(id: fixture.notebookId)
+        let original = try XCTUnwrap(store.activePage)
+        store.selectTool(.pencil)
+        store.toolSettings.reduceLatency = false
+        let settings = store.toolSettings
+        _ = bridge.strokeBegin(makeSample(x: 90, y: 92, t: 1))
+        _ = bridge.strokeAppend([makeSample(x: 98, y: 92, t: 1.01)])
+        _ = bridge.strokeEnd()
+        XCTAssertTrue(bridge.saveActivePage())
+        let view = MetalInkCanvasUIView(store: store, page: original)
+        store.attachCanvasView(view)
+        view.frame = CGRect(x: 0, y: 0, width: 834, height: 1194)
+        view.layoutIfNeeded()
+
+        store.startBenchmark(replayHandwriting: true)
+        let page = try XCTUnwrap(store.activePage)
+        view.updateDocument(pages: [page], activePage: page)
+        let tick = try XCTUnwrap(view.benchmarkFrameTick)
+        for i in 0..<90 {
+            let time = 100 + Double(i) / 120
+            _ = tick(time, time)
+        }
+        bridge.withActiveVertices { XCTAssertFalse($0.isEmpty) }
+        bridge.withPredictedVertices { XCTAssertTrue($0.isEmpty) }
+        store.cancelBenchmark()
+        bridge.withActiveVertices { XCTAssertTrue($0.isEmpty) }
+        XCTAssertNil(view.benchmarkFrameTick)
+        XCTAssertNil(bridge.getNotebookDetail(id: page.notebookId))
+        XCTAssertEqual(store.activePage?.id, original.id)
+        XCTAssertEqual(store.toolSettings, settings)
+        XCTAssertEqual(bridge.pageStrokeCount(), 1)
+        let saved = try XCTUnwrap(bridge.exportPageStrokes(pageId: original.id))
+        XCTAssertEqual(try XCTUnwrap(saved.strokes.first?.points.first?.x), 90, accuracy: 0.1)
+    }
+
+    func testHandwritingReplayThroughCanvasAtBothRefreshRates() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bridge = fixture.bridge
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        store.openNotebook(id: fixture.notebookId)
+        let original = try XCTUnwrap(store.activePage)
+        let view = MetalInkCanvasUIView(store: store, page: original)
+        store.attachCanvasView(view)
+        view.frame = CGRect(x: 0, y: 0, width: 834, height: 1194)
+        view.layoutIfNeeded()
+        let trace = HandwritingReplay()
+        for (tool, hz) in [(ToolKind.pen, 120), (.pencil, 60)] {
+            store.selectTool(tool)
+            let settings = store.toolSettings
+            store.startBenchmark(replayHandwriting: true)
+            let page = try XCTUnwrap(store.activePage)
+            let tick = try XCTUnwrap(view.benchmarkFrameTick)
+            XCTAssertNotEqual(page.id, original.id)
+            XCTAssertNil(page.pdfAssetId)
+            XCTAssertEqual(bridge.pageStrokeCount(), 0)
+            view.updateDocument(pages: [page], activePage: page)
+            for frame in 0..<(12 + trace.duration * hz / 240) {
+                let time = 100 + Double(frame) / Double(hz)
+                _ = tick(time, time)
+                if frame == hz { XCTAssertEqual(bridge.pageStrokeCount(), 0) }
+            }
+            XCTAssertEqual(Int(bridge.pageStrokeCount()), trace.strokes.count)
+            let data = try XCTUnwrap(bridge.exportPageStrokes(pageId: page.id))
+            XCTAssertEqual(data.strokes.count, trace.strokes.count)
+            let expectedTool = settings.toCBrushConfig(for: page.paperSurface).tool
+            XCTAssertTrue(data.strokes.allSatisfy { $0.tool == expectedTool.rawValue })
+            XCTAssertEqual(store.benchmarkProgressText, "Left hand")
+            let width = 970, height = 980
+            let target = makeOffscreenTexture(device: device, width: width, height: height)
+            let state = makeFrameState(page: page, camera: CanvasCamera(offset: CGPoint(x: -130, y: -260), zoom: 2),
+                                       viewSize: CGSize(width: width, height: height), bridge: bridge, toolSettings: settings)
+            _ = fixture.renderer.renderOffscreen(into: target, state: state)
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ))
+            target.getBytes(try XCTUnwrap(context.data), bytesPerRow: width * 4,
+                            from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            for row in [0, height/2] {
+                let indices = (row*width)..<((row+height/2)*width)
+                XCTAssertGreaterThan(indices.filter { pixels[4*$0+2] < 160 }.count, 500)
+            }
+            let proof = XCTAttachment(image: UIImage(cgImage: try XCTUnwrap(context.makeImage())))
+            proof.name = "Replay-\(tool.rawValue)"
+            proof.lifetime = .keepAlways
+            add(proof)
+            store.cancelBenchmark()
+            XCTAssertNil(bridge.getNotebookDetail(id: page.notebookId))
+            XCTAssertEqual(store.activePage?.id, original.id)
+            XCTAssertEqual(store.toolSettings, settings)
+            XCTAssertEqual(bridge.pageStrokeCount(), 0)
+        }
+    }
+
     func testPenUploadsOnlyChangedTailAndMatchesColdRenderer() throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
