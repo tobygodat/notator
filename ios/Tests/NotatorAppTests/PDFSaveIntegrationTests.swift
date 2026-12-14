@@ -26,7 +26,7 @@ final class PDFSaveIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testExportImmediatelyAfterEditingImportedPages() throws {
+    func testExportImmediatelyAfterEditingImportedPages() async throws {
         let id = UUID().uuidString
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -122,6 +122,20 @@ final class PDFSaveIntegrationTests: XCTestCase {
             if dark {
                 XCTAssertLessThan(ink, 220, "Overlapping segments must retain graphite opacity on charcoal")
             }
+
+            let request = PageThumbnailCache.Request(
+                pageID: sourcePage.id, size: pageBounds.size, scale: 1, revision: store.thumbnailRevision
+            )
+            defer { PageThumbnailCache.shared.invalidate(pageId: sourcePage.id) }
+            let preview = await PageThumbnailCache.shared.thumbnail(bridge: storeBridge, request: request)
+            bitmap.setFillColor(gray: 1, alpha: 1)
+            bitmap.fill(pageBounds)
+            bitmap.draw(try XCTUnwrap(preview?.cgImage), in: pageBounds)
+            let previewMark = pixels[120 * 240 + 20]
+            let previewInk = pixels[120 * 240 + 120]
+            XCTAssertTrue(dark ? previewMark > 230 : previewMark < 60, "PDF mark in preview")
+            XCTAssertTrue(dark ? previewInk > 160 : previewInk < 160, "Ink in preview")
+            XCTAssertTrue(dark ? pixels[80 * 240 + 120] < 60 : pixels[80 * 240 + 120] > 220)
         }
     }
 }
