@@ -77,6 +77,8 @@ def run():
     for test in json.loads((output / "attachments/manifest.json").read_text()):
         for attachment in test["attachments"]:
             name = attachment["suggestedHumanReadableName"].split("_")[0]
+            if name == "TipTracking":
+                shutil.copyfile(output / "attachments" / attachment["exportedFileName"], output / "tracking.json")
             if name.startswith("Replay-"):
                 ext = ".json" if name.endswith("-report") else ".png"
                 shutil.copyfile(output / "attachments" / attachment["exportedFileName"], output / (name + ext))
@@ -85,7 +87,10 @@ def run():
         if not (output / f"Replay-{tool}.png").is_file():
             raise SystemExit(f"Missing {tool} render")
         print(f"{tool}: {report['handwriting']['samples']} points, {report['validationFailures']} validation failures")
+    tracking = json.loads((output / "tracking.json").read_text())
+    print(f"Tip gap p95 (screen points): Pen {tracking['pen']:.4f}, Pencil {tracking['pencil']:.4f}")
     print(f"Passed. Reports and Metal renders in {output}")
+    print(f"Combined p95: {tracking['pen'] + tracking['pencil']:.6f}")
 
 
 if __name__ == "__main__":
