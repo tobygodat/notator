@@ -282,7 +282,7 @@ impl StrokeFilter {
     }
 
     pub(crate) fn enable_pen_response(&mut self) {
-        self.pos_filter.pen_follow = 0.86 * (1.0 - self.smoothing);
+        self.pos_filter.pen_follow = 0.80 * (1.0 - self.smoothing * self.smoothing);
     }
 
     /// Filters a UIKit ephemeral predicted sample on a transient clone of the active filter.
