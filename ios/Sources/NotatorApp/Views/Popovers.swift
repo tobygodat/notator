@@ -657,7 +657,7 @@ struct ToolSettingsPopover: View {
             title: \.displayName
         )
 
-        if store.toolSettings.eraserMode == .precision {
+        if store.toolSettings.eraserMode != .stroke {
             let sizes = store.toolSettings.quickSizePresetsMM
             HStack(spacing: 8) {
                 ForEach(sizes.prefix(3).indices, id: \.self) { slot in

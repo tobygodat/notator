@@ -58,6 +58,10 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
    - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. Highlighters render in a dedicated behind-ink pass with max-alpha or multiply blending so overlapping strokes do not darken.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
 
+### Layer Eraser
+
+The Rust core tests the eraser path against the original stroke centerlines, including any already cut during this gesture. Each interval along the path targets the topmost stroke in page order, with pen and pencil above highlighter. Fragments keep their original position in that order until lift. This lets a single swipe erase separate marks without cutting through exposed ink on a return pass. Layer uses the same splitting, cancellation, save and undo paths as Precision.
+
 ### Storage and memory budget
 
 - SQLite stores ink in `pages.strokes_blob`. The additive `right_margin_pt` column widens the sheet and exported page while keeping the source PDF at its original scale.

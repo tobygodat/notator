@@ -130,15 +130,19 @@ public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
 }
 
 public enum EraserMode: UInt8, CaseIterable, Identifiable, Codable, Sendable {
-    case stroke = 0
+    case standard = 3
     case precision = 1
+    case stroke = 0
+    case layer = 2
 
     public var id: UInt8 { rawValue }
 
     public var displayName: String {
         switch self {
-        case .stroke: "Stroke"
+        case .standard: "Standard"
         case .precision: "Precision"
+        case .stroke: "Stroke"
+        case .layer: "Layer"
         }
     }
 }
@@ -271,7 +275,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     public var highlighterOpacity: Float = 0.32 // 0.15 ... 0.60
 
     // Eraser settings
-    public var eraserMode: EraserMode = .stroke
+    public var eraserMode: EraserMode = .standard
     public var eraserAutoDeselect: Bool = false
     public var eraserHighlighterOnly: Bool = false
 
@@ -305,7 +309,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     private static let defaultEraserSizes: [Float] = [2.0, 4.5, 9.0]
     private static let defaultPrecisionSizes: [Float] = [0.2, 1.0, 4.5]
     public var eraserSizePresetsMm: [Float] = Self.defaultEraserSizes
+    private var standardEraserSizesMm: [Float]?
     private var precisionEraserSizesMm: [Float]?
+    private var layerEraserSizesMm: [Float]?
 
     // Old preferences shared custom widths. Keep those until the first independent edit.
     private var precisionSizes: [Float] {
@@ -318,7 +324,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
     public var pencilQuickSizeSlot: Int = 1
     public var highlighterQuickSizeSlot: Int = 1
     public var eraserQuickSizeSlot: Int = 1
+    private var standardEraserQuickSizeSlot: Int?
     private var precisionEraserQuickSizeSlot: Int?
+    private var layerEraserQuickSizeSlot: Int?
 
     public init() {}
 
@@ -381,7 +389,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penSizePresetsMm
             case .pencil: pencilSizePresetsMm
             case .highlighter: highlighterSizePresetsMm
+            case .eraser where eraserMode == .standard: standardEraserSizesMm ?? Self.defaultEraserSizes
             case .eraser where eraserMode == .precision: precisionSizes
+            case .eraser where eraserMode == .layer: layerEraserSizesMm ?? Self.defaultEraserSizes
             case .eraser: eraserSizePresetsMm
             }
         }
@@ -390,7 +400,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penSizePresetsMm = newValue
             case .pencil: pencilSizePresetsMm = newValue
             case .highlighter: highlighterSizePresetsMm = newValue
+            case .eraser where eraserMode == .standard: standardEraserSizesMm = newValue
             case .eraser where eraserMode == .precision: precisionEraserSizesMm = newValue
+            case .eraser where eraserMode == .layer: layerEraserSizesMm = newValue
             case .eraser:
                 if precisionEraserSizesMm == nil { precisionEraserSizesMm = precisionSizes }
                 eraserSizePresetsMm = newValue
@@ -405,7 +417,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penQuickSizeSlot
             case .pencil: pencilQuickSizeSlot
             case .highlighter: highlighterQuickSizeSlot
+            case .eraser where eraserMode == .standard: standardEraserQuickSizeSlot ?? 1
             case .eraser where eraserMode == .precision: precisionEraserQuickSizeSlot ?? eraserQuickSizeSlot
+            case .eraser where eraserMode == .layer: layerEraserQuickSizeSlot ?? 1
             case .eraser: eraserQuickSizeSlot
             }
         }
@@ -415,7 +429,9 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             case .pen, .lasso: penQuickSizeSlot = clamped
             case .pencil: pencilQuickSizeSlot = clamped
             case .highlighter: highlighterQuickSizeSlot = clamped
+            case .eraser where eraserMode == .standard: standardEraserQuickSizeSlot = clamped
             case .eraser where eraserMode == .precision: precisionEraserQuickSizeSlot = clamped
+            case .eraser where eraserMode == .layer: layerEraserQuickSizeSlot = clamped
             case .eraser:
                 if precisionEraserQuickSizeSlot == nil { precisionEraserQuickSizeSlot = eraserQuickSizeSlot }
                 eraserQuickSizeSlot = clamped
@@ -455,7 +471,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
 
     // Mirrors the sweep in NotatorEngine::apply_eraser_at. Rust adds each stroke's half-width.
     var eraserRadiusPoints: Float {
-        max(activeStrokeWidthPoints * 0.5, eraserMode == .precision ? 0.1 : 4)
+        max(activeStrokeWidthPoints * 0.5, eraserMode == .stroke ? 4 : 0.1)
     }
 
     public mutating func applyPenPreset(at index: Int) {
@@ -558,7 +574,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         case .highlighter:
             NOTATOR_TOOL_HIGHLIGHTER
         case .eraser:
-            eraserMode == .stroke ? NOTATOR_TOOL_ERASER_STROKE : NOTATOR_TOOL_ERASER_PRECISION
+            eraserMode.coreTool
         case .lasso:
             NOTATOR_TOOL_LASSO
         }

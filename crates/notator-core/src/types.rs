@@ -12,6 +12,7 @@ pub enum NotatorToolKind {
     EraserPrecision = 6,
     Lasso = 7,
     BrushPen = 8,
+    EraserLayer = 9,
 }
 
 impl NotatorToolKind {
@@ -26,6 +27,7 @@ impl NotatorToolKind {
             6 => Some(Self::EraserPrecision),
             7 => Some(Self::Lasso),
             8 => Some(Self::BrushPen),
+            9 => Some(Self::EraserLayer),
             _ => None,
         }
     }

@@ -226,6 +226,7 @@ fn evaluate_rib(
         }
         NotatorToolKind::EraserStroke
         | NotatorToolKind::EraserPrecision
+        | NotatorToolKind::EraserLayer
         | NotatorToolKind::Lasso => (base_r, style.color[3], 0.0, nx, ny),
     };
 

@@ -167,6 +167,7 @@ Single horizontal row (vertical when snapped to Left or Right):
 - Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. Switching between any two open popovers smoothly glides and morphs the single persistent card shell with zero close-then-reopen wait.
 - Touching the canvas with Apple Pencil dismisses any open popover directly on `touchesBegan` without swallowing ink input (no blocking SwiftUI dismiss backdrop).
   - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Custom `NotatorSegmentedControl` and `NotatorFluidSlider` controls with live numeric readouts.
+  - **Eraser modes** — Standard is the default at 4.5 mm. It rubs a tip-sized gap through all touched ink with 2, 4.5 and 9 mm presets. Precision makes the same cut with finer 0.2, 1 and 4.5 mm presets. Stroke removes entire strokes. Layer Eraser cuts only the top stroke under the tip and protects the ink revealed until lift. Highlighter Only limits the choice to highlights. Each mode remembers its own three sizes and selection.
   - **Color dot popover (`320pt`)**: 4x2 adaptive ink swatch grid (`34pt` swatches / `48×48pt` hit targets) and full-width `Custom Ink` `ColorPicker` row.
   - **Size dot popover (`324pt`)**: Continuous `0.2mm` to `6.0mm` `NotatorFluidSlider` with a `72pt` live rendered curve preview.
 
