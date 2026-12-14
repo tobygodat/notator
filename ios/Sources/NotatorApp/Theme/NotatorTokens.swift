@@ -21,6 +21,7 @@ public enum NotatorTokens {
     public static let inkPrimary = adaptiveColor(light: 0x141413, dark: 0xF5F4EE)
     public static let inkSecondary = adaptiveColor(light: 0x5E5D59, dark: 0xA8A69E)
     public static let inkMuted = adaptiveColor(light: 0x87867F, dark: 0x73716A)
+    static let toolSelectionEdge = adaptiveColor(light: 0x706C62, dark: 0x58554E)
 
     public static let accentPrimary = Color(hex: 0xD97757)
     public static let accentPressed = adaptiveColor(light: 0xC15F3C, dark: 0xE2886A)

@@ -30,10 +30,11 @@ Light (Warm Parchment) and Dark (Warm Charcoal) appearances are both first-class
 | `ink.primary` | `#141413` | `#F5F4EE` | Titles, primary labels, active icons |
 | `ink.secondary` | `#5E5D59` | `#A8A69E` | Metadata, page counts, inactive tool icons |
 | `ink.muted` | `#87867F` | `#73716A` | Placeholders, disabled controls (0.35 alpha on buttons) |
-| `accent.primary` | `#D97757` | `#D97757` | Primary `+` New Note button, active selection ring, sliders |
+| `accent.primary` | `#D97757` | `#D97757` | Primary `+` New Note button, sliders |
 | `accent.pressed` | `#C15F3C` | `#E2886A` | Pointer-down pressed state |
 | `accent.text` | `#B85A3A` | `#E48B6D` | Small interactive text and links (4.5:1 AA contrast or higher) |
-| `accent.subtle` | `#F6E7DF` | `#3B2922` | Active tool capsule fill, selected sidebar row |
+| `accent.subtle` | `#F6E7DF` | `#3B2922` | Selected sidebar row |
+| `toolSelectionEdge` | `#706C62` | `#58554E` | Neutral edge around the white tool selection ring |
 | `semantic.destructive` | `#C2413B` | `#E56B64` | Delete actions, destructive confirmation |
 | `semantic.success` | `#5B7344` | `#8FA874` | Saved or export confirmation |
 | `scrim.modal` | `rgba(20, 20, 19, 0.22)` | `rgba(0, 0, 0, 0.48)` | Portrait sidebar drawer backdrop only |
@@ -146,7 +147,7 @@ Height `48pt` (`24pt` corner radius), split into Left and Right high-opacity Cla
 - **Left capsule**: Sidebar toggle (`sidebar.left`) and active note title (tap to rename inline without a modal alert; max width `340pt`, compact `168pt`).
 - **Right capsule**: `Undo`, `Redo`, hairline divider, page counter (`3 / 12`, `minWidth: 64pt`, tabular `15pt`), hairline divider, and overflow button (`•••`).
   - Tapping `3 / 12` opens the anchored `360pt` Page popover (`20pt` padding, `20pt` radius): `68×88pt` horizontal page thumbnail strip with `+` Add Page, `76×44pt` 4-swatch Paper Finish selector, and `44pt`-tall 3-column Template chips.
-  - Tapping `•••` opens the custom anchored `320pt` Overflow popover card (`48pt` rows, `15pt` labels, `.topTrailing` origin): Export PDF, Fit Width (with live zoom readout), inline Writing & Pencil switches that keep the menu open, Focus Mode, Page Info (morphs in-place with back chevron), Run 120Hz Benchmark, and two-tap inline Clear Page confirmation.
+  - Tapping `•••` opens the custom anchored `320pt` Overflow popover card (`48pt` rows, `15pt` labels, `.topTrailing` origin): Export PDF, Fit Width (with live zoom readout), inline Writing & Pencil switches that keep the menu open, Enter Focus Mode, Page Info (morphs in-place with back chevron), Run 120Hz Benchmark, and two-tap inline Clear Page confirmation.
 - **Narrow adaptation (Portrait, Split View, Slide Over)**: Keep the Left capsule title at least `150pt` wide. Collapse Redo into a long-press on Undo and surface Pages & Redo inside the custom Overflow card when horizontal space is tight.
 
 ### Floating pen dock
@@ -155,21 +156,22 @@ Height `58pt`, corner radius `29pt`, anchored bottom-center by default. Uses `An
 
 Single horizontal row (vertical when snapped to Left or Right):
 
-1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside a sliding `42×42 pt` `accent.subtle` capsule with an `accent.primary` icon tint.
+1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside a sliding `42×42 pt` white ring with a neutral edge for contrast in both appearances.
 2. **Hairline divider**: `1px` vertical hairline, `22pt` tall (`border.subtle`).
-3. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `32pt` `accent.primary` active ring.
-4. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` `accent.subtle` active circle (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
+3. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `34pt` white selection ring.
+4. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` white selection ring (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
 
 **Tap-active-for-popover & instant morph-switch pattern**:
 
 - Tapping an inactive tool, color dot, or size dot selects it on pointer-down (`scale(0.96)` in `110ms`) with zero delay.
 - Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. Switching between any two open popovers smoothly glides and morphs the single persistent card shell with zero close-then-reopen wait.
 - Touching the canvas with Apple Pencil dismisses any open popover directly on `touchesBegan` without swallowing ink input (no blocking SwiftUI dismiss backdrop).
-  - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Custom `NotatorSegmentedControl` and `NotatorFluidSlider` controls with live numeric readouts.
+  - **Pen popover (`332pt`)** pairs each tip and preset with a stroke sample on the current paper color. Advanced expands to show stabilization, pressure, tip sharpness, and Clean Ink.
+  - **Pencil / Highlighter / Eraser popover (`332pt`)** contains tool-specific switches, sliders with numeric readouts, or the eraser mode selector.
   - **Color dot popover (`320pt`)**: 4x2 adaptive ink swatch grid (`34pt` swatches / `48×48pt` hit targets) and full-width `Custom Ink` `ColorPicker` row.
   - **Size dot popover (`324pt`)**: Continuous `0.2mm` to `6.0mm` `NotatorFluidSlider` with a `72pt` live rendered curve preview.
 
-**Distraction-free auto-fade**: When the nib writes within `24pt` of floating chrome or during strokes lasting longer than `1.2s`, pills fade to `0.22` opacity (or hide completely in Focus Mode) and stop intercepting touch input. A single finger tap on empty canvas or tapping any screen edge restores chrome.
+**Distraction-free auto-fade** reduces pill opacity to `0.22` during a stroke near the chrome or a stroke lasting more than `1.2s`. Pills stop intercepting input while faded and reappear on lift. Focus Mode hides the toolbars until the user taps **Exit Focus Mode** or taps the canvas with finger drawing off.
 
 ### Apple Pencil and Pencil Pro gestures
 

@@ -389,13 +389,25 @@ struct ToolSettingsPopover: View {
     let tool: ToolKind
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @ScaledMetric(relativeTo: .footnote) private var penTipMinimumWidth: CGFloat = 64
+    @State private var showsAdvancedPenSettings = false
 
     private var currentSurface: NotatorTokens.PaperSurface {
-        store.activePage?.paperSurface ?? .warmAlabaster
+        if store.activePage?.hasPDFBackground == true { return .purePaper }
+        return store.activePage?.paperSurface ?? .warmAlabaster
     }
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            settingsContent.fixedSize(horizontal: false, vertical: true)
+            ScrollView { settingsContent }
+        }
+        .onChange(of: store.toolSettings) { _, _ in
+            store.syncBrush()
+        }
+    }
+
+    private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(tool.displayName)
                 .font(NotatorTokens.Typography.popoverHeader)
@@ -415,16 +427,27 @@ struct ToolSettingsPopover: View {
             }
         }
         .padding(NotatorTokens.Layout.popoverPadding)
-        .onChange(of: store.toolSettings) { _, _ in
-            store.syncBrush()
-        }
     }
 
     @ViewBuilder
     private var penControls: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                ForEach(PenTip.allCases) { tip in
+                    penTipButton(tip)
+                        .frame(minWidth: penTipMinimumWidth)
+                }
+            }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                ForEach(PenTip.allCases) { tip in
+                    penTipButton(tip)
+                }
+            }
+        }
+
         if !store.toolSettings.penPresets.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Quick Presets")
+                Text("Presets")
                     .font(NotatorTokens.Typography.sectionLabel)
                     .foregroundStyle(NotatorTokens.inkSecondary)
 
@@ -434,18 +457,26 @@ struct ToolSettingsPopover: View {
                     }
                 }
             }
-
-            Divider().overlay(NotatorTokens.borderSubtle)
         }
-
-        NotatorSegmentedControl(
-            options: PenTip.allCases,
-            selection: $store.toolSettings.penTip,
-            title: \.displayName
-        )
 
         Divider().overlay(NotatorTokens.borderSubtle)
 
+        DisclosureGroup(isExpanded: $showsAdvancedPenSettings) {
+            VStack(alignment: .leading, spacing: 12) {
+                advancedPenControls
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("Advanced")
+                .font(NotatorTokens.Typography.menuRow)
+                .foregroundStyle(NotatorTokens.inkPrimary)
+                .frame(minHeight: NotatorTokens.Layout.minTouchTarget)
+        }
+        .tint(NotatorTokens.inkSecondary)
+    }
+
+    @ViewBuilder
+    private var advancedPenControls: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Stabilization")
@@ -494,11 +525,31 @@ struct ToolSettingsPopover: View {
             .frame(minHeight: 40)
     }
 
+    private func penTipButton(_ tip: PenTip) -> some View {
+        var settings = store.toolSettings
+        settings.penTip = tip
+        let isSelected = store.toolSettings.penTip == tip
+
+        return Button {
+            store.toolSettings.penTip = tip
+        } label: {
+            penChoiceLabel(tip.displayName, settings: settings, isSelected: isSelected)
+        }
+        .buttonStyle(NotatorPressButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func penPresetChip(preset: PenQuickPreset, index: Int) -> some View {
-        let isActive = store.toolSettings.activePenPresetIndex == index
-        let swatchIdx = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
-        let dotColor = preset.customInkRGBA8.map(Color.fromPackedRGBA8) ?? NotatorTokens.inkSwatches[swatchIdx].color(for: currentSurface)
-        let dotDiameter = min(max(CGFloat(preset.widthMm) * 6.5, 5.5), 11.5)
+        let current = store.toolSettings
+        var settings = current
+        settings.applyPenPreset(at: index)
+        let isSelected = current.activePenPresetIndex == index
+            && current.penTip == settings.penTip
+            && current.activeStrokeWidthMM == settings.activeStrokeWidthMM
+            && current.resolvedStrokeRGBA8(for: currentSurface) == settings.resolvedStrokeRGBA8(for: currentSurface)
+            && current.smoothing == settings.smoothing
+            && current.pressureDynamics == settings.pressureDynamics
+            && current.cleanInk == settings.cleanInk
 
         return Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
@@ -506,39 +557,7 @@ struct ToolSettingsPopover: View {
                 store.applyPenPreset(at: index)
             }
         } label: {
-            VStack(spacing: 4) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: dotDiameter, height: dotDiameter)
-                        .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 0.75))
-
-                    Text(preset.name)
-                        .font(NotatorTokens.Typography.sectionLabel)
-                        .foregroundStyle(isActive ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
-                        .lineLimit(1)
-                }
-
-                Text(String(format: "%.1f mm", preset.widthMm))
-                    .font(NotatorTokens.Typography.metadata)
-                    .foregroundStyle(isActive ? NotatorTokens.accentText : NotatorTokens.inkMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 48)
-            .padding(.horizontal, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isActive ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(
-                        isActive ? NotatorTokens.accentPrimary : NotatorTokens.borderSubtle,
-                        lineWidth: isActive ? (differentiateWithoutColor ? 2 : 1.5) : 1
-                    )
-            )
-            .contentShape(Rectangle())
+            penChoiceLabel(preset.name, settings: settings, isSelected: isSelected)
         }
         .buttonStyle(NotatorPressButtonStyle(scale: 0.96))
         .contextMenu {
@@ -549,9 +568,32 @@ struct ToolSettingsPopover: View {
                 Label("Save Current Style to \(preset.name)", systemImage: "square.and.arrow.down")
             }
         }
-        .accessibilityLabel("\(preset.name), \(String(format: "%.1f millimeters", preset.widthMm))")
+        .accessibilityLabel("\(preset.name) preset, \(preset.penTip.displayName), \(String(format: "%.1f millimeters", settings.activeStrokeWidthMM))")
         .accessibilityHint("Tap to apply preset, press and hold to save current style to this slot")
-        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func penChoiceLabel(_ title: String, settings: ToolSettings, isSelected: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        return VStack(spacing: 4) {
+            PenStrokeSample(settings: settings, surface: currentSurface)
+                .frame(height: 28)
+
+            Text(title)
+                .font(NotatorTokens.Typography.sectionLabel)
+                .foregroundStyle(isSelected ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, minHeight: NotatorTokens.Layout.minTouchTarget)
+        .background(NotatorTokens.surfaceControl, in: shape)
+        .overlay {
+            if isSelected {
+                ToolSelectionOutline(shape: shape)
+            }
+        }
+        .contentShape(shape)
     }
 
     @ViewBuilder
@@ -603,7 +645,8 @@ struct ToolSettingsPopover: View {
         NotatorSegmentedControl(
             options: EraserMode.allCases,
             selection: $store.toolSettings.eraserMode,
-            title: \.displayName
+            title: \.displayName,
+            showsToolSelectionOutline: true
         )
 
         Divider().overlay(NotatorTokens.borderSubtle)
@@ -699,8 +742,7 @@ struct ColorPalettePopover: View {
                     .frame(width: 34, height: 34)
                     .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 1))
                 if isSelected {
-                    Circle()
-                        .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2.2)
+                    ToolSelectionOutline(shape: Circle())
                         .frame(width: 42, height: 42)
                 }
             }
@@ -1607,7 +1649,7 @@ struct OverflowMenuPopover: View {
             sectionDivider
 
             // Workspace & Diagnostics
-            menuActionRow(title: "Focus Mode", symbol: "eye.slash") {
+            menuActionRow(title: "Enter Focus Mode", symbol: "eye.slash") {
                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
                     store.activePopover = .none
                     store.focusMode = true
@@ -1890,14 +1932,19 @@ struct PencilSqueezePalette: View {
                 } label: {
                     Image(systemName: tool.symbolName)
                         .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(active ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                        .foregroundStyle(active ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
                         .frame(width: 40, height: 40)
-                        .background(
-                            Capsule()
-                                .fill(active ? NotatorTokens.accentSubtle : .clear)
-                        )
+                        .background {
+                            if active {
+                                Circle()
+                                    .fill(NotatorTokens.surfaceControl)
+                                    .overlay { ToolSelectionOutline(shape: Circle()) }
+                            }
+                        }
                 }
                 .buttonStyle(NotatorPressButtonStyle())
+                .accessibilityLabel(tool.displayName)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
 
             Rectangle()
@@ -1918,9 +1965,8 @@ struct PencilSqueezePalette: View {
                             .fill(swatch.color(for: currentSurface))
                             .frame(width: 22, height: 22)
                         if active {
-                            Circle()
-                                .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
-                                .frame(width: 28, height: 28)
+                            ToolSelectionOutline(shape: Circle())
+                                .frame(width: 32, height: 32)
                         }
                     }
                     .frame(width: 36, height: 40)

@@ -3743,6 +3743,9 @@ final class MetalInkCanvasUIView: UIView {
         // Keep ProMotion display link warm for 450ms between letters/words (0% GPU while `!needsRender`).
         keepWarmUntil = now + 0.45
         activeStylusTouch = nil
+        if lastReportedAutoFade {
+            store?.setChromeAutoFaded(false)
+        }
         lastReportedAutoFade = false
 
         if lassoDragMode != .none {

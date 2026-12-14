@@ -60,6 +60,19 @@ public struct NotatorRowPressStyle: ButtonStyle {
     }
 }
 
+struct ToolSelectionOutline<Outline: InsettableShape>: View {
+    let shape: Outline
+
+    var body: some View {
+        shape.strokeBorder(NotatorTokens.toolSelectionEdge, lineWidth: 4)
+            .overlay {
+                shape.inset(by: 1).strokeBorder(.white, lineWidth: 2)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Claude-Style Liquid Segmented Control
 
 /// Custom 42pt warm pill segmented control with `@Namespace` `matchedGeometryEffect` sliding thumb.
@@ -67,6 +80,7 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
     let options: [Option]
     @Binding var selection: Option
     let title: (Option) -> String
+    let showsToolSelectionOutline: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var segmentNamespace
@@ -74,11 +88,13 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
     public init(
         options: [Option],
         selection: Binding<Option>,
-        title: @escaping (Option) -> String
+        title: @escaping (Option) -> String,
+        showsToolSelectionOutline: Bool = false
     ) {
         self.options = options
         self._selection = selection
         self.title = title
+        self.showsToolSelectionOutline = showsToolSelectionOutline
     }
 
     public var body: some View {
@@ -97,15 +113,19 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
                         .minimumScaleFactor(0.82)
                         .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 36)
+                        .frame(minHeight: showsToolSelectionOutline ? 44 : 36)
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .fill(NotatorTokens.surfacePopover)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .strokeBorder(NotatorTokens.borderHairline.opacity(0.6), lineWidth: 1)
-                                    )
+                                    .overlay {
+                                        if showsToolSelectionOutline {
+                                            ToolSelectionOutline(shape: RoundedRectangle(cornerRadius: 9))
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 9)
+                                                .strokeBorder(NotatorTokens.borderHairline.opacity(0.6), lineWidth: 1)
+                                        }
+                                    }
                                     .shadow(color: Color.black.opacity(0.06), radius: 4, x: 0, y: 1)
                                     .modifier(OptionalMatchedGeometry(
                                         id: "segmentThumb",
@@ -121,7 +141,7 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
             }
         }
         .padding(3)
-        .frame(height: 42)
+        .frame(height: showsToolSelectionOutline ? nil : 42)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(NotatorTokens.surfaceControl)

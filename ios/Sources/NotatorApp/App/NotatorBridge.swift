@@ -47,6 +47,14 @@ public final class NotatorBridge {
         }
     }
 
+    static func makeInMemory() -> NotatorBridge {
+        NotatorBridge(handle: ":memory:".withCString { notator_engine_new($0) }.map(EngineHandle.init))
+    }
+
+    private init(handle: EngineHandle?) {
+        self.handle = handle
+    }
+
     public var isReady: Bool { engine != nil }
 
     /// Releases the underlying Rust engine and flushes/closes SQLite connections deterministically.

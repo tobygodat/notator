@@ -9,7 +9,6 @@ struct FloatingPenDock: View {
     let containerSize: CGSize
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Namespace private var dockNamespace
     @State private var dragOffset: CGSize = .zero
 
@@ -78,15 +77,10 @@ struct FloatingPenDock: View {
         } label: {
             ZStack {
                 if isActive {
-                    RoundedRectangle(cornerRadius: 21, style: .continuous)
-                        .fill(NotatorTokens.accentSubtle)
+                    Circle()
+                        .fill(NotatorTokens.surfaceControl)
+                        .overlay { ToolSelectionOutline(shape: Circle()) }
                         .frame(width: 42, height: 42)
-                        .overlay {
-                            if differentiateWithoutColor {
-                                RoundedRectangle(cornerRadius: 21, style: .continuous)
-                                    .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
-                            }
-                        }
                         .modifier(OptionalMatchedGeometry(
                             id: "activeToolPill",
                             namespace: dockNamespace,
@@ -95,11 +89,11 @@ struct FloatingPenDock: View {
                 }
                 Image(systemName: tool.symbolName)
                     .font(.system(size: 19, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                    .foregroundStyle(isActive ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
 
                 if showRulerDot {
                     Circle()
-                        .fill(NotatorTokens.accentPrimary)
+                        .fill(NotatorTokens.inkPrimary)
                         .frame(width: 5, height: 5)
                         .offset(y: 15)
                 }
@@ -152,9 +146,8 @@ struct FloatingPenDock: View {
                     .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 0.75))
 
                 if isSelected {
-                    Circle()
-                        .strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
-                        .frame(width: 32, height: 32)
+                    ToolSelectionOutline(shape: Circle())
+                        .frame(width: 34, height: 34)
                         .modifier(OptionalMatchedGeometry(
                             id: "activeColorRing",
                             namespace: dockNamespace,
@@ -185,13 +178,9 @@ struct FloatingPenDock: View {
             ZStack {
                 if isSelected {
                     Circle()
-                        .fill(NotatorTokens.accentSubtle)
+                        .fill(NotatorTokens.surfaceControl)
+                        .overlay { ToolSelectionOutline(shape: Circle()) }
                         .frame(width: 34, height: 34)
-                        .overlay {
-                            if differentiateWithoutColor {
-                                Circle().strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
-                            }
-                        }
                         .modifier(OptionalMatchedGeometry(
                             id: "activeSizeCircle",
                             namespace: dockNamespace,
@@ -199,7 +188,7 @@ struct FloatingPenDock: View {
                         ))
                 }
                 Circle()
-                    .fill(isSelected ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                    .fill(isSelected ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
                     .frame(width: diameter, height: diameter)
             }
             .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)

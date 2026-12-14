@@ -1380,6 +1380,11 @@ public final class NotatorStore {
         isChromeAutoFaded = faded
     }
 
+    func exitFocusMode() {
+        focusMode = false
+        setChromeAutoFaded(false)
+    }
+
     public func handleCanvasStrokeActivity(isDrawing: Bool, nearChrome: Bool) {
         if isDrawing {
             dismissPopoverIfNeeded()
@@ -1397,10 +1402,10 @@ public final class NotatorStore {
             activePopover = .none
             return
         }
-        if isChromeAutoFaded {
-            isChromeAutoFaded = false
-        } else if focusMode {
-            focusMode = false
+        if focusMode {
+            exitFocusMode()
+        } else {
+            setChromeAutoFaded(false)
         }
     }
 

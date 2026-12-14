@@ -188,6 +188,7 @@ struct EditorCanvasScreen: View {
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
 
@@ -199,6 +200,7 @@ struct EditorCanvasScreen: View {
                 }
                 .opacity(chromeOpacity)
                 .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
@@ -216,27 +218,25 @@ struct EditorCanvasScreen: View {
                     )
                 }
 
-                // 5. Focus Mode subtle restore pill in top-right corner when fully hidden
                 if store.focusMode {
                     VStack {
                         HStack {
                             Spacer()
                             Button {
                                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
-                                    store.focusMode = false
+                                    store.exitFocusMode()
                                 }
                             } label: {
-                                Image(systemName: "eye")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(NotatorTokens.inkSecondary)
-                                    .frame(width: 48, height: 48)
+                                Label("Exit Focus Mode", systemImage: "eye")
+                                    .font(NotatorTokens.Typography.menuRow)
+                                    .foregroundStyle(NotatorTokens.inkPrimary)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 48)
                                     .floatingPillSurface(cornerRadius: 24)
                             }
                             .buttonStyle(NotatorPressButtonStyle())
-                            .opacity(0.75)
                             .padding(.top, NotatorTokens.Layout.chromeInset)
                             .padding(.trailing, NotatorTokens.Layout.chromeInset)
-                            .accessibilityLabel("Exit Focus Mode")
                         }
                         Spacer()
                     }
