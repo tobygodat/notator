@@ -168,9 +168,7 @@ public final class NotatorStore {
     public var canvasRevision: Int = 0
     public var thumbnailRevision: Int = 0
 
-    // Default quick-create preset + root-anchored New Note setup popover state
-    public var defaultNewNotePreset: NewNotePreset = NewNotePreset()
-    public var isNewNoteSetupPresented: Bool = false
+    private(set) var newNoteStyles = NewNoteStyles()
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
@@ -279,6 +277,7 @@ public final class NotatorStore {
             bridge.usesDefaultDatabase ? PreferencesSyncController() : nil
         )
         self.renderer = MetalInkRenderer()
+        newNoteStyles = NewNoteStyles(defaults: defaults)
         if let data = defaults.data(forKey: Self.toolsKey),
            let settings = try? PropertyListDecoder().decode(ToolSettings.self, from: data) {
             toolSettings = settings
@@ -641,14 +640,16 @@ public final class NotatorStore {
         title: String = "Untitled Note",
         folderId: String? = nil
     ) -> String? {
-        createNotebook(
+        guard let id = createNotebook(
             title: title,
             folderId: folderId,
             surface: preset.surface,
             template: preset.template,
             widthPt: preset.widthPoints,
             heightPt: preset.heightPoints
-        )
+        ) else { return nil }
+        newNoteStyles.record(preset, defaults: defaults)
+        return id
     }
 
     public func openNotebook(id: String) {

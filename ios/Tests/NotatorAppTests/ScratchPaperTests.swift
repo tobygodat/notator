@@ -188,7 +188,7 @@ final class ScratchPaperTests: XCTestCase {
             store.openScratchPaper()
             let paper = try XCTUnwrap(store.scratchPaper)
             for size in [CGSize(width: 1024, height: 768), CGSize(width: 460, height: 820)] {
-                let host = UIHostingController(rootView: EditorCanvasScreen(store: store, onToggleSidebar: {}))
+                let host = UIHostingController(rootView: EditorCanvasScreen(store: store, reservesSidebarToggle: true))
                 let window = UIWindow(frame: CGRect(origin: .zero, size: size))
                 window.rootViewController = host
                 window.isHidden = false

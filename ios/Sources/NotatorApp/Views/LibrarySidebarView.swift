@@ -1,10 +1,5 @@
 import SwiftUI
-import UIKit
-import UniformTypeIdentifiers
 
-/// Claude-inspired calm collapsible sidebar (300pt ideal width / interactive overlay drawer in portrait).
-/// Header row: Serif `Notator` wordmark + snappy terracotta `+` button (0ms tap quick-create, 190ms hold setup popover).
-/// 42pt search pill, core views with `@Namespace` sliding selection pill, folders with 44x44pt `+`, and `#tag` pills.
 struct LibrarySidebarView: View {
     @Bindable var store: NotatorStore
     var onSelectLibraryView: () -> Void
@@ -14,7 +9,6 @@ struct LibrarySidebarView: View {
     @Namespace private var sidebarNamespace
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
-    @State private var isPDFImporterPresented: Bool = false
     @State private var isBackupImporterPresented: Bool = false
     @State private var pendingRestoreBackupURL: URL? = nil
     @State private var exportedBackupShareItem: IdentifiableURL? = nil
@@ -22,51 +16,29 @@ struct LibrarySidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header Row: Serif wordmark + instant 0ms tap / 190ms hold `+` CTA
             HStack(spacing: 12) {
+                Color.clear.frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
+
                 Text("Notator")
                     .font(NotatorTokens.Typography.wordmark)
                     .tracking(-0.3)
                     .foregroundStyle(NotatorTokens.inkPrimary)
+                    .lineLimit(1)
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                QuickHoldNewNoteButton(
-                    isSetupPresented: store.isNewNoteSetupPresented,
-                    onQuickTap: {
-                        store.isNewNoteSetupPresented = false
-                        store.createNotebook(preset: store.defaultNewNotePreset)
-                        onNoteCreated()
-                    },
-                    onHoldTriggered: {
-                        withAnimation(
-                            reduceMotion
-                                ? .easeOut(duration: 0.14)
-                                : .spring(duration: 0.18, bounce: 0.08)
-                        ) {
-                            store.isNewNoteSetupPresented = true
-                        }
-                    }
-                )
-                .contextMenu {
-                    Button {
-                        store.isNewNoteSetupPresented = false
-                        store.createNotebook(preset: store.defaultNewNotePreset)
-                        onNoteCreated()
-                    } label: {
-                        Label("New Note", systemImage: "plus")
-                    }
-
-                    Button {
-                        store.isNewNoteSetupPresented = false
-                        isPDFImporterPresented = true
-                    } label: {
-                        Label("Import PDF…", systemImage: "doc.badge.plus")
-                    }
+                NewNoteButton(store: store, onNoteCreated: onNoteCreated) {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(Circle().fill(NotatorTokens.accentPrimary))
+                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.horizontal, NotatorTokens.Layout.chromeInset)
+            .padding(.top, NotatorTokens.Layout.chromeInset)
             .padding(.bottom, 12)
 
             // Search Pill (42pt height, 21pt corner radius)
@@ -234,8 +206,7 @@ struct LibrarySidebarView: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 20)
             }
-
-            // Quiet footer row: optional iCloud sync status + Import PDF + Library Backup menu
+            // Quiet footer row: optional iCloud sync status and Library Backup menu
             VStack(spacing: 0) {
                 Rectangle()
                     .fill(NotatorTokens.borderSubtle)
@@ -262,37 +233,7 @@ struct LibrarySidebarView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Button {
-                        store.isNewNoteSetupPresented = false
-                        isPDFImporterPresented = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            if store.isImportingPDF {
-                                ProgressView()
-                                    .tint(NotatorTokens.accentPrimary)
-                                    .frame(width: 24)
-                            } else {
-                                Image(systemName: "doc.badge.plus")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(NotatorTokens.inkSecondary)
-                                    .frame(width: 24)
-                            }
-
-                            Text(store.isImportingPDF ? "Importing PDF…" : "Import PDF")
-                                .font(NotatorTokens.Typography.sidebarSection)
-                                .foregroundStyle(NotatorTokens.inkPrimary)
-                                .lineLimit(1)
-
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 46)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
-                    .disabled(store.isImportingPDF)
-                    .accessibilityLabel("Import PDF as New Notebook")
-
+                    Spacer()
                     Menu {
                         Button {
                             if let url = store.exportLibraryBackup() {
@@ -324,18 +265,6 @@ struct LibrarySidebarView: View {
             }
         }
         .background(NotatorTokens.surfaceSidebar.ignoresSafeArea())
-        .fileImporter(
-            isPresented: $isPDFImporterPresented,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                store.importPDFAsNewNotebook(from: url)
-                if store.pdfImportError == nil {
-                    onNoteCreated()
-                }
-            }
-        }
         .fileImporter(
             isPresented: $isBackupImporterPresented,
             allowedContentTypes: [.data],
@@ -465,139 +394,6 @@ struct LibrarySidebarView: View {
         isCreatingFolder = false
         folderFieldFocused = false
         newFolderName = ""
-    }
-}
-
-// MARK: - Snappy 190ms Hold `+` New Note Button (0ms Tap Latency, Zero Native Context-Menu Lag)
-
-private struct QuickHoldNewNoteButton: View {
-    let isSetupPresented: Bool
-    var onQuickTap: () -> Void
-    var onHoldTriggered: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPressed: Bool = false
-    @State private var holdProgress: CGFloat = 0
-    @State private var isRebounding: Bool = false
-    @State private var didTriggerHold: Bool = false
-    @State private var pressActive: Bool = false
-    @State private var holdTask: Task<Void, Never>? = nil
-    @State private var reboundTask: Task<Void, Never>? = nil
-
-    private var buttonScale: CGFloat {
-        if reduceMotion { return 1.0 }
-        if isRebounding { return 1.06 }
-        if isPressed { return 0.90 }
-        return 1.0
-    }
-
-    var body: some View {
-        ZStack {
-            // Subtle terracotta radial progress halo filling over 190ms hold
-            Circle()
-                .trim(from: 0, to: holdProgress)
-                .stroke(
-                    NotatorTokens.accentPrimary.opacity(0.65),
-                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
-                )
-                .rotationEffect(.degrees(-90))
-                .frame(width: 44, height: 44)
-                .opacity(holdProgress > 0.01 ? 1.0 : 0.0)
-
-            Circle()
-                .fill(isSetupPresented ? NotatorTokens.accentPressed : NotatorTokens.accentPrimary)
-                .frame(width: 38, height: 38)
-
-            Image(systemName: "plus")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .rotationEffect(.degrees(isSetupPresented && !reduceMotion ? 45 : 0))
-        }
-        .scaleEffect(buttonScale)
-        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
-        .contentShape(Rectangle())
-        .popoverAnchor(.newNoteButton)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let drift = hypot(value.translation.width, value.translation.height)
-                    if !pressActive {
-                        pressActive = true
-                        didTriggerHold = false
-                        let medium = UIImpactFeedbackGenerator(style: .medium)
-                        medium.prepare()
-
-                        withAnimation(.easeOut(duration: 0.08)) {
-                            isPressed = true
-                        }
-                        if !reduceMotion {
-                            withAnimation(.linear(duration: 0.19)) {
-                                holdProgress = 1.0
-                            }
-                        }
-
-                        holdTask?.cancel()
-                        holdTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(190))
-                            guard !Task.isCancelled, pressActive else { return }
-                            didTriggerHold = true
-                            medium.impactOccurred(intensity: 0.85)
-                            withAnimation(.easeOut(duration: 0.08)) {
-                                holdProgress = 0
-                                isPressed = false
-                                isRebounding = true
-                            }
-                            reboundTask?.cancel()
-                            reboundTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(90))
-                                guard !Task.isCancelled else { return }
-                                withAnimation(.spring(duration: 0.18, bounce: 0.08)) {
-                                    isRebounding = false
-                                }
-                            }
-                            onHoldTriggered()
-                        }
-                    } else if !didTriggerHold && drift >= 28 {
-                        // Finger drifted away before 190ms -> cancel hold cleanly
-                        cancelHoldState()
-                    }
-                }
-                .onEnded { value in
-                    let drift = hypot(value.translation.width, value.translation.height)
-                    let wasHold = didTriggerHold
-                    let wasActive = pressActive
-                    cancelHoldState()
-                    if wasActive && !wasHold && drift < 36 {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
-                        onQuickTap()
-                    }
-                }
-        )
-        .onDisappear {
-            holdTask?.cancel()
-            reboundTask?.cancel()
-        }
-        .accessibilityElement()
-        .accessibilityLabel("New Note")
-        .accessibilityHint("Tap to create a note immediately, or press and hold for paper and template options")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            onQuickTap()
-        }
-        .accessibilityAction(named: "New Note Options") {
-            onHoldTriggered()
-        }
-    }
-
-    private func cancelHoldState() {
-        holdTask?.cancel()
-        holdTask = nil
-        pressActive = false
-        didTriggerHold = false
-        withAnimation(.easeOut(duration: 0.12)) {
-            isPressed = false
-            holdProgress = 0
-        }
     }
 }
 

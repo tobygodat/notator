@@ -1,6 +1,7 @@
 import CNotatorCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Bounded Per-Page Raster Thumbnail Cache (Color-Batched CGMutablePath -> UIImage)
 
@@ -1026,24 +1027,104 @@ struct MiniTemplatePreview: View {
     }
 }
 
-// MARK: - Root-Anchored New Note Setup Popover (356pt Claude Card)
+// MARK: - New Note
 
-struct NewNoteSetupPopover: View {
-    @Bindable var store: NotatorStore
-    var onCreate: (NewNotePreset) -> Void
+struct NewNoteButton<Label: View>: View {
+    let store: NotatorStore
+    let onNoteCreated: () -> Void
+    @ViewBuilder var label: () -> Label
+
+    @State private var isSetupPresented = false
+
+    var body: some View {
+        Menu {
+            ForEach(store.newNoteStyles.presets, id: \.self) { preset in
+                Button {
+                    create(preset)
+                } label: {
+                    Text("\(preset.template.displayName) · \(preset.surface.shortName)")
+                    Text("\(preset.sizePreset.displayName) · \(preset.orientation.displayName)")
+                    Image(systemName: preset.template.symbolName)
+                }
+            }
+        } label: {
+            label()
+        } primaryAction: {
+            isSetupPresented = true
+        }
+        .menuOrder(.fixed)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("New Note")
+        .accessibilityHint("Tap for note options or press and hold for recent styles.")
+        .popover(isPresented: $isSetupPresented) {
+            NewNoteSetupPopover(
+                initialPreset: store.newNoteStyles.presets[0],
+                onCreate: create,
+                onImportPDF: { url in
+                    store.importPDFAsNewNotebook(from: url)
+                    if let error = store.pdfImportError {
+                        store.pdfImportError = nil
+                        return error
+                    }
+                    isSetupPresented = false
+                    onNoteCreated()
+                    return nil
+                }
+            )
+        }
+    }
+
+    private func create(_ preset: NewNotePreset) {
+        guard store.createNotebook(preset: preset) != nil else { return }
+        isSetupPresented = false
+        onNoteCreated()
+    }
+}
+
+private struct NewNoteSetupPopover: View {
+    let onCreate: (NewNotePreset) -> Void
+    let onImportPDF: (URL) -> String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: NewNotePreset
+    @State private var isPDFImporterPresented = false
+    @State private var importError: String?
 
-    init(store: NotatorStore, onCreate: @escaping (NewNotePreset) -> Void) {
-        self.store = store
+    init(
+        initialPreset: NewNotePreset,
+        onCreate: @escaping (NewNotePreset) -> Void,
+        onImportPDF: @escaping (URL) -> String?
+    ) {
         self.onCreate = onCreate
-        self._draft = State(initialValue: store.defaultNewNotePreset)
+        self.onImportPDF = onImportPDF
+        self._draft = State(initialValue: initialPreset)
     }
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            options.fixedSize(horizontal: false, vertical: true)
+            ScrollView { options }
+        }
+        .frame(idealWidth: 356, maxWidth: 356)
+        .presentationBackground(NotatorTokens.surfacePopover)
+        .fileImporter(isPresented: $isPDFImporterPresented, allowedContentTypes: [.pdf]) { result in
+            switch result {
+            case .success(let url): importError = onImportPDF(url)
+            case .failure(let error): importError = error.localizedDescription
+            }
+        }
+        .alert("PDF Import Failed", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importError ?? "")
+        }
+    }
+
+    private var options: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Header: "New Note" + terracotta "Create" pill CTA
             HStack {
                 Text("New Note")
                     .font(NotatorTokens.Typography.popoverHeader)
@@ -1060,9 +1141,22 @@ struct NewNoteSetupPopover: View {
                         .padding(.horizontal, 14)
                         .frame(height: 32)
                         .background(Capsule().fill(NotatorTokens.accentPrimary))
+                        .frame(minHeight: NotatorTokens.Layout.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(NotatorPressButtonStyle())
             }
+
+            Button {
+                isPDFImporterPresented = true
+            } label: {
+                Label("Import PDF", systemImage: "doc.badge.plus")
+                    .font(NotatorTokens.Typography.menuRow)
+                    .foregroundStyle(NotatorTokens.accentText)
+                    .frame(maxWidth: .infinity, minHeight: NotatorTokens.Layout.minTouchTarget)
+                    .background(NotatorTokens.surfaceControl, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(NotatorPressButtonStyle())
 
             // Paper Surface strip (4 mini paper cards, 44pt tall)
             VStack(alignment: .leading, spacing: 8) {
@@ -1104,7 +1198,6 @@ struct NewNoteSetupPopover: View {
 
             Divider().overlay(NotatorTokens.borderSubtle)
 
-            // Visual Template 3×2 grid — 1-tap creates note immediately and saves defaultNewNotePreset
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Template")
@@ -1219,7 +1312,6 @@ struct NewNoteSetupPopover: View {
 
     private func commitAndCreate(_ preset: NewNotePreset) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
-        store.defaultNewNotePreset = preset
         onCreate(preset)
     }
 }

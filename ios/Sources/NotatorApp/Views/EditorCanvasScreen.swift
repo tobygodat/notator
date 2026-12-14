@@ -47,7 +47,7 @@ private struct IsolatedInkCanvasHost: View {
 /// and native PDF share sheet.
 struct EditorCanvasScreen: View {
     @Bindable var store: NotatorStore
-    var onToggleSidebar: () -> Void
+    let reservesSidebarToggle: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shareSheetURL: IdentifiableURL? = nil
@@ -177,7 +177,7 @@ struct EditorCanvasScreen: View {
                     FloatingTopBar(
                         store: store,
                         availableWidth: geo.size.width,
-                        onToggleSidebar: onToggleSidebar
+                        reservesSidebarToggle: reservesSidebarToggle
                     )
                     Spacer()
                 }
