@@ -1,3 +1,4 @@
+import CNotatorCore
 import CoreGraphics
 import Foundation
 import UIKit
@@ -184,13 +185,18 @@ public enum VectorPDFExporter {
         let rgb: (r: Float, g: Float, b: Float) = stroke.isHighlighter
             ? (stroke.r, stroke.g, stroke.b)
             : NotatorTokens.adaptInkRGB(r: stroke.r, g: stroke.g, b: stroke.b, paperIsDark: paperIsDark)
+        let graphite = stroke.tool == NOTATOR_TOOL_PENCIL.rawValue
         let color = UIColor(
             red: CGFloat(rgb.r),
             green: CGFloat(rgb.g),
             blue: CGFloat(rgb.b),
-            alpha: CGFloat(stroke.a)
+            alpha: graphite ? 1 : CGFloat(stroke.a)
         )
         cg.saveGState()
+        if graphite {
+            cg.setAlpha(CGFloat(stroke.a))
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
         cg.setStrokeColor(color.cgColor)
@@ -211,6 +217,7 @@ public enum VectorPDFExporter {
             cg.fillEllipse(in: CGRect(x: CGFloat(p.x) - r, y: CGFloat(p.y) - r, width: r * 2, height: r * 2))
         }
 
+        if graphite { cg.endTransparencyLayer() }
         cg.restoreGState()
     }
 }

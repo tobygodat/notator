@@ -53,6 +53,11 @@ private final class TrialEngine {
         var i = 0
         while i + 2 < count {
             let a = vertices[i], b = vertices[i + 1], c = vertices[i + 2]
+            if a.grain > 0 {
+                a.appendGraphiteSweep(b, c, to: path)
+                i += 6
+                continue
+            }
             if a.v == 1, b.v == -1, i + 5 < count {
                 let d = vertices[i + 5]
                 let start = midpoint(a, b), end = midpoint(c, d)

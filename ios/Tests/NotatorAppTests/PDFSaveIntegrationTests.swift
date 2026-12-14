@@ -37,6 +37,12 @@ final class PDFSaveIntegrationTests: XCTestCase {
 
         for index in notebook.pages.indices {
             store.selectPage(at: index)
+            if index == 1 {
+                var graphite = ToolSettings()
+                graphite.activeTool = .pencil
+                graphite.activeStrokeWidthMM = 2
+                store.bridge.setBrush(graphite.toCBrushConfig(for: .purePaper))
+            }
             var point = NotatorInputSample()
             point.x = 70
             point.y = 120
@@ -69,6 +75,9 @@ final class PDFSaveIntegrationTests: XCTestCase {
             let pixels = try XCTUnwrap(bitmap.data).assumingMemoryBound(to: UInt8.self)
             XCTAssertLessThan(pixels[120 * 240 + 20], 60, "Original PDF mark")
             XCTAssertLessThan(pixels[120 * 240 + 120], 160, "Exported ink")
+            if index == 1 {
+                XCTAssertGreaterThan(pixels[120 * 240 + 120], 52, "Overlapping vector segments must retain graphite opacity")
+            }
             XCTAssertGreaterThan(pixels[80 * 240 + 120], 235, "Untouched paper")
         }
     }

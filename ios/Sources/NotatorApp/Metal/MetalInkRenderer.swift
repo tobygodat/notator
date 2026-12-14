@@ -551,7 +551,7 @@ final class MetalInkRenderer {
                 refreshDirtyCount >= maxDirtyRefreshesPerFrame
         }
 
-        // Fast-path O(1) single-stroke tile stamping: when a normal opaque Pen/Pencil stroke commits
+        // Fast-path O(1) single-stroke tile stamping: when a Pen/Pencil stroke commits
         // onto already-clean cached tiles of the active page, stamp ONLY that stroke directly onto
         // those 1-2 tiles (`loadAction = .load`) instead of re-rasterizing all existing page strokes.
         if let stampRect = state.fastStampDirtyRect, !stampRect.isNull, !stampRect.isEmpty {
@@ -1826,7 +1826,6 @@ final class MetalInkRenderer {
     ) {
         let hover = state.hoverState
         let baseRadius = max(CGFloat(state.toolSettings.activeStrokeWidthPoints) * 0.5 * state.camera.zoom, 2.2)
-        let tiltFactor = max(0.24, sin(hover.altitude))
         let effectiveSurface: NotatorTokens.PaperSurface = activePage.hasPDFBackground ? .purePaper : activePage.paperSurface
         let paperIsDark = effectiveSurface.isDark
 
@@ -1886,9 +1885,12 @@ final class MetalInkRenderer {
             fillColor = SIMD4<Float>(c.x, c.y, c.z, 0.45)
 
         case .pencil:
-            let shadingStretch = state.toolSettings.pencilTiltToShade ? (1.0 + (1.0 - tiltFactor) * 1.85) : 1.0
-            rx = Float(max(baseRadius * shadingStretch, 3.2))
-            ry = Float(max(baseRadius * 1.05, 2.8))
+            // Match graphite_shade at nominal force, with a visible minimum for fine leads.
+            let t = min(max((0.91 - Float(hover.altitude)) / 0.61, 0), 1)
+            let shade = state.toolSettings.pencilTiltToShade ? t * t * (3 - 2 * t) : 0
+            let tip = Float(baseRadius) * (0.954 + 0.10 * state.toolSettings.pencilSoftness)
+            rx = max(tip * (1 + 2.2 * shade), 2.8)
+            ry = max(tip * (1 + 0.30 * shade), 2.8)
             cursorKind = 2
             nibRotation = Float(hover.azimuth)
             let c = state.toolSettings.resolvedStrokeSIMD(for: effectiveSurface)

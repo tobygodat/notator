@@ -325,6 +325,11 @@ final class PageThumbnailCache {
                 hasActiveBatch = true
             }
 
+            if v0.grain > 0 {
+                v0.appendGraphiteSweep(v1, v2, to: batchPath, scaleX: scaleX, scaleY: scaleY)
+                i += 6
+                continue
+            }
             batchPath.move(to: CGPoint(x: CGFloat(v0.x) * scaleX, y: CGFloat(v0.y) * scaleY))
             batchPath.addLine(to: CGPoint(x: CGFloat(v1.x) * scaleX, y: CGFloat(v1.y) * scaleY))
             batchPath.addLine(to: CGPoint(x: CGFloat(v2.x) * scaleX, y: CGFloat(v2.y) * scaleY))
