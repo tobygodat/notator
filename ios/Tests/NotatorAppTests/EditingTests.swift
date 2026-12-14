@@ -36,11 +36,65 @@ final class EditingTests: XCTestCase {
     private final class Contact: UITouch {
         var kind = TouchType.pencil
         var point = CGPoint.zero
+        var time: TimeInterval = 0
+        override var timestamp: TimeInterval { time }
         var radius: CGFloat = 8
         override var type: TouchType { kind }
         override var majorRadius: CGFloat { radius }
         override func location(in view: UIView?) -> CGPoint { point }
         override func preciseLocation(in view: UIView?) -> CGPoint { point }
+    }
+
+    func testScribbleSurvivesPauseAndLiftOnBothSurfaces() throws {
+        try withPage { store, canvas, _, _ in
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            store.attachWritingStripView(strip)
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            defer { strip.tearDown() }
+            for surface in [canvas as UIView, strip] {
+                let pencil = Contact()
+                let center = CGPoint(x: surface.bounds.midX, y: surface.bounds.midY)
+                for offset: CGFloat in [0, 130, 200] {
+                    pencil.point = CGPoint(x: center.x + offset, y: center.y - 30)
+                    surface.touchesBegan([pencil], with: nil)
+                    pencil.time += 0.1
+                    pencil.point.y += 60
+                    surface.touchesEnded([pencil], with: nil)
+                    pencil.time += 0.1
+                }
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 3)
+
+                pencil.time = 1
+                pencil.point = CGPoint(x: center.x - 60, y: center.y)
+                surface.touchesBegan([pencil], with: nil)
+                for pass in 0..<6 {
+                    for _ in 0..<12 {
+                        pencil.time += 0.005
+                        pencil.point.x += pass.isMultiple(of: 2) ? 10 : -10
+                        surface.touchesMoved([pencil], with: nil)
+                    }
+                }
+                let first = store.bridge.snapshotScribbleHighlightVertices().count
+                XCTAssertGreaterThan(first, 0)
+                pencil.time += 1
+                surface.touchesMoved([pencil], with: nil)
+                XCTAssertEqual(store.bridge.snapshotScribbleHighlightVertices().count, first)
+                pencil.time += 0.3
+                pencil.point.x = center.x + 160
+                surface.touchesMoved([pencil], with: nil)
+                XCTAssertGreaterThan(store.bridge.snapshotScribbleHighlightVertices().count, first)
+                pencil.time += 0.1
+                pencil.point.x = center.x + 230
+                surface.touchesEnded([pencil], with: nil)
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 0)
+                XCTAssertTrue(store.bridge.snapshotScribbleHighlightVertices().isEmpty)
+                store.performUndo()
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 3)
+                store.performRedo()
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 0)
+            }
+        }
     }
 
     private final class Hold: UILongPressGestureRecognizer {

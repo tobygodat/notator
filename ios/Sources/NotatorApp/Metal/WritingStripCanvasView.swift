@@ -120,7 +120,6 @@ final class WritingStripCanvasUIView: UIView {
     private var didSnapCurrentStroke: Bool = false
     private var holdSnapWorkItem: DispatchWorkItem?
     private var autoAdvanceWorkItem: DispatchWorkItem?
-    private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
     private var prediction = PencilPrediction()
     private var predictedScratch: [NotatorInputSample] = []
@@ -182,7 +181,6 @@ final class WritingStripCanvasUIView: UIView {
         coalescedScratch.reserveCapacity(32)
         predictedScratch.reserveCapacity(16)
         estimatedScratch.reserveCapacity(32)
-        scribbleSnapshotVertices.reserveCapacity(512)
 
         configureMetalLayer()
         configureAdvanceZoneLayers()
@@ -479,7 +477,6 @@ final class WritingStripCanvasUIView: UIView {
         eraserContact = nil
         _ = bridge.strokeSetPredicted([])
         let dirty = bridge.strokeCancel()
-        scribbleSnapshotVertices.removeAll(keepingCapacity: true)
         store?.handleWritingStripStrokeCancelled(dirtyRect: dirty, pageId: currentPage.id)
         requestRedraw()
     }
@@ -980,7 +977,6 @@ final class WritingStripCanvasUIView: UIView {
         didSnapCurrentStroke = false
         activeStrokeMinPageX = .greatestFiniteMagnitude
         activeStrokeMaxPageX = -.greatestFiniteMagnitude
-        scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         store?.cancelPendingPageSave()
         store?.dismissPopoverIfNeeded()
@@ -1072,15 +1068,6 @@ final class WritingStripCanvasUIView: UIView {
             }
         }
 
-        if res.scribble_active != 0 {
-            bridge.withScribbleHighlightVertices { buf in
-                scribbleSnapshotVertices.removeAll(keepingCapacity: true)
-                if !buf.isEmpty {
-                    scribbleSnapshotVertices.append(contentsOf: buf)
-                }
-            }
-        }
-
         handleStrokeUpdate(res)
     }
 
@@ -1127,7 +1114,6 @@ final class WritingStripCanvasUIView: UIView {
 
         if cancelled {
             let dirty = bridge.strokeCancel()
-            scribbleSnapshotVertices.removeAll(keepingCapacity: true)
             store?.handleWritingStripStrokeCancelled(dirtyRect: dirty, pageId: currentPage.id)
             requestRedraw()
             return
@@ -1147,13 +1133,12 @@ final class WritingStripCanvasUIView: UIView {
             recordStrokePageX(CGFloat(s.x))
             coalescedScratch.append(s)
         }
-        if !coalescedScratch.isEmpty {
-            let tailRes = bridge.strokeAppend(coalescedScratch)
-            if tailRes.committed_changed != 0 {
-                store?.handleWritingStripLiveCommittedUpdate(dirtyRect: tailRes.dirty_rect, pageId: currentPage.id)
-            }
+        let tailRes = bridge.strokeAppend(coalescedScratch)
+        if tailRes.committed_changed != 0 {
+            store?.handleWritingStripLiveCommittedUpdate(dirtyRect: tailRes.dirty_rect, pageId: currentPage.id)
         }
 
+        let scribbleSnapshotVertices = tailRes.scribble_active != 0 ? bridge.snapshotScribbleHighlightVertices() : []
         let res = bridge.strokeEnd()
 
         if res.erased_by_scribble != 0 {
@@ -1167,7 +1152,6 @@ final class WritingStripCanvasUIView: UIView {
             }
             softImpact.impactOccurred(intensity: 0.75)
         }
-        scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         store?.handleWritingStripStrokeEnded(
             dirtyRect: res.dirty_rect,

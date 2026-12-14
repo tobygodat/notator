@@ -564,7 +564,6 @@ final class MetalInkCanvasUIView: UIView {
     private var lastStylusMoveTime: CFTimeInterval = 0
     private var didSnapCurrentStroke: Bool = false
     private var holdSnapWorkItem: DispatchWorkItem?
-    private var scribbleSnapshotVertices: [NotatorInkVertex] = []
     private var coalescedScratch: [NotatorInputSample] = []
     private var prediction = PencilPrediction()
     private var predictedScratch: [NotatorInputSample] = []
@@ -638,7 +637,6 @@ final class MetalInkCanvasUIView: UIView {
         coalescedScratch.reserveCapacity(32)
         predictedScratch.reserveCapacity(16)
         estimatedScratch.reserveCapacity(32)
-        scribbleSnapshotVertices.reserveCapacity(512)
         panVelocitySamples.reserveCapacity(16)
         rulerTouches.reserveCapacity(2)
 
@@ -3518,7 +3516,6 @@ final class MetalInkCanvasUIView: UIView {
         activeStrokeStartTime = now
         didSnapCurrentStroke = false
         lastReportedAutoFade = false
-        scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         // Zero-latency ink-on-glass: cancel pending save and dismiss open popover immediately
         store?.cancelPendingPageSave()
@@ -3651,16 +3648,6 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
 
-        // Snapshot scribble highlight geometry in-place while active so we can dissolve it smoothly on lift
-        if res.scribble_active != 0 {
-            bridge.withScribbleHighlightVertices { buf in
-                scribbleSnapshotVertices.removeAll(keepingCapacity: true)
-                if !buf.isEmpty {
-                    scribbleSnapshotVertices.append(contentsOf: buf)
-                }
-            }
-        }
-
         handleStrokeUpdate(res, viewPoint: viewPt)
     }
 
@@ -3782,7 +3769,6 @@ final class MetalInkCanvasUIView: UIView {
             invalidateDirtyRect(dirty, pageId: currentPage.id)
             store?.notifyWritingStripContentChanged()
             store?.resumePendingPageSaveIfNeeded()
-            scribbleSnapshotVertices.removeAll(keepingCapacity: true)
             return
         }
 
@@ -3796,7 +3782,7 @@ final class MetalInkCanvasUIView: UIView {
         } else {
             coalescedScratch.append(makeInputSample(from: touch, isPredicted: false))
         }
-        _ = bridge.strokeAppend(coalescedScratch)
+        let tailRes = bridge.strokeAppend(coalescedScratch)
         if pencilLatencyRecorder != nil && !isBenchmarkActive && touch.type == .pencil {
             recordPencilLatencyTimestamps(
                 touch: touch,
@@ -3810,6 +3796,7 @@ final class MetalInkCanvasUIView: UIView {
         }
         activeRulerSnapEdge = .none
 
+        let scribbleSnapshotVertices = tailRes.scribble_active != 0 ? bridge.snapshotScribbleHighlightVertices() : []
         let res = bridge.strokeEnd()
         setStrokeActive(false)
 
@@ -3825,7 +3812,6 @@ final class MetalInkCanvasUIView: UIView {
             }
             softImpact.impactOccurred(intensity: 0.75)
         }
-        scribbleSnapshotVertices.removeAll(keepingCapacity: true)
 
         if res.committed_changed != 0 {
             let canFastStamp = (res.erased_by_scribble == 0) &&

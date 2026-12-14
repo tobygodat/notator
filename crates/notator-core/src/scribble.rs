@@ -1,5 +1,5 @@
-use crate::spatial::polylines_intersect;
-use crate::types::{NotatorRect, StrokePoint};
+use crate::spatial::{EraserSweep, polylines_intersect};
+use crate::types::{NotatorInputSample, NotatorRect, StrokePoint};
 
 /// Time window in seconds over which rapid direction reversals are counted.
 const REVERSAL_WINDOW_SEC: f64 = 0.70;
@@ -138,6 +138,59 @@ pub fn check_scribble_kinematics(active_points: &[StrokePoint]) -> Option<Scribb
     })
 }
 
+pub(crate) enum ScribblePath<'a> {
+    Initial(&'a [StrokePoint], ScribbleKinematics),
+    Sweep { start: (f32, f32), samples: &'a [NotatorInputSample] },
+}
+
+impl<'a> ScribblePath<'a> {
+    // Only the first hit needs reversals. Until lift, follow the actual nib,
+    // including the segment from the previous contact to this batch.
+    pub(crate) fn for_update(
+        points: &'a [StrokePoint],
+        previous_contact: (f32, f32),
+        samples: &'a [NotatorInputSample],
+        continuing: bool,
+    ) -> Option<Self> {
+        if continuing {
+            Some(Self::Sweep { start: previous_contact, samples })
+        } else {
+            check_scribble_kinematics(points).map(|k| Self::Initial(points, k))
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> NotatorRect {
+        match self {
+            Self::Initial(_, k) => k.window_bounds,
+            Self::Sweep { start, samples } => {
+                let mut bounds = NotatorRect::from_point(start.0, start.1, 0.0);
+                for s in *samples {
+                    bounds.include_point(s.x, s.y);
+                }
+                bounds
+            }
+        }
+    }
+
+    pub(crate) fn hits(&self, stroke: &[StrokePoint], tolerance: f32) -> bool {
+        match self {
+            Self::Initial(points, k) => {
+                let window = &points[k.window_start_idx.min(points.len())..];
+                polylines_intersect(window, stroke, tolerance)
+            }
+            Self::Sweep { start, samples } => {
+                let mut previous = *start;
+                samples.iter().any(|s| {
+                    let end = (s.x, s.y);
+                    let sweep = EraserSweep { start: previous, end };
+                    previous = end;
+                    sweep.hits(stroke, tolerance)
+                })
+            }
+        }
+    }
+}
+
 /// Stage-2 geometric intersection test, called only after `check_scribble_kinematics` succeeds.
 pub fn find_scribble_targets<'a, I>(
     active_points: &[StrokePoint],
@@ -148,31 +201,20 @@ pub fn find_scribble_targets<'a, I>(
 where
     I: IntoIterator<Item = (u64, &'a [StrokePoint], NotatorRect)>,
 {
-    let mut analysis = ScribbleAnalysis {
-        is_scribble: false,
+    let path = ScribblePath::Initial(active_points, kinematics);
+    let tolerance = hit_tolerance_pt.max(4.0);
+    let area = path.bounds().expand(tolerance);
+    let target_stroke_ids: Vec<_> = candidate_strokes
+        .into_iter()
+        .filter(|&(_, pts, bounds)| area.intersects(bounds) && path.hits(pts, tolerance))
+        .map(|(id, _, _)| id)
+        .collect();
+    ScribbleAnalysis {
+        is_scribble: !target_stroke_ids.is_empty(),
         reversal_count: kinematics.reversal_count,
         compactness_ratio: kinematics.compactness_ratio,
-        target_stroke_ids: Vec::new(),
-    };
-
-    let scribble_window = &active_points[kinematics.window_start_idx.min(active_points.len())..];
-    let tol = hit_tolerance_pt.max(4.0);
-    let scribble_bounds = kinematics.window_bounds.expand(tol);
-    let mut hits = Vec::new();
-    for (stroke_id, stroke_pts, stroke_bounds) in candidate_strokes {
-        if !scribble_bounds.intersects(stroke_bounds) {
-            continue;
-        }
-        if polylines_intersect(scribble_window, stroke_pts, tol) {
-            hits.push(stroke_id);
-        }
+        target_stroke_ids,
     }
-
-    if !hits.is_empty() {
-        analysis.is_scribble = true;
-        analysis.target_stroke_ids = hits;
-    }
-    analysis
 }
 
 /// Zero-ML, sub-frame Scribble-to-Erase detector.
@@ -201,7 +243,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::NotatorInputSample;
 
     fn polyline(coords: &[(f32, f32)], duration_sec: f64) -> Vec<StrokePoint> {
         let mut pts = Vec::new();
