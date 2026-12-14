@@ -790,20 +790,36 @@ final class InkShaderLibrary {
         return out;
     }
 
+    // Integrate 3/4 (1 - r²) along the portion of the segment inside the
+    // unit contact disc. Splitting a straight line into more samples must
+    // leave the deposit unchanged. A stationary point is one full imprint.
+    inline float graphiteDeposit(float2 uv, float extent) {
+        float h2 = saturate(1.0 - uv.y * uv.y);
+        float span = extent - 1.0;
+        if (span == 0.0) {
+            return saturate(h2 - uv.x * uv.x);
+        }
+        float h = sqrt(h2);
+        float lo = clamp(uv.x - span, -h, h);
+        float hi = clamp(uv.x + span, -h, h);
+        return 0.25 * (hi - lo) * (3.0 * h2 - hi * hi - hi * lo - lo * lo);
+    }
+
+    inline float graphiteTransfer(float2 page, float pixel, float load, float grain) {
+        // Keep paper peaks fixed on the page. Fade unresolved fibers towards
+        // the mean before they can sparkle during zoom or tile replacement.
+        float2 p = float2(0.8 * page.x - 0.6 * page.y, 0.6 * page.x + 0.8 * page.y);
+        float tooth = (valueNoise(p * float2(1.37, 1.93)) - 0.5) * (1.0 - smoothstep(0.28, 1.15, pixel));
+        float fine = 1.0 - smoothstep(0.13, 0.58, pixel);
+        if (fine > 0.0) {
+            tooth += (valueNoise(page * float2(5.1, 4.3)) - 0.5) * fine * 1.1;
+        }
+        float contact = smoothstep(-0.46, 0.46, tooth + (load - 0.40) * 0.48);
+        return mix(1.0, 0.32 + 1.16 * contact + 0.34 * tooth, grain);
+    }
+
     fragment float4 ink_stroke_frag(InkVertOut in [[stage_in]],
                                     constant InkPassUniforms& u [[buffer(1)]]) {
-        // edgeDist carries rib core half_width (pt). length(uv) equals abs(uv.y) on ribbon quads
-        // (where u = 0) and exact radial r/R on discs, caps, and round joins for razor-round ends
-        // at 50%..500% zoom. Isotropic Euclidean gradient keeps diagonal & curved ink crisp (~1.1px AA).
-        float radial = length(in.uv);
-        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
-        float grad = length(float2(dfdx(sd), dfdy(sd)));
-        float aa = max(grad * 0.55, 0.002);
-        float coverage = smoothstep(-aa, aa, sd);
-        if (coverage <= 0.002) {
-            discard_fragment();
-        }
-
         float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
         if (u.overrideColor.a <= 0.001) {
             float luma = dot(baseColor.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -814,21 +830,34 @@ final class InkShaderLibrary {
                 baseColor.rgb = float3(0.102, 0.098, 0.094); // Obsidian Ink (#1A1918)
             }
         }
-        float alpha = baseColor.a * coverage * u.opacityScale;
-
-        // Procedural organic cotton-paper tooth grain when grain > 0 (Graphite Pencil tool)
-        if (in.grain > 0.005 && u.overrideColor.a <= 0.001) {
-            float tooth = paperTooth(in.pagePos);
-            // Fix the grain to the page. Light pressure skips paper valleys, while
-            // heavier strokes fill them and leave a denser graphite core.
-            float grain = clamp(in.grain, 0.0, 1.0);
-            float deposit = smoothstep(0.28, 0.90, baseColor.a);
-            float threshold = mix(0.48, 0.26, deposit);
-            float fiber = smoothstep(threshold - 0.14, threshold + 0.18, tooth);
-            float edge = smoothstep(0.42, 1.0, radial) * (0.28 + 0.35 * grain);
-            alpha *= mix(1.0, fiber, 0.38 + 0.60 * grain) * (1.0 - edge);
+        float alpha;
+        if (in.grain > 0.0) {
+            float pixel = length(dfdx(in.pagePos));
+            float2 dx = dfdx(in.uv), dy = dfdy(in.uv);
+            float deposit;
+            if (dot(dx, dx) + dot(dy, dy) > 0.5) {
+                float2 a = 0.25 * (dx + dy), b = 0.25 * (dx - dy);
+                deposit = 0.25 * (graphiteDeposit(in.uv + a, in.edgeDist)
+                                + graphiteDeposit(in.uv - a, in.edgeDist)
+                                + graphiteDeposit(in.uv + b, in.edgeDist)
+                                + graphiteDeposit(in.uv - b, in.edgeDist));
+            } else {
+                deposit = graphiteDeposit(in.uv, in.edgeDist);
+            }
+            if (deposit <= 0.0) discard_fragment();
+            float transfer = u.overrideColor.a > 0.001 ? 1.0 :
+                graphiteTransfer(in.pagePos, pixel, baseColor.a, in.grain);
+            // Source-over multiplies transmittance. Convert from optical
+            // depth here so only real retracing darkens the stroke.
+            alpha = 1.0 - pow(max(1.0 - baseColor.a, 0.001), deposit * transfer * u.opacityScale);
+        } else {
+            float sd = in.edgeDist - length(in.uv) * (in.edgeDist + 0.75);
+            float grad = length(float2(dfdx(sd), dfdy(sd)));
+            float aa = max(grad * 0.55, 0.002);
+            float coverage = smoothstep(-aa, aa, sd);
+            if (coverage <= 0.002) discard_fragment();
+            alpha = baseColor.a * coverage * u.opacityScale;
         }
-
         return float4(baseColor.rgb, clamp(alpha, 0.0, 1.0));
     }
 

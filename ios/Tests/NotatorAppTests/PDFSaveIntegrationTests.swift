@@ -58,6 +58,12 @@ final class PDFSaveIntegrationTests: XCTestCase {
 
         for index in notebook.pages.indices {
             store.selectPage(at: index)
+            if index == 1 {
+                var graphite = ToolSettings()
+                graphite.activeTool = .pencil
+                graphite.activeStrokeWidthMM = 2
+                store.bridge.setBrush(graphite.toCBrushConfig(for: .purePaper))
+            }
             var point = NotatorInputSample()
             point.x = 70
             point.y = 120
@@ -113,6 +119,9 @@ final class PDFSaveIntegrationTests: XCTestCase {
             XCTAssertTrue(dark ? ink > 160 : ink < 160, "Exported ink: \(ink)")
             XCTAssertTrue(dark ? paper[0] < 60 : paper[0] > 230, "Paper: \(paper)")
             XCTAssertGreaterThan(try XCTUnwrap(paper.max()) - XCTUnwrap(paper.min()), 3, "Grid: \(paper)")
+            if dark {
+                XCTAssertLessThan(ink, 220, "Overlapping segments must retain graphite opacity on charcoal")
+            }
         }
     }
 }

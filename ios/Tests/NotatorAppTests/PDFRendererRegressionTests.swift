@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import Metal
 import QuartzCore
+import UIKit
 import XCTest
 @testable import NotatorApp
 
@@ -1004,6 +1005,126 @@ final class PDFRendererRegressionTests: XCTestCase {
         frame.hoverState = .init()
         fixture.renderer.renderOffscreen(into: target, state: frame)
         XCTAssertEqual(readPixel(target, x: 300, y: 137), plainPaper)
+    }
+
+    func testGraphiteLoopsPressureAndTiltOnLightAndDarkPaper() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.pdfAssetId = nil
+        page.pdfPageIndex = nil
+        let bridge = fixture.bridge
+        var pencil = ToolSettings()
+        pencil.activeTool = .pencil
+        pencil.activeStrokeWidthMM = 1.2
+        bridge.setBrush(pencil.toCBrushConfig(for: .purePaper))
+        for row in 0..<3 {
+            var samples: [NotatorInputSample] = []
+            for i in 0...200 {
+                let t = Float(i) / 200
+                let phase = t * 30
+                let x = 25 + 214 * t + (row == 0 ? 10 * sin(phase) : 0)
+                let y = 32 + 37 * Float(row) + (row == 0 ? 14 * cos(phase) : 0)
+                var s = makeSample(x: x, y: y, t: Double(row) + Double(i) / 240)
+                s.force = row == 2 ? 0.5 : 0.06 + t
+                s.altitude = row == 2 ? 1.25 - t : 1.1
+                s.azimuth_x = 0
+                s.azimuth_y = 1
+                samples.append(s)
+            }
+            _ = bridge.strokeBegin(samples[0], zoom: 3)
+            for start in stride(from: 1, through: 200, by: 4) {
+                _ = bridge.strokeAppend(Array(samples[start..<(start + 4)]))
+            }
+            _ = bridge.strokeEnd()
+        }
+        XCTAssertEqual(bridge.pageStrokeCount(), 3)
+        let width = 810, height = 390
+        let target = makeOffscreenTexture(device: device, width: width, height: height)
+        for surface in [NotatorTokens.PaperSurface.warmAlabaster, .warmCharcoalDark] {
+            page.paperSurface = surface
+            let renderer = try XCTUnwrap(MetalInkRenderer(device: device))
+            let frame = makeFrameState(page: page, camera: CanvasCamera(offset: .zero, zoom: 3),
+                                       viewSize: CGSize(width: width, height: height),
+                                       bridge: bridge, toolSettings: pencil)
+            _ = renderer.renderOffscreen(into: target, state: frame)
+            func contrast(_ x: Int, _ y: Int) -> Int {
+                let paper = Int(readPixel(target, x: x, y: 164).r)
+                return (x..<(x + 40)).reduce(0) {
+                    $0 + abs(paper - Int(readPixel(target, x: $1, y: y).r))
+                } / 40
+            }
+            XCTAssertGreaterThan(contrast(635, 207), contrast(90, 207) + 40)
+            XCTAssertGreaterThan(contrast(635, 325), contrast(90, 325) + 10)
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ))
+            target.getBytes(try XCTUnwrap(context.data), bytesPerRow: width * 4,
+                            from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            let proof = XCTAttachment(image: UIImage(cgImage: try XCTUnwrap(context.makeImage())))
+            proof.name = "Graphite on \(surface)"
+            proof.lifetime = .keepAlways
+            add(proof)
+        }
+    }
+
+    func testGraphitePredictionLiftReloadAndSecondPass() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.pdfAssetId = nil
+        page.pdfPageIndex = nil
+        let bridge = fixture.bridge
+        var pencil = ToolSettings()
+        pencil.activeTool = .pencil
+        pencil.activeStrokeWidthMM = 3
+        bridge.setBrush(pencil.toCBrushConfig(for: .purePaper))
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: page, bridge: bridge, toolSettings: pencil)
+        func tone(_ range: Range<Int>) -> Double {
+            range.reduce(0.0) { $0 + Double(readPixel(target, x: $1, y: 240).r) } / Double(range.count)
+        }
+        let points = stride(from: 100, through: 260, by: 4).map { (Float($0), Float(240)) }
+        _ = drawStroke(bridge: bridge, points: points, tStart: 1, commit: false)
+        var prediction = makeSample(x: 272, y: 240, t: 1.34)
+        prediction.is_predicted = 1
+        XCTAssertGreaterThan(bridge.strokeSetPredicted([prediction]).predicted_vertex_count, 0)
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let live = tone(120..<230)
+        XCTAssertGreaterThan(live, 40)
+        XCTAssertLessThan(live, 195)
+        let seam = tone(257..<263)
+        XCTAssertEqual(seam, live, accuracy: 26)
+        let commit = bridge.strokeEnd()
+        frame.fastStampPageId = page.id
+        frame.fastStampDirtyRect = commit.dirty_rect.cgRect
+        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        let stamped = tone(120..<230)
+        XCTAssertEqual(stamped, live, accuracy: 10)
+        XCTAssertGreaterThan(tone(268..<272), 230)
+        XCTAssertTrue(bridge.saveActivePage())
+        let export = try XCTUnwrap(bridge.exportPageStrokes(pageId: page.id))
+        let line = try XCTUnwrap(export.strokes.first)
+        XCTAssertGreaterThan(line.a, 0.35)
+        XCTAssertLessThan(line.a, 0.9)
+        bridge.close()
+
+        let reopened = NotatorBridge(databaseURL: bridge.databaseURL)
+        defer { reopened.close() }
+        XCTAssertTrue(reopened.openPage(id: page.id))
+        let fresh = try XCTUnwrap(MetalInkRenderer(device: device, pdfStore: fixture.pdfStore))
+        frame = makeFrameState(page: page, bridge: reopened, toolSettings: pencil)
+        _ = fresh.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(tone(120..<230), stamped, accuracy: 5)
+        reopened.setBrush(pencil.toCBrushConfig(for: .purePaper))
+        frame.fastStampDirtyRect = drawStroke(bridge: reopened, points: points, tStart: 2).cgRect
+        frame.fastStampPageId = page.id
+        _ = fresh.renderOffscreen(into: target, state: frame)
+        XCTAssertLessThan(tone(120..<230), stamped - 20)
     }
 
     func testShortPencilLiftUploadsOnlyNewInkInWarmPaperTile() throws {

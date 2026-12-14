@@ -3,6 +3,26 @@ import CoreGraphics
 import Foundation
 import os
 
+extension NotatorInkVertex {
+    // The first three vertices of a Pencil quad define the transform from
+    // nib space to paper. CPU previews must exclude transparent padding.
+    func appendGraphiteSweep(_ b: Self, _ c: Self, to path: CGMutablePath,
+                             scaleX: CGFloat = 1, scaleY: CGFloat = 1) {
+        let transform = CGAffineTransform(
+            a: CGFloat((c.x - b.x) / (c.u - b.u)) * scaleX,
+            b: CGFloat((c.y - b.y) / (c.u - b.u)) * scaleY,
+            c: CGFloat((x - b.x) / (v - b.v)) * scaleX,
+            d: CGFloat((y - b.y) / (v - b.v)) * scaleY,
+            tx: CGFloat((x + c.x) * 0.5) * scaleX,
+            ty: CGFloat((y + c.y) * 0.5) * scaleY
+        )
+        let radius: CGFloat = 1 / 1.28
+        let extent = CGFloat(edge_dist - 1) + radius
+        path.addRoundedRect(in: CGRect(x: -extent, y: -radius, width: 2 * extent, height: 2 * radius),
+                            cornerWidth: radius, cornerHeight: radius, transform: transform)
+    }
+}
+
 extension EraserMode {
     var coreTool: NotatorToolKind {
         switch self {

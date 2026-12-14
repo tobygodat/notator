@@ -4,6 +4,25 @@ import XCTest
 @testable import NotatorApp
 
 final class HandwritingTests: XCTestCase {
+    func testGraphiteSoftnessIsIndependentOfTiltAndPenPresets() {
+        var settings = ToolSettings()
+        settings.activeTool = .pencil
+        settings.pencilTiltToShade = false
+        settings.pencilSoftness = 0.83
+        let first = settings.toCBrushConfig(for: .purePaper)
+        XCTAssertEqual(first.pressure_sensitivity, 0.83)
+        XCTAssertEqual(first.tilt_sensitivity, 0)
+        settings.pressureDynamics = 0
+        settings.smoothing = 0.99
+        settings.pencilTiltToShade = true
+        let second = settings.toCBrushConfig(for: .purePaper)
+        XCTAssertEqual(second.pressure_sensitivity, first.pressure_sensitivity)
+        XCTAssertEqual(second.smoothing, first.smoothing)
+        XCTAssertEqual(second.tilt_sensitivity, 1)
+        settings.cleanInk = false
+        XCTAssertEqual(settings.toCBrushConfig(for: .purePaper).smoothing, 0)
+    }
+
     func testSavedPenRecallsNibSharpness() {
         var settings = ToolSettings()
         settings.tipSharpness = 0.81

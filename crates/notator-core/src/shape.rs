@@ -394,8 +394,8 @@ pub fn fit_shape_with_options(
         }
     }
 
-    // Closed-shape threshold: endpoints must return reasonably close to start.
-    let is_closed = end_gap <= (bbox_diag * 0.32).max(20.0);
+    // A fixed gap allowance closes even an entire missing side on small marks.
+    let is_closed = end_gap <= bbox_diag * 0.32;
     if !is_closed {
         return None;
     }
@@ -830,6 +830,14 @@ mod tests {
         }
         xy.push(*vertices.last().unwrap());
         pts_from_xy(&xy)
+    }
+
+    #[test]
+    fn a_small_open_corner_is_not_a_closed_triangle() {
+        let open = interp_path(&[(0., 0.), (14., 0.), (14., 14.)], 8);
+        assert!(fit_shape(&open).is_none());
+        let closed = interp_path(&[(0., 0.), (20., 0.), (20., 20.), (0., 0.)], 8);
+        assert_eq!(fit_shape(&closed).unwrap().kind, NotatorShapeKind::Triangle);
     }
 
     #[test]

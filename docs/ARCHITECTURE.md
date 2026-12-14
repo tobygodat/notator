@@ -17,7 +17,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 - `crates/notator-core/src/types.rs`: `#[repr(C)]` POD types (`NotatorInputSample`, `NotatorInkVertex`, `NotatorBrushConfig`, `NotatorRect`, `NotatorStrokeUpdateResult`, tool/paper/template enums).
 - `crates/notator-core/src/filter.rs`: Adaptive One-Euro position filter, force and altitude EMA smoothing, and in-place late estimation updates keyed by `estimation_id`.
 - `crates/notator-core/src/spline.rs`: Centripetal Catmull-Rom spline (`alpha = 0.5`) resampled by arc length (~0.75 pt spacing).
-- `crates/notator-core/src/tessellate.rs`: Brush physics and GPU triangle geometry generation (Fountain Pen, Ballpoint, Monoline, Pencil with paper-grain attribute, Highlighter chisel tip, and ephemeral predicted tails).
+- `crates/notator-core/src/tessellate.rs`: Brush physics and GPU triangle geometry generation (Fountain Pen, Ballpoint, Monoline, Pencil with elliptical graphite contact, Highlighter chisel tip, and ephemeral predicted tails).
 - `crates/notator-core/src/scribble.rs`: Zero-ML incremental Scribble-to-Erase detector (direction reversals, path-length compactness, and spatial hit verification against committed strokes).
 - `crates/notator-core/src/shape.rs`: Sub-0.2ms Hold-to-Snap geometric fitter for lines, arrows, circles, ellipses, rectangles, and triangles.
 - `crates/notator-core/src/spatial.rs`: Uniform 2D spatial hash grid (`64 pt` cells) for O(1) eraser hit-testing, precision stroke splitting, lasso selection, Scribble target lookup, and dirty-tile stroke queries.
@@ -57,6 +57,12 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
    - **Layer 1 (Committed Tile Cache)**: Procedural paper and ink use `512x512` tiles. The active page caches paper and committed highlights together, then draws the live marker beneath cached pen and pencil ink. The renderer uses flattened paper during zoom gestures and when both layers would exceed the visible tile budget. On oversized views it restores overlapping ink over a live marker. PDF backgrounds use a cached page texture, with extra detail requested once the camera settles. Ink edits invalidate only the affected ink and highlighter tiles.
    - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. The live highlighter reuses the 512×512 accumulation texture after tile rendering. Active and predicted geometry share a max-blend pass cropped to the visible stroke. The renderer composites the result once beneath ink, using multiply on light paper and PDFs. The Rust mesh uses flat ends and round joins. Each exported marker is a single vector path.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
+
+### Graphite Pencil
+
+Rust maps pressure to tone and a smaller width change. Below 52° altitude the nib progressively stretches along the barrel azimuth. With Tilt to Shade enabled, a majority of the last 12 contacts below 35° suppresses Scribble-to-Erase and Hold-to-Snap. New Pencil strokes store softness in the existing pressure response field and the tilt switch in tilt sensitivity. Earlier Pencil strokes use their saved values with the new renderer. Stroke Smoothing still switches filtering off.
+
+Each six-vertex Pencil quad carries a swept unit disc in nib coordinates. Metal integrates the contact profile over the segment, then converts the graphite deposit to opacity. This keeps corners smooth, lets repeated passes darken the paper, and lets predictions continue without a second cap. Paper grain follows page coordinates and fades at low resolution. Core Graphics previews use the projected outline. Vector PDF export uses projected widths and a single mean opacity per stroke without raster grain.
 
 ### Layer Eraser
 
