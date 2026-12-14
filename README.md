@@ -10,6 +10,10 @@ Notator is an ultra-lightweight, low-latency iPadOS Apple Pencil note-taking app
 - **Native Swift 6 and Metal shell (`ios/`)**: Owns 240Hz `UITouch` capture (`coalescedTouches`, `predictedTouches`, `touchesEstimatedPropertiesUpdated`), Apple Pencil Pro hover, barrel roll, and squeeze interactions, a demand-driven 120Hz `CAMetalLayer` compositor with a 64 MB LRU tile cache, vector PDF export, and SwiftUI floating chrome.
 - **Documentation**: Read [PRODUCT.md](PRODUCT.md) for positioning, [DESIGN.md](DESIGN.md) for the visual system, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module layout and data flow, and [docs/adr/0001-rust-core-swift-metal.md](docs/adr/0001-rust-core-swift-metal.md) for why this stack was chosen.
 
+## Handwritten answers and agent drawing
+
+[Pair a conversation with the open notebook](docs/AGENT_SHARING.md) to check handwritten answers or allow the agent to add undoable drawings. Sharing is off by default. With Bun and Tailscale on your Mac, run `bun plugins/notator/setup.ts` to connect Claude Code, Codex and Claude Desktop.
+
 ## Prerequisites
 
 ### Linux (Omarchy or Ubuntu with `omarchy-apple-dev`)

@@ -1333,6 +1333,13 @@ final class MetalInkCanvasUIView: UIView {
         )
     }
 
+    var activePageScreenFrame: CGRect {
+        CGRect(origin: activePageToScreen(.zero), size: CGSize(
+            width: CGFloat(currentPage.canvasWidthPoints) * camera.zoom,
+            height: CGFloat(currentPage.heightPoints) * camera.zoom
+        ))
+    }
+
     func viewportCenterInActivePage() -> CGPoint {
         let usable = usableViewportRect()
         let localPt = screenToActivePage(CGPoint(x: usable.midX, y: usable.midY))

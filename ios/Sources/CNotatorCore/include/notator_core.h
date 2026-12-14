@@ -438,6 +438,19 @@ NotatorRect notator_page_clear(NotatorEngine *engine);
 uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
 uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
 
+/* Append a bounded batch of page-coordinate paths as one undo step. */
+NotatorRect notator_add_agent_ink(NotatorEngine *engine, const char *page_id, NotatorPoint2D size,
+    const NotatorPoint2D *points, size_t count, const uint32_t *lengths, size_t paths);
+
+/* Only the idle, open page can be captured. The immutable result outlives the
+ * engine and can be drawn on a worker. Borrowed buffers expire on callback return. */
+typedef struct NotatorSnapshot NotatorSnapshot;
+typedef void (*NotatorDrawPath)(void *context, const float *rgba, bool highlighter,
+                                const NotatorPoint2D *points, size_t count, float width);
+NotatorSnapshot *notator_snapshot_new(NotatorEngine *engine, const char *page_id);
+bool notator_snapshot_draw(const NotatorSnapshot *snapshot, void *context, NotatorDrawPath visit);
+void notator_snapshot_free(NotatorSnapshot *snapshot);
+
 /* Exports vector stroke paths for crisp PDF rendering (caller frees via notator_string_free).
  * JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
  *        "pdf_asset_id":null|"...","pdf_page_index":null|0,
