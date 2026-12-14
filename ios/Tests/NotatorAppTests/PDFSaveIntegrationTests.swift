@@ -5,7 +5,7 @@ import XCTest
 
 final class PDFSaveIntegrationTests: XCTestCase {
     @MainActor
-    func testExportImmediatelyAfterEditingImportedPages() throws {
+    func testExportImmediatelyAfterEditingImportedPages() async throws {
         let id = UUID().uuidString
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -70,6 +70,18 @@ final class PDFSaveIntegrationTests: XCTestCase {
             XCTAssertLessThan(pixels[120 * 240 + 20], 60, "Original PDF mark")
             XCTAssertLessThan(pixels[120 * 240 + 120], 160, "Exported ink")
             XCTAssertGreaterThan(pixels[80 * 240 + 120], 235, "Untouched paper")
+
+            let request = PageThumbnailCache.Request(
+                pageID: sourcePage.id, size: pageBounds.size, scale: 1, revision: store.thumbnailRevision
+            )
+            defer { PageThumbnailCache.shared.invalidate(pageId: sourcePage.id) }
+            let preview = await PageThumbnailCache.shared.thumbnail(bridge: storeBridge, request: request)
+            bitmap.setFillColor(gray: 1, alpha: 1)
+            bitmap.fill(pageBounds)
+            bitmap.draw(try XCTUnwrap(preview?.cgImage), in: pageBounds)
+            XCTAssertLessThan(pixels[120 * 240 + 20], 60, "PDF mark in preview")
+            XCTAssertLessThan(pixels[120 * 240 + 120], 160, "Ink in preview")
+            XCTAssertGreaterThan(pixels[80 * 240 + 120], 235, "Untouched paper in preview")
         }
     }
 }

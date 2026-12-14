@@ -832,7 +832,16 @@ final class MetalInkCanvasUIView: UIView {
             metalLayer.drawableSize = CGSize(width: drawableW, height: drawableH)
         }
         handleViewportGeometryChangedIfNeeded()
+        store?.notebookZoom.openIfNeeded(currentNotebookId, coverID: store?.activeNotebook?.firstPageId, canvas: self)
         requestRedraw()
+    }
+
+    var visiblePageFrame: CGRect {
+        let page = activePageLayout.docFrame
+        return CGRect(
+            origin: camera.pageToScreen(page.origin),
+            size: CGSize(width: page.width * camera.zoom, height: page.height * camera.zoom)
+        ).intersection(bounds)
     }
 
     override func safeAreaInsetsDidChange() {
@@ -3364,6 +3373,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        store?.notebookZoom.interruptOpen(on: self)
         // Instant interruption: any touch (Pencil or finger) halts coasting/springing immediately
         if isCameraPhysicsActive {
             stopCameraPhysics()

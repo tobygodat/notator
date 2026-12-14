@@ -73,6 +73,10 @@ public enum NotatorTokens {
     // MARK: - Perceptual Springs & Accessibility Motion (<260ms Snappy UI)
 
     public enum Motion {
+        static let notebookOpen = 0.24
+        static let notebookClose = 0.20
+        static let notebookCurve = (CGPoint(x: 0.32, y: 0.72), CGPoint(x: 0, y: 1))
+
         /// Popover emergence & cross-morph glide (critically damped, zero overshoot).
         public static func popoverIn(reduceMotion: Bool) -> Animation {
             reduceMotion

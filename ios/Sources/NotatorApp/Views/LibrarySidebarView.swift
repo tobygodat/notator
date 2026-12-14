@@ -82,7 +82,6 @@ struct LibrarySidebarView: View {
                 if !store.searchQuery.isEmpty {
                     Button {
                         store.searchQuery = ""
-                        store.applyCurrentFilter()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 16))
@@ -203,12 +202,9 @@ struct LibrarySidebarView: View {
 
                             FlowLayout(spacing: 8) {
                                 ForEach(store.tags) { tag in
-                                    let selected = store.activeFilter == .tag(tag.id)
+                                    let selected = store.sidebarSelection == .tag(tag.id)
                                     Button {
-                                        withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                                            store.activeFilter = selected ? .allNotes : .tag(tag.id)
-                                        }
-                                        store.applyCurrentFilter()
+                                        store.activeFilter = selected ? .allNotes : .tag(tag.id)
                                         onSelectLibraryView()
                                     } label: {
                                         Text("#\(tag.name)")
@@ -222,6 +218,8 @@ struct LibrarySidebarView: View {
                                             )
                                     }
                                     .buttonStyle(NotatorPressButtonStyle())
+                                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: selected)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
                                 }
                             }
                             .padding(.horizontal, 6)
@@ -303,12 +301,9 @@ struct LibrarySidebarView: View {
     }
 
     private func sidebarRow(title: String, symbol: String, count: Int, filter: LibraryFilter) -> some View {
-        let isSelected = store.activeFilter == filter
+        let isSelected = store.sidebarSelection == filter
         return Button {
-            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                store.activeFilter = filter
-            }
-            store.applyCurrentFilter()
+            store.activeFilter = filter
             onSelectLibraryView()
         } label: {
             HStack(spacing: 12) {
@@ -344,6 +339,8 @@ struct LibrarySidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
+        .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: isSelected)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func commitNewFolder() {

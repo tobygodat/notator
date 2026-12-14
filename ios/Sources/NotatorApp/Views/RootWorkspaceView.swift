@@ -26,7 +26,7 @@ public struct RootWorkspaceView: View {
                         LibrarySidebarView(
                             store: store,
                             onSelectLibraryView: {
-                                store.closeActiveNotebookToLibrary()
+                                store.notebookZoom.closeToLibrary(store: store, reduceMotion: reduceMotion)
                             },
                             onNoteCreated: {
                                 withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
@@ -107,7 +107,7 @@ public struct RootWorkspaceView: View {
                                 store: store,
                                 onSelectLibraryView: {
                                     dismissNewNoteSetup()
-                                    store.closeActiveNotebookToLibrary()
+                                    store.notebookZoom.closeToLibrary(store: store, reduceMotion: reduceMotion)
                                     withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                                         isPortraitDrawerOpen = false
                                         drawerDragTranslation = 0
@@ -295,13 +295,17 @@ public struct RootWorkspaceView: View {
     private func detailContent(onToggleSidebar: @escaping () -> Void) -> some View {
         if store.activeNotebook != nil {
             EditorCanvasScreen(store: store, onToggleSidebar: onToggleSidebar)
+                .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
         } else {
             LibraryGridView(
                 store: store,
                 onToggleSidebar: onToggleSidebar,
-                onOpenNotebook: { id in
-                    store.openNotebook(id: id)
-                    withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
+                onOpenNotebook: { id, frame in
+                    // Present the editor at its final width so the outgoing sidebar never covers the title.
+                    withTransaction(\.disablesAnimations, true) {
+                        store.openNotebook(id: id)
+                        guard store.activeNotebook?.id == id else { return }
+                        store.notebookZoom.prepareOpen(id, frame: frame, reduceMotion: reduceMotion)
                         store.columnVisibility = .detailOnly
                         isPortraitDrawerOpen = false
                         drawerDragTranslation = 0

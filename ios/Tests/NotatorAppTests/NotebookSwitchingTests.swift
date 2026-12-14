@@ -1,8 +1,33 @@
+import CNotatorCore
 import SwiftUI
 import XCTest
 @testable import NotatorApp
 
 final class NotebookSwitchingTests: XCTestCase {
+    @MainActor
+    func testNotebookZoomMapsAnOffCenterPageToTheSelectedThumbnail() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1024, height: 1366)
+        let page = CGRect(x: 48, y: 108, width: 900, height: 1120)
+        let card = CGRect(x: 725, y: 450, width: 225, height: 280)
+        let transform = try XCTUnwrap(NotebookZoom.transform(page: page, thumbnail: card, in: bounds))
+        let centered = page.offsetBy(dx: -bounds.midX, dy: -bounds.midY)
+        let result = centered.applying(transform).offsetBy(dx: bounds.midX, dy: bounds.midY)
+        XCTAssertEqual(result, card)
+    }
+
+    @MainActor
+    func testNotebookZoomPreservesAspectRatioForListAndCroppedPages() throws {
+        let page = CGRect(x: 300, y: 120, width: 720, height: 720)
+        let list = CGRect(x: 324, y: 350, width: 36, height: 46)
+        let transform = try XCTUnwrap(NotebookZoom.transform(page: page, thumbnail: list, in: page))
+        XCTAssertEqual(transform.a, transform.d)
+        XCTAssertEqual(transform.a * page.width, list.width)
+        XCTAssertEqual(page.midX + transform.tx, list.midX)
+        XCTAssertEqual(page.midY + transform.ty, list.midY)
+        XCTAssertNil(NotebookZoom.transform(page: .null, thumbnail: list, in: page))
+        XCTAssertNil(NotebookZoom.transform(page: page, thumbnail: .zero, in: page))
+    }
+
     @MainActor
     private func withWorkspace(_ body: @MainActor (NotatorStore, UserDefaults) async throws -> Void) async throws {
         let id = UUID().uuidString
@@ -54,6 +79,75 @@ final class NotebookSwitchingTests: XCTestCase {
     }
 
     @MainActor
+    func testLibraryRoundTripReusesUnchangedPreviewsAndRefreshesAfterWriting() async throws {
+        try await withWorkspace { store, _ in
+            let id = try XCTUnwrap(store.activeNotebook?.id)
+            let page = try XCTUnwrap(store.activePage)
+            let cache = PageThumbnailCache.shared
+            defer { cache.invalidate(pageId: page.id) }
+            let request = PageThumbnailCache.Request(
+                pageID: page.id, size: CGSize(width: 216, height: 280), scale: 2, revision: store.thumbnailRevision
+            )
+            store.closeActiveNotebookToLibrary()
+            let preview = await cache.thumbnail(bridge: store.bridge, request: request)
+            let original = try XCTUnwrap(preview)
+            store.openNotebook(id: id)
+            store.closeActiveNotebookToLibrary()
+            XCTAssertTrue(cache.cached(request) === original)
+            store.openNotebook(id: id)
+            var sample = NotatorInputSample()
+            sample.x = 120
+            sample.y = 200
+            sample.force = 0.6
+            sample.altitude = .pi / 2
+            _ = store.bridge.strokeBegin(sample)
+            _ = store.bridge.strokeEnd()
+            store.refreshUndoRedoState()
+            store.scheduleDebouncedPageSave()
+            store.closeActiveNotebookToLibrary()
+            XCTAssertNil(cache.cached(request))
+            let edited = await cache.thumbnail(bridge: store.bridge, request: request)
+            XCTAssertNotEqual(try XCTUnwrap(edited).pngData(), original.pngData())
+            store.openNotebook(id: id)
+            XCTAssertTrue(store.canUndo)
+            store.performUndo()
+            XCTAssertNil(cache.cached(request))
+        }
+    }
+
+    @MainActor
+    func testReturningToLibraryAppliesSelectedFilterAndSearch() async throws {
+        try await withWorkspace { store, _ in
+            store.createFolder(name: "School")
+            let folderID = try XCTUnwrap(store.folders.first?.id)
+            let id = try XCTUnwrap(store.createNotebook(title: "Calculus", folderId: folderID))
+            store.togglePinNotebook(id: id, currentlyPinned: false)
+            store.createAndAttachTag(name: "math", toNotebookId: id)
+            let tagID = try XCTUnwrap(store.tags.first?.id)
+            for filter in [LibraryFilter.pinned, .folder(folderID), .tag(tagID), .allNotes, .recent] {
+                store.openNotebook(id: id)
+                store.activeFilter = filter
+                store.searchQuery = ""
+                XCTAssertNil(store.sidebarSelection)
+                store.closeActiveNotebookToLibrary()
+                XCTAssertEqual(store.sidebarSelection, filter)
+                let expected = filter == .allNotes || filter == .recent ? 2 : 1
+                XCTAssertEqual(store.notebooks.count, expected)
+                XCTAssertEqual(store.notebooks.first?.id, id)
+                store.searchQuery = "  untitled  "
+                store.applyCurrentFilter()
+                XCTAssertEqual(store.notebooks.count, expected - 1)
+                store.openNotebook(id: id)
+                XCTAssertNil(store.sidebarSelection)
+                XCTAssertEqual(store.activeFilter, filter)
+                store.searchQuery = "CALC"
+                store.closeActiveNotebookToLibrary()
+                XCTAssertEqual(store.notebooks.map(\.id), [id])
+            }
+        }
+    }
+
+    @MainActor
     func testSwitchDoesNotInterruptInkAndRestoresWorkingTools() async throws {
         try await withWorkspace { store, _ in
             let first = try XCTUnwrap(store.activeNotebook?.id)
@@ -74,7 +168,7 @@ final class NotebookSwitchingTests: XCTestCase {
     func testLongTitleAndSwitcherFitInSplitView() async throws {
         try await withWorkspace { store, _ in
             _ = try XCTUnwrap(store.createNotebook(title: "Introduction to matrix methods and linear transformations"))
-            for width: CGFloat in [320, 390, 520, 834] {
+            for width: CGFloat in [320, 390, 519, 520, 600, 724, 834, 1024] {
                 let bar = FloatingTopBar(store: store, availableWidth: width, onToggleSidebar: {})
                 let size = UIHostingController(rootView: bar).sizeThatFits(in: CGSize(width: width, height: 200))
                 XCTAssertLessThanOrEqual(size.width, width, "Title bar at \(width)")
