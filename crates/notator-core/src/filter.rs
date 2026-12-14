@@ -157,7 +157,7 @@ impl OneEuro2D {
             && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
         {
             let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
-            let travel = ((step_d / dt - 108.0) / 252.0).clamp(0.0, 1.0);
+            let travel = (((step_d / dt).min(speed) - 80.0) / 180.0).clamp(0.0, 1.0);
             let (tx, ty) = (0.5 * (px + cx), 0.5 * (py + cy));
             let lag = (x - fx) * tx + (y - fy) * ty;
             let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
