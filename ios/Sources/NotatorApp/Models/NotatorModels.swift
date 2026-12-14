@@ -583,7 +583,6 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         let tiltSensitivity: Float = switch activeTool {
         case .pencil: pencilTiltToShade ? pencilSoftness : 0.0
         case .pen where penTip == .fountain || penTip == .brush || penTip == .ballpoint: tipSharpness
-        case .highlighter: 0.5
         default: 0.0
         }
 
