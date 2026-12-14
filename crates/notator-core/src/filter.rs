@@ -259,14 +259,22 @@ impl StrokeFilter {
         };
         self.last_timestamp = Some(pt.timestamp);
 
+        let mut moving = false;
         if self.smoothing > 1e-3 {
             // Motion thresholds describe the hand moving on the glass.
-            let (fx, fy) = self.pos_filter.filter(pt.x * self.zoom, pt.y * self.zoom, dt);
+            let (x, y) = (pt.x * self.zoom, pt.y * self.zoom);
+            // A stationary dot retains peak force, including provisional readings.
+            // Avoid boosting a transient spike before the corrected force arrives.
+            moving = self.pos_filter.last_pos.is_some_and(|(px, py)| {
+                let (dx, dy) = (x - px, y - py);
+                dx * dx + dy * dy >= 0.25 * 0.25
+            });
+            let (fx, fy) = self.pos_filter.filter(x, y, dt);
             pt.x = fx / self.zoom;
             pt.y = fy / self.zoom;
         }
 
-        self.filter_dynamics_in_place(&mut pt);
+        self.filter_dynamics_in_place(&mut pt, moving);
         pt
     }
 
@@ -315,18 +323,25 @@ impl StrokeFilter {
             pt.y = prev_pos.1 + dy * scale;
         }
 
-        self.filter_dynamics_in_place(&mut pt);
+        self.filter_dynamics_in_place(&mut pt, false);
         pt
     }
 
-    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint) {
+    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint, moving: bool) {
         // Smooth force EMA suppresses Bluetooth packet jitter while tracking fast lift-off drops.
         let base_force_alpha = 0.42 - 0.16 * self.smoothing;
-        let force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
+        let mut force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
             base_force_alpha.max(0.68)
         } else {
             base_force_alpha
         };
+        // Keep the quiet band for sensor chatter. Open the filter for a
+        // deliberate accent or lift so the pressure change lands at the nib.
+        if moving && self.pos_filter.pen_follow > 0.0 && self.force_ema.initialized {
+            let delta = (pt.force - self.force_ema.y).abs();
+            let accent = ((delta - 0.06) / 0.30).clamp(0.0, 1.0);
+            force_alpha += (0.86 - force_alpha) * accent;
+        }
         let alt_alpha = 0.35 - 0.14 * self.smoothing;
         // Azimuth jitters noticeably when Pencil is held upright; strong vector EMA stabilizes nibs.
         let az_alpha = 0.22 - 0.08 * self.smoothing;
