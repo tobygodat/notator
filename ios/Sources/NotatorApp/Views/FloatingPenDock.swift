@@ -1,62 +1,92 @@
 import SwiftUI
 import UIKit
 
-/// Single calm draggable floating pen dock (58pt height, 29pt radius, Bottom-Center default).
-/// Uses `AnyLayout` to preserve view identity and drag velocity across edge snaps,
-/// `@Namespace` `matchedGeometryEffect` liquid sliding active indicators, `44×44pt` minimum hit
-/// targets on every item, and `PopoverAnchorPreferenceKey` bounds for trigger-origin popovers.
+struct MovablePenDock: View {
+    let store: NotatorStore
+    let dock: FloatingPenDock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var drag: DragGesture.Value?
+
+    var body: some View {
+        let preview = drag.map { dock.placement.drag(from: $0.startLocation, to: $0.location) }
+        let moving = preview?.landing ?? dock.placement
+        ZStack {
+            if drag != nil && moving.edge != .floating {
+                Capsule()
+                    .fill(NotatorTokens.accentSubtle)
+                    .overlay(Capsule().strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5))
+                    .frame(width: moving.size.width, height: moving.size.height)
+                    .position(moving.center)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+            FloatingPenDock(store: store, placement: moving)
+                .scaleEffect(drag == nil || reduceMotion ? 1 : 0.97)
+                .highPriorityGesture(reposition)
+                .position(preview?.center ?? moving.center)
+                .accessibilityElement(children: .contain)
+                .accessibilityActions {
+                    ForEach(DockEdge.allCases, id: \.self) { edge in
+                        Button(edge == .floating ? "Float toolbar" : "Dock at \(edge.rawValue)") {
+                            store.activePopover = .none
+                            store.dockEdge = edge
+                        }
+                    }
+                }
+        }
+        .animation(reduceMotion ? nil : NotatorTokens.Motion.dockSnap(reduceMotion: false), value: moving.edge)
+        .animation(reduceMotion ? nil : NotatorTokens.Motion.dockSnap(reduceMotion: false), value: drag == nil)
+    }
+
+    private var reposition: some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .named("NotatorChrome"))
+            .updating($drag) { value, state, transaction in
+                guard !store.isUsingTemporaryEraser else { return }
+                transaction.animation = nil
+                state = value
+            }
+            .onChanged { _ in
+                guard !store.isUsingTemporaryEraser else { return }
+                if store.activePopover != .none { store.activePopover = .none }
+            }
+            .onEnded { value in
+                guard !store.isUsingTemporaryEraser else { return }
+                let landing = dock.placement.drag(from: value.startLocation, to: value.location).landing
+                if landing.edge == .floating { store.floatingDock = landing.fraction(for: landing.center) }
+                store.dockEdge = landing.edge
+            }
+    }
+}
+
 struct FloatingPenDock: View {
     @Bindable var store: NotatorStore
-    let containerSize: CGSize
-    let edge: DockEdge
-    let edgePadding: EdgeInsets
-    let stripReserved: CGFloat
-    private let showsPresets: Bool
-    private let showsDividers: Bool
-    private let spacing: CGFloat
-    private let endPadding: CGFloat
+    let placement: DockPlacement
+    var edge: DockEdge { placement.edge }
+    var stripReserved: CGFloat { placement.strip }
+    private var showsPresets: Bool { placement.showsPresets }
+    private var showsDividers: Bool { placement.showsDividers }
+    private var spacing: CGFloat { placement.spacing }
+    private var endPadding: CGFloat { placement.endPadding }
 
     init(store: NotatorStore, containerSize: CGSize) {
+        let strip = WritingStripState.reservedBottomHeight(
+            for: containerSize, isVisible: store.isWritingStripVisible && store.activePage != nil
+        )
+        self.init(store: store, placement: DockPlacement(
+            container: containerSize, strip: strip, preferred: store.dockEdge, fraction: store.floatingDock,
+            shortcuts: store.toolSettings.penPresets.count(where: { $0.onToolbar == true })
+        ))
+    }
+
+    init(store: NotatorStore, placement: DockPlacement) {
         self.store = store
-        self.containerSize = containerSize
-        stripReserved = WritingStripState.reservedBottomHeight(
-            for: containerSize,
-            isVisible: store.isWritingStripVisible && store.activePage != nil
-        )
-
-        let inset = NotatorTokens.Layout.chromeInset
-        let top = NotatorTokens.Layout.topPillHeight + inset * 2
-        let bottom = inset + stripReserved
-        let sideRoom = containerSize.height - top - bottom
-        let target = NotatorTokens.Layout.minTouchTarget
-        let compactLength = CGFloat(ToolKind.allCases.count + 2) * target
-        let fullLength = compactLength + 4 * target
-
-        // A short window can temporarily displace a side dock without changing the saved edge.
-        edge = !store.dockEdge.isHorizontal && sideRoom < compactLength + 12 ? .bottom : store.dockEdge
-        let axis = edge.isHorizontal ? containerSize.width : sideRoom
-        showsPresets = axis >= fullLength + 12
-        let extra = max(0, axis - (showsPresets ? fullLength : compactLength))
-        let margin = edge.isHorizontal ? min(inset, floor(extra / 4)) : 0
-        edgePadding = EdgeInsets(
-            top: edge == .bottom ? 0 : top,
-            leading: edge == .left ? inset : margin,
-            bottom: edge == .top ? 0 : bottom,
-            trailing: edge == .right ? inset : margin
-        )
-
-        // Compress whitespace and separators before sacrificing any 44pt touch targets.
-        let spare = extra - 2 * margin
-        endPadding = min(10, spare / 2)
-        showsDividers = spare >= 50
-        let gaps: CGFloat = (showsPresets ? 10 : 6) + (showsDividers ? 2 : 0)
-        spacing = min(4, (spare - 2 * endPadding - (showsDividers ? 18 : 0)) / gaps)
+        self.placement = placement
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Namespace private var dockNamespace
-    @State private var dragOffset: CGSize = .zero
 
     private var isHorizontal: Bool { edge.isHorizontal }
     private var currentSurface: NotatorTokens.PaperSurface {
@@ -77,8 +107,14 @@ struct FloatingPenDock: View {
             height: isHorizontal ? NotatorTokens.Layout.penDockHeight : nil
         )
         .floatingPillSurface(cornerRadius: NotatorTokens.Layout.penDockRadius)
-        .offset(dragOffset)
-        .gesture(dockRepositionGesture)
+        .overlay(alignment: isHorizontal ? .top : .leading) {
+            Capsule()
+                .fill(NotatorTokens.borderHairlineHighContrast)
+                .frame(width: isHorizontal ? 28 : 3, height: isHorizontal ? 3 : 28)
+                .padding(isHorizontal ? .top : .leading, 3)
+                .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -86,6 +122,7 @@ struct FloatingPenDock: View {
         ForEach(ToolKind.allCases) { tool in
             toolButton(tool)
         }
+        shortcutButtons
         if showsDividers { dockDivider }
 
         if showsPresets {
@@ -100,6 +137,46 @@ struct FloatingPenDock: View {
             quickColorDot(slot: currentColorSlot)
             if showsDividers { dockDivider }
             quickSizeDot(slot: min(2, max(0, store.toolSettings.selectedQuickSizeSlot)))
+        }
+    }
+
+    @ViewBuilder
+    private var shortcutButtons: some View {
+        let pens = store.toolSettings.penPresets
+        let pinned = pens.indices.filter { pens[$0].onToolbar == true }
+        let slots = placement.shortcutSlots
+        let visible = pinned.count > slots ? max(0, slots - 1) : slots
+        ForEach(pinned.prefix(visible), id: \.self) { index in
+            let pen = pens[index]
+            let selected = store.toolSettings.isUsingPen(at: index)
+            Button { store.applyPenPreset(at: index) } label: {
+                Image(systemName: pen.penTip == .fountain ? "fountainpen.tip" : "pencil.tip")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                    .overlay(alignment: .bottom) {
+                        Capsule().fill(pen.color(on: currentSurface))
+                            .frame(width: 20, height: min(6, max(1, CGFloat(pen.widthMm) * 4)))
+                            .offset(y: 7)
+                    }
+                    .frame(width: 44, height: 44)
+                    .background(selected ? NotatorTokens.accentSubtle : .clear, in: Circle())
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(NotatorPressButtonStyle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityLabel("\(pen.name), \(pen.penTip.displayName), \(StrokeWidthControl.label(pen.widthMm))")
+        }
+        if slots > 0 && pinned.count > slots {
+            Menu {
+                ForEach(pinned.dropFirst(visible), id: \.self) { index in
+                    Button(pens[index].name) { store.applyPenPreset(at: index) }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(NotatorTokens.inkSecondary)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("More pinned pens")
         }
     }
 
@@ -280,47 +357,10 @@ struct FloatingPenDock: View {
         }
         .buttonStyle(NotatorPressButtonStyle())
         .popoverAnchor(.sizeSlot(slot))
-        .accessibilityLabel(String(format: "Stroke width %.1f millimeters", mm))
+        .accessibilityLabel("Stroke width \(StrokeWidthControl.label(mm))")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    // MARK: - Momentum-Projected Edge Snapping (Bottom / Left / Right / Top)
-
-    private var dockRepositionGesture: some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .named("NotatorChrome"))
-            .onChanged { value in
-                guard !store.isUsingTemporaryEraser else { return }
-                if store.activePopover != .none {
-                    withAnimation(NotatorTokens.Motion.popoverOut(reduceMotion: reduceMotion)) {
-                        store.activePopover = .none
-                    }
-                }
-                dragOffset = value.translation
-            }
-            .onEnded { value in
-                guard dragOffset != .zero else { return }
-                let projectedX = value.location.x + NotatorTokens.Motion.project(velocity: value.velocity.width)
-                let projectedY = value.location.y + NotatorTokens.Motion.project(velocity: value.velocity.height)
-
-                let distBottom = abs(containerSize.height - stripReserved - projectedY)
-                let distTop = abs(projectedY)
-                let distLeft = abs(projectedX)
-                let distRight = abs(containerSize.width - projectedX)
-
-                let candidates: [(DockEdge, CGFloat)] = [
-                    (.bottom, distBottom),
-                    (.left, distLeft),
-                    (.right, distRight),
-                    (.top, distTop),
-                ]
-                let nextEdge = candidates.min(by: { $0.1 < $1.1 })?.0 ?? .bottom
-
-                withAnimation(reduceMotion ? nil : NotatorTokens.Motion.dockSnap(reduceMotion: false)) {
-                    store.dockEdge = nextEdge
-                    dragOffset = .zero
-                }
-            }
-    }
 }
 
 // Keep the hold local to the 44 pt dock target. UIKit can distinguish a finger
