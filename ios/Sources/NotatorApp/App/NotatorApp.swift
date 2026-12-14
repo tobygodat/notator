@@ -11,6 +11,8 @@ public struct NotatorApplication: App {
         WindowGroup {
             RootWorkspaceView(store: store)
                 .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .background { store.agentShare?.pause() }
+                    if newPhase == .active { store.agentShare?.resume() }
                     if newPhase == .background && store.isBenchmarkRunning { store.cancelBenchmark() }
                     if newPhase != .active {
                         store.saveWorkspacePreferences()

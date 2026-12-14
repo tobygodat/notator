@@ -92,13 +92,27 @@ public final class NotatorStore {
 
     // MARK: - Active Editor State
 
-    public var activeNotebook: NotebookDetail? = nil
+    var agentShare: AgentShare?
+    var showingAgentSheet = false
+    public var activeNotebook: NotebookDetail? = nil {
+        didSet {
+            guard let agentShare else { return }
+            if activeNotebook?.id != oldValue?.id {
+                agentShare.stop()
+            } else {
+                agentShare.publish()
+            }
+        }
+    }
     private(set) var scratchPaper: NotatorStore?
     @ObservationIgnored private weak var scratchOwner: NotatorStore?
     var isScratchPaper: Bool { scratchOwner != nil }
     public var activePageIndex: Int = 0 {
         didSet {
-            if activePageIndex != oldValue { spaceInsertionPageID = nil }
+            if activePageIndex != oldValue {
+                spaceInsertionPageID = nil
+                agentShare?.publish()
+            }
         }
     }
 
@@ -899,6 +913,7 @@ public final class NotatorStore {
     public func clearActivePage() {
         guard commitActivePageOpenIfNeeded() else { return }
         let dirty = bridge.clearPage()
+        agentShare?.publish()
         flushPendingPageSave(force: true)
         canvasView?.invalidateDirtyRect(dirty, pageId: activePage?.id)
         writingStripView?.requestRedraw()
@@ -1491,6 +1506,7 @@ public final class NotatorStore {
     /// Coalesces rapid pen lifts over a 150ms window with a 750ms max-wait bound so continuous
     /// writing stays durable without encoding or SQLite I/O on `@MainActor`.
     public func scheduleDebouncedPageSave() {
+        agentShare?.markEdited()
         let now = ProcessInfo.processInfo.systemUptime
         hasPendingPageSave = true
         if firstDirtySaveUptime == nil {
@@ -1540,6 +1556,7 @@ public final class NotatorStore {
         pendingSaveTask = nil
         firstDirtySaveUptime = nil
         guard force || hasPendingPageSave || bridge.hasPendingSaves() else { return }
+        if hasPendingPageSave { agentShare?.publish() }
         hasPendingPageSave = false
         let ok = bridge.flushSaves()
         publishThumbnailInvalidation()
@@ -1557,6 +1574,7 @@ public final class NotatorStore {
     }
 
     private func enqueueActivePageSaveNow() {
+        agentShare?.publish()
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
         hasPendingPageSave = false
@@ -1882,6 +1900,7 @@ public final class NotatorStore {
             cancelPencilLatencyRecording()
         }
         saveWorkspacePreferences()
+        agentShare?.stop()
         isBenchmarkRunning = true
         benchmarkProgressText = "Preparing 200-stroke page…"
         benchmarkRunner.start(

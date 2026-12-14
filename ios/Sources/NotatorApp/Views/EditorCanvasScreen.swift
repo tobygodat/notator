@@ -61,6 +61,7 @@ struct EditorCanvasScreen: View {
     }
 
     private var chromeOpacity: Double {
+        if store.agentShare?.selecting == true { return 0 }
         if store.focusMode { return 0.0 }
         if store.isChromeAutoFaded { return 0.22 }
         return 1.0
@@ -217,6 +218,14 @@ struct EditorCanvasScreen: View {
                     VStack {
                         HStack {
                             Spacer()
+                            if let share = store.agentShare {
+                                Button("Stop Sharing", systemImage: "stop.circle") { share.stop() }
+                                    .labelStyle(.iconOnly)
+                                    .frame(width: 48, height: 48)
+                                    .foregroundStyle(NotatorTokens.accentText)
+                                    .floatingPillSurface(cornerRadius: 24)
+                                    .padding(.top, NotatorTokens.Layout.chromeInset)
+                            }
                             Button {
                                 withAnimation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion)) {
                                     store.restoreWritingControls()
@@ -415,6 +424,13 @@ struct EditorCanvasScreen: View {
                     onImportPDFPages: { isPDFAppendImporterPresented = true }
                 )
             }
+            .overlay {
+                if let share = store.agentShare, share.selecting {
+                    AnswerSelectionOverlay(store: store, share: share)
+                        .onChange(of: store.activePage?.id) { share.selecting = false }
+                        .onDisappear { share.selecting = false }
+                }
+            }
         }
         .fileImporter(
             isPresented: $isPDFAppendImporterPresented,
@@ -439,6 +455,9 @@ struct EditorCanvasScreen: View {
             if let error = store.pdfImportError {
                 Text(error)
             }
+        }
+        .sheet(isPresented: $store.showingAgentSheet) {
+            AgentSharingSheet(store: store)
         }
         .sheet(item: $shareSheetURL) { item in
             ActivityShareSheet(items: [item.url])

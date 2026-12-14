@@ -744,3 +744,84 @@ public final class NotatorBridge {
             .appendingPathComponent("notator.sqlite")
     }
 }
+
+// Rust retains immutable point buffers, never the engine. Each draw owns its callback context.
+final class InkSnapshot: @unchecked Sendable {
+    private let raw: OpaquePointer
+
+    fileprivate init(_ raw: OpaquePointer) { self.raw = raw }
+
+    deinit { notator_snapshot_free(raw) }
+
+    private final class Painter {
+        let cg: CGContext
+        let dark: Bool
+
+        init(_ cg: CGContext, dark: Bool) {
+            self.cg = cg
+            self.dark = dark
+        }
+
+        func paint(_ color: UnsafePointer<Float>, _ marker: Bool,
+                   _ points: UnsafeBufferPointer<NotatorPoint2D>, _ width: Float) {
+            let rgb = marker ? (color[0], color[1], color[2]) :
+                NotatorTokens.adaptInkRGB(r: color[0], g: color[1], b: color[2], paperIsDark: dark)
+            cg.setBlendMode(marker ? (dark ? .screen : .multiply) : .normal)
+            cg.setStrokeColor(red: CGFloat(rgb.0), green: CGFloat(rgb.1), blue: CGFloat(rgb.2), alpha: CGFloat(color[3]))
+            cg.setLineWidth(max(0.5, CGFloat(width)))
+            let start = CGPoint(x: CGFloat(points[0].x), y: CGFloat(points[0].y))
+            cg.move(to: start)
+            if points.count == 1 { cg.addLine(to: start) }
+            for point in points.dropFirst() {
+                cg.addLine(to: CGPoint(x: CGFloat(point.x), y: CGFloat(point.y)))
+            }
+            cg.strokePath()
+        }
+    }
+
+    func draw(in cg: CGContext, dark: Bool) -> Bool {
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        let painter = Painter(cg, dark: dark)
+        return withExtendedLifetime(painter) {
+            notator_snapshot_draw(raw, Unmanaged.passUnretained(painter).toOpaque()) { ctx, color, marker, ptr, count, width in
+                guard let ctx, let color, let ptr, count > 0 else { return }
+                Unmanaged<Painter>.fromOpaque(ctx).takeUnretainedValue().paint(
+                    color, marker, UnsafeBufferPointer(start: ptr, count: count), width
+                )
+            }
+        }
+    }
+}
+
+extension NotatorBridge {
+    func snapshot(pageID: String) -> InkSnapshot? {
+        guard let engine else { return nil }
+        return pageID.withCString { notator_snapshot_new(engine, $0).map(InkSnapshot.init) }
+    }
+
+    func addAgentInk(page: PageSummary, paths: [[[Float]]], region: CGRect? = nil) -> NotatorRect? {
+        guard let engine, (1...32).contains(paths.count) else { return nil }
+        var points: [NotatorPoint2D] = []
+        var lengths: [UInt32] = []
+        let size = NotatorPoint2D(x: page.canvasWidthPoints, y: page.heightPoints)
+        let bounds = CGRect(x: 0, y: 0, width: CGFloat(size.x), height: CGFloat(size.y))
+        let target = region ?? bounds
+        guard !target.isEmpty, bounds.contains(target) else { return nil }
+        for path in paths {
+            guard (2...512).contains(path.count), points.count + path.count <= 1024 else { return nil }
+            lengths.append(UInt32(path.count))
+            for point in path {
+                guard point.count == 2, (0...1).contains(point[0]), (0...1).contains(point[1]) else { return nil }
+                points.append(NotatorPoint2D(
+                    x: Float(target.minX + CGFloat(point[0]) * target.width),
+                    y: Float(target.minY + CGFloat(point[1]) * target.height)
+                ))
+            }
+        }
+        let dirty = page.id.withCString { notator_add_agent_ink(engine, $0, size, points, points.count, lengths, lengths.count) }
+        return dirty.cgRect.isNull ? nil : dirty
+    }
+}
