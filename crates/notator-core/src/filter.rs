@@ -82,6 +82,11 @@ impl OneEuro2D {
     }
 
     pub fn filter(&mut self, x: f32, y: f32, dt: f32) -> (f32, f32) {
+        let (fx, fy, _) = self.filter_with_motion(x, y, dt);
+        (fx, fy)
+    }
+
+    fn filter_with_motion(&mut self, x: f32, y: f32, dt: f32) -> (f32, f32, bool) {
         let Some((prev_x, prev_y)) = self.last_pos else {
             self.last_pos = Some((x, y));
             self.dir_anchor = Some((x, y));
@@ -90,7 +95,7 @@ impl OneEuro2D {
             self.corner_boost = 0.0;
             self.dx_filter.filter(0.0, 1.0);
             self.dy_filter.filter(0.0, 1.0);
-            return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0));
+            return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0), false);
         };
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
         let step_dx = x - prev_x;
@@ -109,7 +114,8 @@ impl OneEuro2D {
         // sharp letter corners (`w`, `v`, `z`, `L`) while eliminating post-corner leg bowing.
         let previous_step = self.last_step_dir;
         self.corner_boost *= 0.62;
-        if step_d >= 0.25 {
+        let moving = step_d >= 0.25;
+        if moving {
             let cur_step = (step_dx / step_d, step_dy / step_d);
             let step_consistent = self
                 .last_step_dir
@@ -153,18 +159,23 @@ impl OneEuro2D {
         let fy = self.y_filter.filter(y, a);
         // Release only forward lag, along the bisector of two consistent steps.
         // Feed the correction back so a sudden stop cannot snap the tip backward.
-        if self.pen_follow > 0.0 && step_d >= 0.25
+        if self.pen_follow > 0.0 && moving
             && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
         {
             let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
-            let travel = ((step_d / dt - 108.0) / 252.0).clamp(0.0, 1.0);
+            // The velocity EMA lags at takeoff and can cancel out on tight loops.
+            // Preserve fast strokes there and ease in earlier on sustained motion.
+            let instant = step_d / dt;
+            let brisk = (instant - 108.0) / 252.0;
+            let sustained = (instant.min(0.5 * (instant + speed)) - 90.0) / 180.0;
+            let travel = brisk.max(sustained).clamp(0.0, 1.0);
             let (tx, ty) = (0.5 * (px + cx), 0.5 * (py + cy));
             let lag = (x - fx) * tx + (y - fy) * ty;
             let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
             self.x_filter.y += advance * tx;
             self.y_filter.y += advance * ty;
         }
-        (self.x_filter.y, self.y_filter.y)
+        (self.x_filter.y, self.y_filter.y, moving)
     }
 
     pub fn reset(&mut self) {
@@ -259,19 +270,22 @@ impl StrokeFilter {
         };
         self.last_timestamp = Some(pt.timestamp);
 
+        let mut moving = false;
         if self.smoothing > 1e-3 {
             // Motion thresholds describe the hand moving on the glass.
-            let (fx, fy) = self.pos_filter.filter(pt.x * self.zoom, pt.y * self.zoom, dt);
+            let (x, y) = (pt.x * self.zoom, pt.y * self.zoom);
+            let (fx, fy, advanced) = self.pos_filter.filter_with_motion(x, y, dt);
+            moving = advanced;
             pt.x = fx / self.zoom;
             pt.y = fy / self.zoom;
         }
 
-        self.filter_dynamics_in_place(&mut pt);
+        self.filter_dynamics_in_place(&mut pt, moving);
         pt
     }
 
     pub(crate) fn enable_pen_response(&mut self) {
-        self.pos_filter.pen_follow = 0.86 * (1.0 - self.smoothing);
+        self.pos_filter.pen_follow = 0.80 * (1.0 - self.smoothing * self.smoothing);
     }
 
     /// Filters a UIKit ephemeral predicted sample on a transient clone of the active filter.
@@ -315,18 +329,25 @@ impl StrokeFilter {
             pt.y = prev_pos.1 + dy * scale;
         }
 
-        self.filter_dynamics_in_place(&mut pt);
+        self.filter_dynamics_in_place(&mut pt, false);
         pt
     }
 
-    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint) {
+    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint, moving: bool) {
         // Smooth force EMA suppresses Bluetooth packet jitter while tracking fast lift-off drops.
         let base_force_alpha = 0.42 - 0.16 * self.smoothing;
-        let force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
+        let mut force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
             base_force_alpha.max(0.68)
         } else {
             base_force_alpha
         };
+        // Open the filter for a moving accent or lift. Stationary dots retain
+        // peak force, so boosting provisional readings can overfill a tap.
+        if moving && self.pos_filter.pen_follow > 0.0 && self.force_ema.initialized {
+            let delta = (pt.force - self.force_ema.y).abs();
+            let accent = ((delta - 0.06) / 0.30).clamp(0.0, 1.0);
+            force_alpha += (0.86 - force_alpha) * accent;
+        }
         let alt_alpha = 0.35 - 0.14 * self.smoothing;
         // Azimuth jitters noticeably when Pencil is held upright; strong vector EMA stabilizes nibs.
         let az_alpha = 0.22 - 0.08 * self.smoothing;
