@@ -28,7 +28,7 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertLessThanOrEqual(fitted.width + insets.leading + insets.trailing, width, "Editor width \(width)")
             XCTAssertGreaterThanOrEqual(fitted.width, (width >= 520 ? 11 : 7) * 44)
             XCTAssertEqual(fitted.height, 58)
-            let topBar = FloatingTopBar(store: store, availableWidth: width, onToggleSidebar: {})
+            let topBar = FloatingTopBar(store: store, availableWidth: width, reservesSidebarToggle: true)
             XCTAssertLessThanOrEqual(UIHostingController(rootView: topBar).sizeThatFits(in: size).width, width)
             if width == 834 { XCTAssertEqual(fitted.width, 570) }
         }
