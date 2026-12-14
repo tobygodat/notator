@@ -14,6 +14,8 @@ Notator is an ultra-lightweight, low-latency iPadOS Apple Pencil note-taking app
 
 [Pair a conversation with the open notebook](docs/AGENT_SHARING.md) to check handwritten answers or allow the agent to add undoable drawings. Sharing is off by default. With Bun and Tailscale on your Mac, run `bun plugins/notator/setup.ts` to connect Claude Code, Codex and Claude Desktop.
 
+For hosted chats, see [Cloud chats with Executor](docs/AGENT_SHARING.md#cloud-chats-with-executor).
+
 ## Prerequisites
 
 ### Linux (Omarchy or Ubuntu with `omarchy-apple-dev`)
