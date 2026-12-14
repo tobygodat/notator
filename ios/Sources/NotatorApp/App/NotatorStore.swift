@@ -63,7 +63,10 @@ public final class NotatorStore {
     private static func positionKey(_ id: String) -> String { "notator.position.\(id)" }
 
     public let bridge: NotatorBridge
+    public let coordinator: NotatorLibraryCoordinator
     private let defaults: UserDefaults
+    private let preferencesSync: PreferencesSyncController?
+    private var isApplyingRemotePreferences = false
     let renderer: MetalInkRenderer?
 
     // Weak reference to live canvas view for dirty-rect invalidation & zoom reset
@@ -138,7 +141,7 @@ public final class NotatorStore {
             if let scratchPaper, scratchPaper.toolSettings != toolSettings {
                 scratchPaper.toolSettings = toolSettings
             }
-            guard settingsWrite == nil else { return }
+            guard !isApplyingRemotePreferences, settingsWrite == nil else { return }
             // Combine mutations from applying a preset and keep encoding outside input delivery.
             settingsWrite = Task { [weak self] in
                 guard !Task.isCancelled else { return }
@@ -149,7 +152,12 @@ public final class NotatorStore {
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
     private(set) var previousTool: ToolKind = .eraser
     public var dockEdge: DockEdge = .bottom {
-        didSet { defaults.set(dockEdge.rawValue, forKey: Self.dockKey) }
+        didSet {
+            defaults.set(dockEdge.rawValue, forKey: Self.dockKey)
+            if !isApplyingRemotePreferences && !isScratchPaper {
+                preferencesSync?.pushDockEdge(dockEdge)
+            }
+        }
     }
 
     public var canUndo: Bool = false
@@ -216,12 +224,14 @@ public final class NotatorStore {
 
     // Persistence error state (surfaced when a background autosave or flush barrier fails)
     public var lastSaveError: String? = nil
+    public var backupError: String? = nil
 
     private struct PendingPencilLatencyStart {
         let requestedMode: CanvasInputLoopMode
         weak var outgoingCanvas: MetalInkCanvasUIView?
     }
 
+    @ObservationIgnored private(set) var hasUnmirroredLocalScratchEdits: Bool = false
     private var whisperDismissTask: Task<Void, Never>?
     private var pendingSaveTask: Task<Void, Never>?
     private var hasPendingPageSave: Bool = false
@@ -254,9 +264,20 @@ public final class NotatorStore {
         return nb.pages[activePageIndex]
     }
 
-    public init(bridge: NotatorBridge = NotatorBridge(), defaults: UserDefaults = .standard) {
+    public init(
+        bridge: NotatorBridge = NotatorBridge(),
+        defaults: UserDefaults = .standard,
+        coordinator: NotatorLibraryCoordinator? = nil,
+        preferencesSync: PreferencesSyncController? = nil
+    ) {
         self.defaults = defaults
         self.bridge = bridge
+        self.coordinator = coordinator ?? (
+            bridge.usesDefaultDatabase ? .shared : NotatorLibraryCoordinator(pdfStore: nil)
+        )
+        self.preferencesSync = preferencesSync ?? (
+            bridge.usesDefaultDatabase ? PreferencesSyncController() : nil
+        )
         self.renderer = MetalInkRenderer()
         if let data = defaults.data(forKey: Self.toolsKey),
            let settings = try? PropertyListDecoder().decode(ToolSettings.self, from: data) {
@@ -280,15 +301,36 @@ public final class NotatorStore {
             self?.canvasView?.requestRedraw()
             self?.writingStripView?.requestRedraw()
         }
+        self.preferencesSync?.onRemoteUpdate = { [weak self] remoteTools, remoteDock in
+            guard let self else { return }
+            self.settingsWrite?.cancel()
+            self.settingsWrite = nil
+            self.isApplyingRemotePreferences = true
+            defer { self.isApplyingRemotePreferences = false }
+            if let remoteTools, self.savedToolSettings != remoteTools {
+                self.savedToolSettings = remoteTools
+                if let data = try? PropertyListEncoder().encode(remoteTools) {
+                    self.defaults.set(data, forKey: Self.toolsKey)
+                }
+                self.syncBrush()
+            }
+            if let remoteDock, self.dockEdge != remoteDock {
+                self.dockEdge = remoteDock
+            }
+        }
+        self.preferencesSync?.pullRemotePreferences()
         registerLifecycleSaveObservers()
+        self.coordinator.register(self)
+        self.coordinator.pruneOrphanedPDFs(using: bridge)
         reloadLibrary()
 
         // Open the most recent notebook on cold launch, or create a clean first note
         let lastID = defaults.string(forKey: Self.notebookKey)
         if let first = notebooks.first(where: { $0.id == lastID }) ?? notebooks.first {
             openNotebook(id: first.id)
-        } else {
-            createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted)
+        } else if let blankId = createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted) {
+            // Suppress syncing untouched cold-launch blank notes so fresh installs don't pollute iCloud.
+            _ = bridge.setNotebookAutoBlank(id: blankId, isAutoBlank: true)
         }
     }
 
@@ -296,7 +338,9 @@ public final class NotatorStore {
     // but keep its database outside the document so normal export cannot include private notes.
     private init(scratchFor owner: NotatorStore, database: URL) {
         bridge = NotatorBridge(databaseURL: database)
+        coordinator = owner.coordinator
         defaults = owner.defaults
+        preferencesSync = nil
         renderer = owner.renderer
         scratchOwner = owner
         toolSettings = owner.toolSettings
@@ -329,6 +373,50 @@ public final class NotatorStore {
         scratchPaper = paper
     }
 
+    /// Mirrors the currently open scratch paper's committed strokes into the main DB's
+    /// `scratch_sheets` table so iCloud sync stays current on backgrounding, autosave, and close.
+    /// Returns `false` if an open scratch paper failed to read or mirror into the main DB.
+    @discardableResult
+    func mirrorOpenScratchPaperToMainDB() -> Bool {
+        guard !isScratchPaper, let paper = scratchPaper else { return true }
+        guard paper.hasUnmirroredLocalScratchEdits else { return true }
+        guard let nbId = activeNotebook?.id,
+              let scratchPage = paper.activePage,
+              let blob = paper.bridge.syncReadRecordBlob(recordType: "Page", recordId: scratchPage.id)
+        else { return false }
+        guard bridge.upsertScratchSheet(
+            notebookId: nbId,
+            widthPt: scratchPage.widthPoints,
+            heightPt: scratchPage.heightPoints,
+            strokesBlob: blob
+        ) else {
+            return false
+        }
+        paper.hasUnmirroredLocalScratchEdits = false
+        coordinator.cloudSync.notifyLocalChanges()
+        return true
+    }
+
+    private func closeScratchPaperWithoutMirroring() {
+        guard let paper = scratchPaper else { return }
+        paper.canvasView?.tearDownInputLoops()
+        paper.bridge.close()
+        scratchPaper = nil
+    }
+
+    /// Updates or closes an open scratch paper when a remote CloudKit `ScratchSheet` upsert or delete arrives.
+    func handleRemoteScratchUpdate(notebookId: String, deleted: Bool) {
+        guard !isScratchPaper, activeNotebook?.id == notebookId else { return }
+        if deleted {
+            closeScratchPaperWithoutMirroring()
+            return
+        }
+        guard let paper = scratchPaper, !paper.isMainCanvasStrokeActive else { return }
+        // Reopen cleanly from the freshly updated local scratch file without mirroring stale ink back.
+        closeScratchPaperWithoutMirroring()
+        openScratchPaper()
+    }
+
     @discardableResult
     func closeScratchPaper() -> Bool {
         guard let paper = scratchPaper else { return true }
@@ -340,6 +428,9 @@ public final class NotatorStore {
             return false
         }
         paper.canvasView?.tearDownInputLoops()
+        mirrorOpenScratchPaperToMainDB()
+        _ = paper.bridge.checkpointStorage()
+        paper.bridge.close()
         scratchPaper = nil
         return true
     }
@@ -423,6 +514,9 @@ public final class NotatorStore {
         settingsWrite = nil
         guard !isBenchmarkRunning, let data = try? PropertyListEncoder().encode(savedToolSettings) else { return }
         defaults.set(data, forKey: Self.toolsKey)
+        if !isApplyingRemotePreferences && !isScratchPaper {
+            preferencesSync?.pushToolSettings(savedToolSettings)
+        }
     }
 
     func position(for notebookID: String) -> NotebookPosition? {
@@ -535,6 +629,9 @@ public final class NotatorStore {
 
         reloadLibrary()
         openNotebook(id: newId)
+        if !isScratchPaper {
+            coordinator.notifyLibraryDidChange(from: self)
+        }
         return newId
     }
 
@@ -579,6 +676,11 @@ public final class NotatorStore {
         if commitActivePageOpenIfNeeded() {
             canvasRevision &+= 1
         }
+        if !isScratchPaper {
+            for assetId in Set(detail.pages.compactMap(\.pdfAssetId)) {
+                coordinator.cloudSync.ensurePDFAssetAvailable(assetId: assetId)
+            }
+        }
     }
 
     public func closeActiveNotebookToLibrary() {
@@ -609,6 +711,7 @@ public final class NotatorStore {
                 activeNotebook?.title = cleaned
             }
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -618,6 +721,7 @@ public final class NotatorStore {
                 activeNotebook?.isPinned = !currentlyPinned
             }
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -627,6 +731,7 @@ public final class NotatorStore {
                 activeNotebook?.folderId = folderId
             }
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -634,6 +739,7 @@ public final class NotatorStore {
         guard id != benchmarkRunner.benchmarkNotebookId else { return }
         if bridge.duplicateNotebook(id: id) != nil {
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -653,7 +759,9 @@ public final class NotatorStore {
                 activeNotebook = nil
                 restoreWritingControls()
             }
+            coordinator.pruneOrphanedPDFs(using: bridge)
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -662,6 +770,7 @@ public final class NotatorStore {
         guard !cleaned.isEmpty else { return }
         if bridge.createFolder(name: cleaned) != nil {
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -671,6 +780,7 @@ public final class NotatorStore {
                 activeFilter = .allNotes
             }
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
         }
     }
 
@@ -686,6 +796,7 @@ public final class NotatorStore {
         if activeNotebook?.id == notebookId {
             activeNotebook = bridge.getNotebookDetail(id: notebookId)
         }
+        coordinator.notifyLibraryDidChange(from: self)
     }
 
     public func toggleTag(_ tag: TagItem, onNotebook notebook: NotebookItem) {
@@ -696,6 +807,7 @@ public final class NotatorStore {
             _ = bridge.addTag(notebookId: notebook.id, tagId: tag.id)
         }
         reloadLibrary()
+        coordinator.notifyLibraryDidChange(from: self)
     }
 
     // MARK: - Page Management
@@ -788,6 +900,9 @@ public final class NotatorStore {
         canvasView?.updateDocument(pages: notebook.pages, activePage: page)
         canvasView?.revealRightMargin(addedWidth: CGFloat(added))
         markThumbnailsDirty(pageId: page.id)
+        if !isScratchPaper {
+            coordinator.notifyLibraryDidChange(from: self)
+        }
     }
 
     public func addPageFromPullGesture() {
@@ -830,6 +945,9 @@ public final class NotatorStore {
             }
         }
         reloadLibrary()
+        if !isScratchPaper {
+            coordinator.notifyLibraryDidChange(from: self)
+        }
     }
 
     public func addPageToActiveNotebook(
@@ -874,6 +992,9 @@ public final class NotatorStore {
             }
         }
         reloadLibrary()
+        if !isScratchPaper {
+            coordinator.notifyLibraryDidChange(from: self)
+        }
     }
 
     public func updateActivePageAppearance(
@@ -894,6 +1015,9 @@ public final class NotatorStore {
         writingStripView?.requestRedraw()
         markThumbnailsDirty(pageId: current.id)
         reloadLibrary()
+        if !isScratchPaper {
+            coordinator.notifyLibraryDidChange(from: self)
+        }
     }
 
     public func clearActivePage() {
@@ -916,7 +1040,9 @@ public final class NotatorStore {
         do {
             let info = try PDFDocumentStore.shared.importPDF(from: url)
             guard let firstSize = info.pageSizes.first else {
-                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                if info.wasNewlyCreated {
+                    PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                }
                 pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
                 showWhisper("PDF import failed")
                 return
@@ -937,12 +1063,21 @@ public final class NotatorStore {
                 heightPt: Float(firstSize.height)
             ),
             let firstPageId = bridge.getNotebookDetail(id: newId)?.pages.first?.id else {
-                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                if info.wasNewlyCreated {
+                    PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                }
                 pdfImportError = bridge.lastError() ?? "Could not create notebook for PDF."
                 showWhisper("PDF import failed")
                 return
             }
 
+            _ = bridge.upsertPDFAsset(
+                assetId: info.assetId,
+                sha256: info.sha256,
+                byteSize: info.byteSize,
+                pageCount: Int32(info.pageSizes.count),
+                localState: 2
+            )
             _ = bridge.setPagePDFBackground(
                 pageId: firstPageId,
                 pdfAssetId: info.assetId,
@@ -964,6 +1099,7 @@ public final class NotatorStore {
 
             reloadLibrary()
             openNotebook(id: newId)
+            coordinator.notifyLibraryDidChange(from: self)
             let count = info.pageSizes.count
             showWhisper(count == 1 ? "Imported 1 page" : "Imported \(count) pages")
         } catch {
@@ -982,7 +1118,9 @@ public final class NotatorStore {
         do {
             let info = try PDFDocumentStore.shared.importPDF(from: url)
             guard !info.pageSizes.isEmpty else {
-                PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                if info.wasNewlyCreated {
+                    PDFDocumentStore.shared.deleteAsset(assetId: info.assetId)
+                }
                 pdfImportError = PDFDocumentStoreError.emptyDocument(url).localizedDescription
                 showWhisper("PDF import failed")
                 return
@@ -990,6 +1128,13 @@ public final class NotatorStore {
 
             let firstAppendedIndex = nb.pages.count
             flushPendingPageSave(force: true)
+            _ = bridge.upsertPDFAsset(
+                assetId: info.assetId,
+                sha256: info.sha256,
+                byteSize: info.byteSize,
+                pageCount: Int32(info.pageSizes.count),
+                localState: 2
+            )
 
             for (pageIdx, size) in info.pageSizes.enumerated() {
                 _ = bridge.addPageWithPDF(
@@ -1016,6 +1161,7 @@ public final class NotatorStore {
                 canvasView?.scrollToPage(at: targetIndex, animated: true)
             }
             reloadLibrary()
+            coordinator.notifyLibraryDidChange(from: self)
             let count = info.pageSizes.count
             showWhisper(count == 1 ? "Added 1 PDF page" : "Added \(count) PDF pages")
         } catch {
@@ -1477,20 +1623,190 @@ public final class NotatorStore {
         for name in lifecycleNotifications {
             let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.spaceInsertionPageID = nil
-                    self?.endTemporaryEraser()
-                    self?.saveWorkspacePreferences()
-                    self?.flushPendingPageSave(force: true)
+                    self?.handleSceneBackgrounding()
                 }
             }
             lifecycleObserverBox.add(token)
         }
     }
 
+    /// Flushes all pending edits and truncates the SQLite WAL cleanly under a background task assertion.
+    public func handleSceneBackgrounding() {
+        spaceInsertionPageID = nil
+        endTemporaryEraser()
+        if isScratchPaper {
+            saveWorkspacePreferences()
+            flushPendingPageSave(force: true)
+            scratchOwner?.mirrorOpenScratchPaperToMainDB()
+            _ = bridge.checkpointStorage()
+        } else {
+            _ = coordinator.flushAndCheckpointWithBackgroundTask(for: bridge.databaseURL)
+        }
+    }
+
+    /// Applies library metadata updates made by a sibling iPadOS window sharing the same SQLite DB.
+    func handleSiblingLibraryChange() {
+        guard !isScratchPaper else { return }
+        reloadLibrary()
+        guard let currentNb = activeNotebook else { return }
+        if let refreshed = bridge.getNotebookDetail(id: currentNb.id) {
+            activeNotebook = refreshed
+            if !refreshed.pages.indices.contains(activePageIndex) {
+                activePageIndex = max(0, refreshed.pages.count - 1)
+            }
+            if let page = activePage {
+                canvasView?.updateDocument(pages: refreshed.pages, activePage: page)
+            }
+        } else {
+            _ = closeScratchPaper()
+            activeNotebook = nil
+            openedBridgePageId = nil
+            activePageIndex = 0
+            restoreWritingControls()
+        }
+    }
+
+    /// Reloads a page modified by a sibling iPadOS window without disrupting an active stroke
+    /// or discarding unsaved local edits in this window.
+    func handleSiblingPageSave(pageId: String) {
+        guard !isScratchPaper else { return }
+        PageThumbnailCache.shared.invalidate(pageId: pageId)
+        thumbnailRevision &+= 1
+        guard !isMainCanvasStrokeActive,
+              !isWritingStripStrokeActive,
+              !hasPendingPageSave,
+              !bridge.hasPendingSaves() else { return }
+        let reloaded = bridge.reloadCachedPage(id: pageId)
+        canvasView?.invalidateAllTiles(pageId: pageId)
+        writingStripView?.requestRedraw()
+        if reloaded {
+            refreshUndoRedoState(markThumbnailDirty: false)
+        }
+    }
+
+    /// Flushes and closes this store's SQLite connections prior to a coordinated backup swap.
+    func prepareForDatabaseSwap() {
+        if isBenchmarkRunning { cancelBenchmark() }
+        cancelPencilLatencyRecording()
+        spaceInsertionPageID = nil
+        endTemporaryEraser()
+        writingStripView?.cancelActiveStrokeIfNeeded()
+        _ = closeScratchPaper()
+        rememberCanvasPosition()
+        flushPendingPageSave(force: true)
+        _ = bridge.checkpointStorage()
+        openedBridgePageId = nil
+        bridge.close()
+    }
+
+    /// Reopens SQLite connections and refreshes UI state after a coordinated backup swap.
+    /// Returns `false` if the database could not be reopened so the coordinator can roll back.
+    @discardableResult
+    func recoverAfterDatabaseSwap() -> Bool {
+        guard bridge.reopen(),
+              bridge.isReady,
+              bridge.referencedPDFAssetIDs() != nil else {
+            return false
+        }
+        PageThumbnailCache.shared.invalidateAll()
+        renderer?.pdfTextureCache.prunePages(keeping: [])
+        canvasView?.invalidateAllTiles(pageId: nil)
+        activeNotebook = nil
+        activePageIndex = 0
+        openedBridgePageId = nil
+        lastSaveError = nil
+        reloadLibrary()
+        guard bridge.lastError() == nil else {
+            return false
+        }
+        if let first = notebooks.first {
+            openNotebook(id: first.id)
+            return activeNotebook != nil && bridge.lastError() == nil
+        } else {
+            return createNotebook(title: "Untitled Note", surface: .warmAlabaster, template: .dotted) != nil
+        }
+    }
+
+    /// Applies a CloudKit remote sync batch summary to this window's library and active canvas.
+    func applyRemoteSyncSummary(_ summary: SyncApplySummaryDTO) {
+        guard !isScratchPaper else { return }
+        for pageId in summary.affectedPageIds {
+            PageThumbnailCache.shared.invalidate(pageId: pageId)
+            canvasView?.invalidateAllTiles(pageId: pageId)
+            // Evict any stale neighbor-cached copy (and reload active page if clean & idle).
+            if !isMainCanvasStrokeActive && !isWritingStripStrokeActive {
+                _ = bridge.reloadCachedPage(id: pageId)
+            }
+        }
+        if summary.libraryChanged || !summary.affectedNotebookIds.isEmpty {
+            reloadLibrary()
+        }
+        if let replacedId = summary.replacedAutoBlankNotebookId,
+           activeNotebook?.id == replacedId {
+            activeNotebook = nil
+            openedBridgePageId = nil
+            if let first = notebooks.first {
+                openNotebook(id: first.id)
+            }
+        } else if let current = activeNotebook {
+            if let refreshed = bridge.getNotebookDetail(id: current.id) {
+                activeNotebook = refreshed
+                if !refreshed.pages.indices.contains(activePageIndex) {
+                    activePageIndex = max(0, refreshed.pages.count - 1)
+                }
+                if let page = activePage {
+                    canvasView?.updateDocument(pages: refreshed.pages, activePage: page)
+                    if summary.affectedPageIds.contains(page.id) {
+                        _ = bridge.reloadCachedPage(id: page.id)
+                        writingStripView?.requestRedraw()
+                        refreshUndoRedoState(markThumbnailDirty: false)
+                    }
+                    if let assetId = page.pdfAssetId {
+                        coordinator.cloudSync.ensurePDFAssetAvailable(assetId: assetId)
+                    }
+                }
+            } else {
+                _ = closeScratchPaper()
+                activeNotebook = nil
+                openedBridgePageId = nil
+                activePageIndex = 0
+                restoreWritingControls()
+            }
+        }
+        if !summary.conflictCopyPageIds.isEmpty {
+            let count = summary.conflictCopyPageIds.count
+            showWhisper(count == 1 ? "Saved a copy of conflicting edits" : "Saved \(count) copies of conflicting edits")
+        }
+        thumbnailRevision &+= 1
+    }
+
+    /// Invalidates cached PDF tiles after an on-demand CloudKit `PDFAsset` finishes downloading.
+    func handlePDFAssetDownloaded(assetId: String) {
+        guard !isScratchPaper, let nb = activeNotebook else { return }
+        let matchingPages = nb.pages.filter { $0.pdfAssetId == assetId }
+        guard !matchingPages.isEmpty else { return }
+        for page in matchingPages {
+            renderer?.pdfTextureCache.invalidatePage(page.id)
+            canvasView?.invalidateAllTiles(pageId: page.id)
+            PageThumbnailCache.shared.invalidate(pageId: page.id)
+        }
+        canvasView?.requestRedraw()
+        writingStripView?.requestRedraw()
+        thumbnailRevision &+= 1
+    }
+
     /// Schedules a non-blocking snapshot handoff to the Rust background SQLite writer.
     /// Coalesces rapid pen lifts over a 150ms window with a 750ms max-wait bound so continuous
     /// writing stays durable without encoding or SQLite I/O on `@MainActor`.
     public func scheduleDebouncedPageSave() {
+        if isScratchPaper {
+            hasUnmirroredLocalScratchEdits = true
+        }
+        if coordinator.cloudSync.hasBufferedRemoteChanges {
+            Task { @MainActor [weak self] in
+                self?.coordinator.cloudSync.flushBufferedRemoteChangesIfIdle()
+            }
+        }
         let now = ProcessInfo.processInfo.systemUptime
         hasPendingPageSave = true
         if firstDirtySaveUptime == nil {
@@ -1521,6 +1837,11 @@ public final class NotatorStore {
     /// Re-arms the debounced save timer if an earlier stroke left unsaved work and a subsequent
     /// gesture ended without mutating the page (e.g., cancelled stroke or empty eraser swipe).
     public func resumePendingPageSaveIfNeeded() {
+        if coordinator.cloudSync.hasBufferedRemoteChanges {
+            Task { @MainActor [weak self] in
+                self?.coordinator.cloudSync.flushBufferedRemoteChangesIfIdle()
+            }
+        }
         guard hasPendingPageSave, pendingSaveTask == nil else { return }
         scheduleDebouncedPageSave()
     }
@@ -1540,6 +1861,9 @@ public final class NotatorStore {
         pendingSaveTask = nil
         firstDirtySaveUptime = nil
         guard force || hasPendingPageSave || bridge.hasPendingSaves() else { return }
+        if isScratchPaper && (hasPendingPageSave || bridge.hasPendingSaves()) {
+            hasUnmirroredLocalScratchEdits = true
+        }
         hasPendingPageSave = false
         let ok = bridge.flushSaves()
         publishThumbnailInvalidation()
@@ -1547,6 +1871,11 @@ public final class NotatorStore {
             lastPageSaveCompletedTime = CACurrentMediaTime()
             if lastSaveError != nil {
                 lastSaveError = nil
+            }
+            if !isScratchPaper, let pageId = activePage?.id {
+                coordinator.notifyPageDidSave(pageId: pageId, from: self)
+            } else if isScratchPaper {
+                scratchOwner?.mirrorOpenScratchPaperToMainDB()
             }
         } else {
             let err = bridge.lastSaveError() ?? bridge.lastError() ?? "Unknown autosave error"
@@ -1565,6 +1894,23 @@ public final class NotatorStore {
         publishThumbnailInvalidation()
         if ok {
             lastPageSaveCompletedTime = CACurrentMediaTime()
+            if !isScratchPaper {
+                coordinator.cloudSync.notifyLocalChanges()
+                if let pageId = activePage?.id,
+                   coordinator.stores(for: bridge.databaseURL).count > 1 {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard let self, !self.isMainCanvasStrokeActive, !self.bridge.hasPendingSaves() else { return }
+                        self.coordinator.notifyPageDidSave(pageId: pageId, from: self)
+                    }
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard let self, !self.isMainCanvasStrokeActive, !self.bridge.hasPendingSaves() else { return }
+                    self.scratchOwner?.mirrorOpenScratchPaperToMainDB()
+                }
+            }
         }
         if let err = bridge.lastSaveError() {
             lastSaveError = err
@@ -1938,6 +2284,42 @@ public final class NotatorStore {
         } catch {
             Self.logger.error("PDF export failed: \(error.localizedDescription, privacy: .public)")
             return nil
+        }
+    }
+
+    // MARK: - Library Backup Export & Restore
+
+    public func exportLibraryBackup(pdfStore: PDFDocumentStore = .shared) -> URL? {
+        backupError = nil
+        do {
+            return try LibraryBackupManager.exportBackup(
+                databaseURL: bridge.databaseURL,
+                pdfStore: pdfStore,
+                coordinator: coordinator
+            )
+        } catch {
+            backupError = error.localizedDescription
+            Self.logger.error("Library backup export failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func restoreLibraryBackup(from url: URL, pdfStore: PDFDocumentStore = .shared) -> Bool {
+        backupError = nil
+        do {
+            try LibraryBackupManager.restoreBackup(
+                from: url,
+                databaseURL: bridge.databaseURL,
+                pdfStore: pdfStore,
+                coordinator: coordinator
+            )
+            showWhisper("Backup restored")
+            return true
+        } catch {
+            backupError = error.localizedDescription
+            Self.logger.error("Library backup restore failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 

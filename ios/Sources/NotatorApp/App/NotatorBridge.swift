@@ -27,26 +27,14 @@ public final class NotatorBridge {
     private var engine: OpaquePointer? { handle?.raw }
     private let decoder = JSONDecoder()
     let databaseURL: URL
+    let usesDefaultDatabase: Bool
 
     public init(databaseURL: URL? = nil) {
+        self.usesDefaultDatabase = (databaseURL == nil)
         let url = databaseURL ?? Self.defaultDatabaseURL()
         self.databaseURL = url
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-        } catch {
-            Self.logger.error("Failed creating Application Support directory: \(error.localizedDescription, privacy: .public)")
-        }
-
-        let rawPtr = url.path.withCString { cPath in
-            notator_engine_new(cPath)
-        }
-        self.handle = rawPtr.map(EngineHandle.init)
-        if self.handle == nil {
-            Self.logger.fault("notator_engine_new returned NULL for path: \(url.path, privacy: .public)")
-        }
+        LibraryBackupManager.recoverInterruptedRestoreIfNeeded(databaseURL: url)
+        _ = openEngine()
     }
 
     public var isReady: Bool { engine != nil }
@@ -54,6 +42,35 @@ public final class NotatorBridge {
     /// Releases the underlying Rust engine and flushes/closes SQLite connections deterministically.
     public func close() {
         handle = nil
+    }
+
+    /// Reopens the SQLite database at `databaseURL` after a coordinated close (for example backup restore).
+    @discardableResult
+    public func reopen() -> Bool {
+        handle = nil
+        return openEngine()
+    }
+
+    @discardableResult
+    private func openEngine() -> Bool {
+        do {
+            try FileManager.default.createDirectory(
+                at: databaseURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            Self.logger.error("Failed creating Application Support directory: \(error.localizedDescription, privacy: .public)")
+        }
+
+        let rawPtr = databaseURL.path.withCString { cPath in
+            notator_engine_new(cPath)
+        }
+        self.handle = rawPtr.map(EngineHandle.init)
+        if self.handle == nil {
+            Self.logger.fault("notator_engine_new returned NULL for path: \(self.databaseURL.path, privacy: .public)")
+            return false
+        }
+        return true
     }
 
     public func lastError() -> String? {
@@ -365,6 +382,227 @@ public final class NotatorBridge {
     public func lastSaveError() -> String? {
         guard let engine else { return "Engine not initialized" }
         return takeString(notator_saves_last_error(engine))
+    }
+
+    @discardableResult
+    public func checkpointStorage() -> Bool {
+        guard let engine else { return false }
+        return notator_storage_checkpoint(engine)
+    }
+
+    public func referencedPDFAssetIDs() -> Set<String>? {
+        guard let engine,
+              let json = takeString(notator_pdf_referenced_assets_json(engine)),
+              let list = decode([String].self, from: json)
+        else { return nil }
+        return Set(list)
+    }
+
+    @discardableResult
+    public func reloadCachedPage(id: String) -> Bool {
+        guard let engine else { return false }
+        return id.withCString { notator_page_reload(engine, $0) }
+    }
+
+    // MARK: - CloudKit Sync Bridge
+
+    @discardableResult
+    public func setNotebookAutoBlank(id: String, isAutoBlank: Bool) -> Bool {
+        guard let engine else { return false }
+        return id.withCString { notator_notebook_set_auto_blank(engine, $0, isAutoBlank) }
+    }
+
+    @discardableResult
+    public func upsertPDFAsset(
+        assetId: String,
+        sha256: String,
+        byteSize: Int64,
+        pageCount: Int32,
+        localState: Int32
+    ) -> Bool {
+        guard let engine else { return false }
+        return assetId.withCString { cid in
+            sha256.withCString { chash in
+                notator_pdf_asset_upsert(engine, cid, chash, byteSize, pageCount, localState)
+            }
+        }
+    }
+
+    @discardableResult
+    public func setPDFAssetLocalState(assetId: String, localState: Int32) -> Bool {
+        guard let engine else { return false }
+        return assetId.withCString { notator_pdf_asset_set_local_state(engine, $0, localState) }
+    }
+
+    public func listPDFAssets() -> [SyncedPDFAssetRecord] {
+        guard let engine, let json = takeString(notator_pdf_assets_list_json(engine)) else { return [] }
+        return decode([SyncedPDFAssetRecord].self, from: json) ?? []
+    }
+
+    @discardableResult
+    public func upsertScratchSheet(
+        notebookId: String,
+        widthPt: Float,
+        heightPt: Float,
+        strokesBlob: Data
+    ) -> Bool {
+        guard let engine else { return false }
+        return notebookId.withCString { cid in
+            strokesBlob.withUnsafeBytes { raw in
+                let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                return notator_scratch_sheet_upsert(engine, cid, widthPt, heightPt, ptr, strokesBlob.count)
+            }
+        }
+    }
+
+    public func readScratchSheetBlob(notebookId: String) -> Data? {
+        guard let engine else { return nil }
+        let buf = notebookId.withCString { notator_scratch_sheet_read_blob(engine, $0) }
+        return takeByteBuf(buf)
+    }
+
+    @discardableResult
+    public func syncSetState(key: String, data: Data) -> Bool {
+        guard let engine else { return false }
+        return key.withCString { ckey in
+            data.withUnsafeBytes { raw in
+                let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                return notator_sync_set_state(engine, ckey, ptr, data.count)
+            }
+        }
+    }
+
+    public func syncGetState(key: String) -> Data? {
+        guard let engine else { return nil }
+        let buf = key.withCString { notator_sync_get_state(engine, $0) }
+        return takeByteBuf(buf)
+    }
+
+    public func syncPendingChanges(limit: UInt32 = 200) -> [PendingSyncChangeDTO] {
+        guard let engine, let json = takeString(notator_sync_pending_changes_json(engine, limit)) else {
+            return []
+        }
+        return decode([PendingSyncChangeDTO].self, from: json) ?? []
+    }
+
+    public func syncReadRecordBlob(recordType: String, recordId: String) -> Data? {
+        guard let engine else { return nil }
+        let buf = recordType.withCString { ct in
+            recordId.withCString { cid in
+                notator_sync_read_record_blob(engine, ct, cid)
+            }
+        }
+        return takeByteBuf(buf)
+    }
+
+    public func syncReadSystemFields(recordType: String, recordId: String) -> Data? {
+        guard let engine else { return nil }
+        let buf = recordType.withCString { ct in
+            recordId.withCString { cid in
+                notator_sync_read_system_fields(engine, ct, cid)
+            }
+        }
+        return takeByteBuf(buf)
+    }
+
+    @discardableResult
+    public func syncMarkPushed(
+        recordType: String,
+        recordId: String,
+        pushedLocalRevision: UInt64,
+        pushedBlobHash: String?,
+        systemFields: Data?
+    ) -> Bool {
+        guard let engine else { return false }
+        return recordType.withCString { ct in
+            recordId.withCString { cid in
+                withOptionalCString(pushedBlobHash) { chash in
+                    if let systemFields {
+                        return systemFields.withUnsafeBytes { raw in
+                            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                            return notator_sync_mark_pushed(
+                                engine,
+                                ct,
+                                cid,
+                                pushedLocalRevision,
+                                chash,
+                                ptr,
+                                systemFields.count
+                            )
+                        }
+                    } else {
+                        return notator_sync_mark_pushed(
+                            engine,
+                            ct,
+                            cid,
+                            pushedLocalRevision,
+                            chash,
+                            nil,
+                            0
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    public func syncApplyRemoteBatch(
+        changes: [RemoteSyncChangeDTO],
+        blobs: [Data]
+    ) -> SyncApplySummaryDTO? {
+        guard let engine,
+              let jsonData = try? JSONEncoder().encode(changes),
+              let jsonStr = String(data: jsonData, encoding: .utf8)
+        else { return nil }
+
+        // Pin every Data buffer in a single contiguous array so raw pointers remain valid across the C call.
+        var combined = Data()
+        var ranges: [(offset: Int, length: Int)] = []
+        ranges.reserveCapacity(blobs.count)
+        for blob in blobs {
+            let offset = combined.count
+            combined.append(blob)
+            ranges.append((offset, blob.count))
+        }
+
+        let summaryJson: String? = combined.withUnsafeBytes { raw in
+            let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            var slices: [NotatorBlobSlice] = ranges.map { range in
+                if let base, range.length > 0 {
+                    NotatorBlobSlice(ptr: base.advanced(by: range.offset), len: range.length)
+                } else {
+                    NotatorBlobSlice(ptr: nil, len: 0)
+                }
+            }
+            return jsonStr.withCString { cJson in
+                slices.withUnsafeBufferPointer { buf in
+                    takeString(
+                        notator_sync_apply_remote_batch_json(
+                            engine,
+                            cJson,
+                            buf.baseAddress,
+                            buf.count
+                        )
+                    )
+                }
+            }
+        }
+
+        guard let summaryJson else { return nil }
+        return decode(SyncApplySummaryDTO.self, from: summaryJson)
+    }
+
+    @discardableResult
+    public func syncResetCloudMetadata(markAllDirty: Bool) -> Bool {
+        guard let engine else { return false }
+        return notator_sync_reset_cloud_metadata(engine, markAllDirty)
+    }
+
+    private func takeByteBuf(_ buf: NotatorByteBuf) -> Data? {
+        defer { notator_byte_buf_free(buf) }
+        guard buf.found != 0 else { return nil }
+        guard let ptr = buf.ptr, buf.len > 0 else { return Data() }
+        return Data(bytes: ptr, count: buf.len)
     }
 
     public func pageInfo(id: String) -> PageSummary? {

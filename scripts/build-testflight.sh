@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || ! $1 =~ ^[1-9][0-9]{0,3}(\.[0-9]{1,2}){0,2}$ ]]; then
-    echo "Usage: $0 BUILD_NUMBER (for example, 2)" >&2
+usage() {
+    echo "Usage: $0 BUILD_NUMBER [--external]" >&2
     exit 2
+}
+
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[1-9][0-9]{0,3}(\.[0-9]{1,2}){0,2}$ ]]; then
+    usage
+fi
+internal_only="${TESTFLIGHT_INTERNAL_ONLY:-1}"
+if [[ $# -eq 2 ]]; then
+    if [[ "$2" == "--external" ]]; then
+        internal_only=0
+    else
+        usage
+    fi
 fi
 if [[ $(uname -s) != Darwin ]] || ! command -v xcodegen >/dev/null; then
     echo "TestFlight packaging requires macOS with Xcode and XcodeGen." >&2
@@ -21,7 +33,7 @@ mkdir "$project"
 
 "$root/scripts/build-rust-ios.sh" --release
 cp -R "$root/ios/Sources" "$root/ios/Assets.xcassets" "$project/"
-cp "$root/ios/Info.plist" "$root/ios/PrivacyInfo.xcprivacy" "$root/ios/project.yml" "$project/"
+cp "$root/ios/Info.plist" "$root/ios/PrivacyInfo.xcprivacy" "$root/ios/NotatorApp.entitlements" "$root/ios/project.yml" "$project/"
 mkdir "$project/Vendor"
 cp "$root/ios/Vendor/libnotator_core.a" "$project/Vendor/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $1" "$project/Info.plist"
@@ -45,7 +57,11 @@ plutil -insert teamID -string "$team_id" "$options"
 plutil -insert signingStyle -string manual "$options"
 plutil -insert signingCertificate -string 'Apple Distribution' "$options"
 plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
-plutil -insert testFlightInternalTestingOnly -bool YES "$options"
+if [[ "$internal_only" == "1" ]]; then
+    plutil -insert testFlightInternalTestingOnly -bool YES "$options"
+else
+    plutil -insert testFlightInternalTestingOnly -bool NO "$options"
+fi
 /usr/libexec/PlistBuddy -c 'Add :provisioningProfiles dict' "$options"
 /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$bundle_id string $profile" "$options"
 
