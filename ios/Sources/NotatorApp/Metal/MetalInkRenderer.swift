@@ -952,6 +952,12 @@ final class MetalInkRenderer {
             blit.endEncoding()
         }
 
+        // Tile passes are finished. Reuse their max-blend target for the live marker.
+        let markerRect = activeIsHL ? accumulateLiveMarker(
+            state: state, page: activePage, pageOrigin: activePageOrigin,
+            visibleRect: visibleDocRect, commandBuffer: commandBuffer, arena: &arena
+        ) : nil
+
         metrics.tileRasterCpuUs = (CACurrentMediaTime() - tileStart) * 1_000_000.0
         metrics.dirtyTileCount = dirtyCount
         metrics.hasRemainingDirtyTiles = hasRemainingDirtyTiles
@@ -1040,6 +1046,15 @@ final class MetalInkRenderer {
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
+        func compositeMarker() {
+            guard let markerRect else { return }
+            let dark = !activePage.hasPDFBackground && activePage.paperSurface.isDark
+            encoder.setRenderPipelineState(dark ? shaders.premulBlitPipeline : shaders.pdfHighlighterBlitPipeline)
+            encoder.setFragmentSamplerState(shaders.tileSampler, index: 0)
+            blitQuad(texture: highlighterAccumTexture, docRect: markerRect.offsetBy(
+                dx: activePageOrigin.x, dy: activePageOrigin.y
+            ))
+        }
         for entry in visiblePageTilesScratch {
             let docFrame = entry.layout.docFrame
             let pageTL = state.camera.pageToScreen(docFrame.origin)
@@ -1102,11 +1117,7 @@ final class MetalInkRenderer {
                 }
 
                 if activeIsHL && entry.layout.page.id == activePage.id {
-                    encodeLiveStroke(
-                        state: state, pipeline: entry.layers == .layeredPaper && activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline,
-                        encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
-                        arena: &arena
-                    )
+                    compositeMarker()
                 }
 
                 // 1c. Committed PDF ink (transparent premultiplied pen & pencil tiles)
@@ -1172,48 +1183,26 @@ final class MetalInkRenderer {
 
         let highlightBehindCachedInk = activeIsHL && (layerActivePaper ||
             (activePage.hasPDFBackground && !pdfTextureCache.isBaseUnavailable(for: activePage)))
-        if !highlightBehindCachedInk {
-            let activePipeline = if activeIsHL {
-                activePage.paperSurface.isDark ? shaders.highlighterPipeline : shaders.highlighterMultiplyPipeline
-            } else {
-                shaders.inkPipeline
-            }
+        if !activeIsHL {
             encodeLiveStroke(
-                state: state, pipeline: activePipeline,
+                state: state, pipeline: shaders.inkPipeline,
                 encoder: encoder, viewProj: viewProj, page: activePage, zoom: zoomF,
                 arena: &arena
             )
-        }
-
-        // If the two-layer working set exceeds the tile budget, keep flattened paper and restore ink under
-        // the live marker so its appearance matches the committed behind-ink pass.
-        if activeIsHL && !highlightBehindCachedInk {
+        } else if !highlightBehindCachedInk, let markerRect {
+            compositeMarker()
+            // Flattened tiles already include ink. Restore the part covered by the live marker.
             let restoreStart = renderStart.map { _ in CACurrentMediaTime() }
             let bytesBeforeRestore = arena.totalBytesWritten
-            var minX = Float.infinity
-            var minY = Float.infinity
-            var maxX = -Float.infinity
-            var maxY = -Float.infinity
-            state.bridge.withActiveVertices { vertices in
-                for vertex in vertices {
-                    minX = min(minX, vertex.x)
-                    minY = min(minY, vertex.y)
-                    maxX = max(maxX, vertex.x)
-                    maxY = max(maxY, vertex.y)
-                }
-            }
-            if minX <= maxX, minY <= maxY {
-                let rect = NotatorRect(min_x: minX, min_y: minY, max_x: maxX, max_y: maxY)
-                state.bridge.withPageRectVertices(
-                    pageId: activePage.id, rect: NotatorRect.from(rect.cgRect.insetBy(dx: -8, dy: -8)),
-                    pass: NOTATOR_PASS_INK
-                ) { vertices in
-                    encodeVertices(
-                        vertices, pipeline: shaders.inkPipeline, encoder: encoder,
-                        viewProj: viewProj, page: activePage, zoom: zoomF,
-                        opacityScale: 1.0, overrideColor: .zero, arena: &arena
-                    )
-                }
+            state.bridge.withPageRectVertices(
+                pageId: activePage.id, rect: NotatorRect.from(markerRect.insetBy(dx: -8, dy: -8)),
+                pass: NOTATOR_PASS_INK
+            ) { vertices in
+                encodeVertices(
+                    vertices, pipeline: shaders.inkPipeline, encoder: encoder,
+                    viewProj: viewProj, page: activePage, zoom: zoomF,
+                    opacityScale: 1.0, overrideColor: .zero, arena: &arena
+                )
             }
             if let restoreStart {
                 metrics.restoreInkMs = (CACurrentMediaTime() - restoreStart) * 1000
@@ -1336,6 +1325,45 @@ final class MetalInkRenderer {
         }
         metrics.encodeSubmitUs = (CACurrentMediaTime() - encodeStart) * 1_000_000.0
         return metrics
+    }
+
+    private func accumulateLiveMarker(
+        state: FrameState, page: PageSummary, pageOrigin: CGPoint, visibleRect: CGRect,
+        commandBuffer: MTLCommandBuffer, arena: inout FrameVertexArena
+    ) -> CGRect? {
+        var low = SIMD2<Float>(repeating: .infinity)
+        var high = -low
+        func include(_ vertices: UnsafeBufferPointer<NotatorInkVertex>) {
+            for vertex in vertices {
+                let p = SIMD2(vertex.x, vertex.y)
+                low = simd_min(low, p)
+                high = simd_max(high, p)
+            }
+        }
+        state.bridge.withActiveVertices(include)
+        state.bridge.withPredictedVertices(include)
+        guard low.x <= high.x, low.y <= high.y else { return nil }
+
+        // Crop to the visible swath so a short stroke at high zoom gets the full texture.
+        let bounds = NotatorRect(min_x: low.x, min_y: low.y, max_x: high.x, max_y: high.y).cgRect
+        let rect = bounds.insetBy(dx: -1, dy: -1)
+            .intersection(visibleRect.offsetBy(dx: -pageOrigin.x, dy: -pageOrigin.y))
+            .intersection(CGRect(x: 0, y: 0, width: CGFloat(page.canvasWidthPoints), height: CGFloat(page.heightPoints)))
+        guard !rect.isEmpty else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = highlighterAccumTexture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encoder.label = "Notator.LiveMarker"
+        encodeLiveStroke(
+            state: state, pipeline: shaders.highlighterAccumPipeline, encoder: encoder,
+            viewProj: Self.makeTileProjection(tileRect: rect), page: page, zoom: Float(state.camera.zoom),
+            arena: &arena
+        )
+        encoder.endEncoding()
+        return rect
     }
 
     private func encodeLiveStroke(

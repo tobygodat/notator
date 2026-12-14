@@ -114,8 +114,6 @@ final class InkShaderLibrary {
     let paperPipeline: MTLRenderPipelineState
     let paperShadowPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
-    let highlighterPipeline: MTLRenderPipelineState
-    let highlighterMultiplyPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let opaqueTileBlitPipeline: MTLRenderPipelineState
@@ -192,42 +190,7 @@ final class InkShaderLibrary {
         inkDesc.binaryArchives = archives
         self.inkPipeline = try device.makeRenderPipelineState(descriptor: inkDesc)
 
-        // 3a. Live active highlighter preview pipeline for Dark paper (translucent wash)
-        let hlDesc = MTLRenderPipelineDescriptor()
-        hlDesc.label = "Notator.Highlighter"
-        hlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
-        hlDesc.fragmentFunction = library.makeFunction(name: "highlighter_frag")
-        hlDesc.vertexDescriptor = inkVertexDescriptor
-        hlDesc.colorAttachments[0].pixelFormat = pixelFormat
-        hlDesc.colorAttachments[0].isBlendingEnabled = true
-        hlDesc.colorAttachments[0].rgbBlendOperation = .add
-        hlDesc.colorAttachments[0].alphaBlendOperation = .add
-        hlDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        hlDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        hlDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        hlDesc.binaryArchives = archives
-        self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
-
-        // 3a-light. Live active highlighter preview pipeline for Light paper & PDFs (hardware Multiply:
-        //           keeps black ink & PDF text 100% crisp while drawing, zero visual jump on lift!)
-        let hlMulDesc = MTLRenderPipelineDescriptor()
-        hlMulDesc.label = "Notator.HighlighterMultiply"
-        hlMulDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
-        hlMulDesc.fragmentFunction = library.makeFunction(name: "highlighter_multiply_frag")
-        hlMulDesc.vertexDescriptor = inkVertexDescriptor
-        hlMulDesc.colorAttachments[0].pixelFormat = pixelFormat
-        hlMulDesc.colorAttachments[0].isBlendingEnabled = true
-        hlMulDesc.colorAttachments[0].rgbBlendOperation = .add
-        hlMulDesc.colorAttachments[0].alphaBlendOperation = .add
-        hlMulDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
-        hlMulDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
-        hlMulDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
-        hlMulDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
-        hlMulDesc.binaryArchives = archives
-        self.highlighterMultiplyPipeline = try device.makeRenderPipelineState(descriptor: hlMulDesc)
-
-        // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
+        // 3. Live and tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
         //     texture so overlapping highlighter passes never self-darken before compositing on paper)
         let hlAccumDesc = MTLRenderPipelineDescriptor()
         hlAccumDesc.label = "Notator.HighlighterAccum"
@@ -359,7 +322,7 @@ final class InkShaderLibrary {
         // Persist pipeline binaries to Library/Caches/notator_shaders_v6.metallib on physical devices.
         if let archive {
             for desc in [
-                paperDesc, shadowDesc, inkDesc, hlDesc, hlMulDesc, hlAccumDesc,
+                paperDesc, shadowDesc, inkDesc, hlAccumDesc,
                 blitDesc, premulBlitDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
@@ -805,10 +768,14 @@ final class InkShaderLibrary {
         // Procedural organic cotton-paper tooth grain when grain > 0 (Graphite Pencil tool)
         if (in.grain > 0.005 && u.overrideColor.a <= 0.001) {
             float tooth = paperTooth(in.pagePos);
-            float crossFalloff = 1.0 - smoothstep(0.48, 1.0, radial) * (0.38 + 0.18 * (1.0 - tooth));
-            float g = clamp(in.grain, 0.05, 1.0);
-            float fiber = smoothstep(0.16, 0.86, tooth + (1.0 - g) * 0.36 + 0.14);
-            alpha *= mix(1.0, fiber * crossFalloff, g);
+            // Fix the grain to the page. Light pressure skips paper valleys, while
+            // heavier strokes fill them and leave a denser graphite core.
+            float grain = clamp(in.grain, 0.0, 1.0);
+            float deposit = smoothstep(0.28, 0.90, baseColor.a);
+            float threshold = mix(0.48, 0.26, deposit);
+            float fiber = smoothstep(threshold - 0.14, threshold + 0.18, tooth);
+            float edge = smoothstep(0.42, 1.0, radial) * (0.28 + 0.35 * grain);
+            alpha *= mix(1.0, fiber, 0.38 + 0.60 * grain) * (1.0 - edge);
         }
 
         return float4(baseColor.rgb, clamp(alpha, 0.0, 1.0));
@@ -817,37 +784,6 @@ final class InkShaderLibrary {
     // -------------------------------------------------------------------------
     // 3. Highlighter Behind-Ink Pass Shader
     // -------------------------------------------------------------------------
-
-    fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
-                                     constant InkPassUniforms& u [[buffer(1)]]) {
-        float radial = length(in.uv);
-        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
-        float grad = length(float2(dfdx(sd), dfdy(sd)));
-        float aa = max(grad * 0.60, 0.002);
-        float coverage = smoothstep(-aa, aa, sd);
-        if (coverage <= 0.002) {
-            discard_fragment();
-        }
-        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
-        float targetAlpha = baseColor.a * coverage * u.opacityScale;
-        return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
-    }
-
-    fragment float4 highlighter_multiply_frag(InkVertOut in [[stage_in]],
-                                              constant InkPassUniforms& u [[buffer(1)]]) {
-        float radial = length(in.uv);
-        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
-        float grad = length(float2(dfdx(sd), dfdy(sd)));
-        float aa = max(grad * 0.60, 0.002);
-        float coverage = smoothstep(-aa, aa, sd);
-        if (coverage <= 0.002) {
-            discard_fragment();
-        }
-        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
-        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
-        float3 mulTint = mix(float3(1.0), baseColor.rgb, targetAlpha);
-        return float4(mulTint, 1.0);
-    }
 
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {

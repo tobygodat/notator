@@ -370,7 +370,10 @@ final class PDFRendererRegressionTests: XCTestCase {
         let ivoryBaseline = readPixel(targetTex, x: 220, y: 200)
 
         fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .warmCharcoalDark))
-        _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (340, 200)], tStart: 4.0, commit: false)
+        _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (320, 200), (330, 200),
+            (340, 200), (340, 210), (340, 220), (340, 240), (340, 260),
+            (340, 280), (340, 300), (340, 280), (340, 260), (340, 240)],
+            tStart: 4.0, commit: false)
         var liveFrame = makeFrameState(page: darkPage, bridge: fixture.bridge,
                                        isDarkAppearance: true, toolSettings: hlSettings)
         liveFrame.benchmarkFrameId = 0
@@ -393,6 +396,13 @@ final class PDFRendererRegressionTests: XCTestCase {
         let committedDarkPaper = readPixel(committedTex, x: 130, y: 200)
         let committedIvory = readPixel(committedTex, x: 220, y: 200)
 
+        // A corner and a retraced stem must have the same opacity as the straight run.
+        for (x, y) in [(336, 204), (340, 260)] {
+            let live = readPixel(liveTex, x: x, y: y)
+            let committed = readPixel(committedTex, x: x, y: y)
+            XCTAssertLessThanOrEqual(live.maxChannelDelta(from: liveDarkPaper), 5)
+            XCTAssertLessThanOrEqual(committed.maxChannelDelta(from: committedDarkPaper), 5)
+        }
         XCTAssertLessThanOrEqual(liveDarkPaper.maxChannelDelta(from: committedDarkPaper), 3)
         XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: committedIvory), 3)
         XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: ivoryBaseline), 3)
