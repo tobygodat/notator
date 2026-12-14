@@ -37,6 +37,8 @@ public enum ToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 public enum PenTip: UInt8, CaseIterable, Identifiable, Codable, Sendable {
+    static let writingTips: [Self] = [.ballpoint, .fountain]
+
     case ballpoint = 0
     case fountain = 1
     case brush = 3
@@ -79,6 +81,7 @@ public struct PenQuickPreset: Identifiable, Codable, Equatable, Sendable {
     public var customInkRGBA8: UInt32?
     public var cleanInk: Bool?
     public var tipSharpness: Float?
+    var onToolbar: Bool?
 
     public init(
         id: String,
@@ -143,26 +146,6 @@ public enum EraserMode: UInt8, CaseIterable, Identifiable, Codable, Sendable {
         case .precision: "Precision"
         case .stroke: "Stroke"
         case .layer: "Layer"
-        }
-    }
-}
-
-public enum DockEdge: String, CaseIterable, Codable, Sendable {
-    case bottom
-    case left
-    case right
-    case top
-
-    public var isHorizontal: Bool {
-        self == .bottom || self == .top
-    }
-
-    public var alignment: Alignment {
-        switch self {
-        case .bottom: .bottom
-        case .top: .top
-        case .left: .leading
-        case .right: .trailing
         }
     }
 }
@@ -474,6 +457,37 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         max(activeStrokeWidthPoints * 0.5, eraserMode == .stroke ? 4 : 0.1)
     }
 
+    func isUsingPen(at index: Int) -> Bool {
+        guard activeTool == .pen, activePenPresetIndex == index, penPresets.indices.contains(index) else { return false }
+        let pen = penPresets[index]
+        return penTip == pen.penTip && activeStrokeWidthMM == pen.widthMm &&
+            penInkSwatchIndex == pen.inkSwatchIndex && penCustomInkRGBA8 == pen.customInkRGBA8 &&
+            smoothing == pen.smoothing && pressureDynamics == pen.pressureSensitivity &&
+            cleanInk == (pen.cleanInk ?? true) && tipSharpness == (pen.tipSharpness ?? tipSharpness)
+    }
+
+    mutating func addPen(named name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        penPresets.append(PenQuickPreset(
+            id: UUID().uuidString, name: name, penTip: penTip, widthMm: activeStrokeWidthMM,
+            inkSwatchIndex: penInkSwatchIndex, smoothing: smoothing, pressureSensitivity: pressureDynamics
+        ))
+        saveCurrentAsPenPreset(at: penPresets.count - 1)
+    }
+
+    mutating func removePen(at index: Int) {
+        guard penPresets.indices.contains(index) else { return }
+        penPresets.remove(at: index)
+        func remaining(_ old: Int?) -> Int? {
+            guard let old, old != index else { return nil }
+            return old < index ? old : old - 1
+        }
+        activePenPresetIndex = remaining(activePenPresetIndex)
+        let previous = remaining(personalPen?.previousPreset)
+        personalPen?.previousPreset = previous
+    }
+
     public mutating func applyPenPreset(at index: Int) {
         guard penPresets.indices.contains(index) else { return }
         let preset = penPresets[index]
@@ -490,11 +504,13 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         penCustomInkRGBA8 = preset.customInkRGBA8
         if let matchingColorSlot = quickInkIndices.firstIndex(of: clampedSwatch) {
             penQuickColorSlot = matchingColorSlot
+        } else if quickInkIndices.indices.contains(penQuickColorSlot), penCustomInkRGBA8 == nil {
+            quickInkIndices[penQuickColorSlot] = clampedSwatch
         }
 
         let clampedWidth = min(max(preset.widthMm, 0.2), 6.0)
         if !penSizePresetsMm.isEmpty {
-            if let exactSlot = penSizePresetsMm.firstIndex(where: { abs($0 - clampedWidth) < 0.05 }) {
+            if let exactSlot = penSizePresetsMm.firstIndex(where: { abs($0 - clampedWidth) < 0.0001 }) {
                 penQuickSizeSlot = exactSlot
             } else {
                 var closestSlot = min(max(penQuickSizeSlot, 0), penSizePresetsMm.count - 1)

@@ -386,14 +386,11 @@ struct ToolSettingsPopover: View {
     @Bindable var store: NotatorStore
     let tool: ToolKind
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
-    private var currentSurface: NotatorTokens.PaperSurface {
-        store.activePage?.paperSurface ?? .warmAlabaster
-    }
-
     @State private var showingSetup = false
+    @State private var showingSavedPens = false
+    @State private var showingPenFeel = false
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -404,10 +401,18 @@ struct ToolSettingsPopover: View {
         .onChange(of: store.toolSettings) { _, _ in store.syncBrush() }
     }
 
+    private var toolTitle: String {
+        switch tool {
+        case .pencil: "Graphite Pencil"
+        case .eraser: "\(store.toolSettings.eraserMode.displayName) Eraser"
+        default: tool.displayName
+        }
+    }
+
     private var controls: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(tool.displayName)
+                Text(toolTitle)
                     .font(NotatorTokens.Typography.popoverHeader)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                 if tool == .pen {
@@ -417,10 +422,6 @@ struct ToolSettingsPopover: View {
                         .foregroundStyle(NotatorTokens.accentText)
                         .frame(minHeight: 44)
                 }
-            }
-            if tool == .pen || tool == .pencil || tool == .highlighter {
-                InkStylePicker(store: store)
-                Divider().overlay(NotatorTokens.borderSubtle)
             }
             switch tool {
             case .pen:
@@ -472,137 +473,51 @@ struct ToolSettingsPopover: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
         }
 
-        if !store.toolSettings.penPresets.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Quick Presets")
-                    .font(NotatorTokens.Typography.sectionLabel)
-                    .foregroundStyle(NotatorTokens.inkSecondary)
+        if !PenTip.writingTips.contains(store.toolSettings.penTip) {
+            Label(store.toolSettings.penTip.displayName, systemImage: "checkmark")
+                .font(NotatorTokens.Typography.menuRow)
+        }
+        PenTipPicker(store: store)
+        StrokeWidthControl(store: store, slotIndex: store.toolSettings.penQuickSizeSlot)
 
-                HStack(spacing: 8) {
-                    ForEach(Array(store.toolSettings.penPresets.enumerated()), id: \.element.id) { idx, preset in
-                        penPresetChip(preset: preset, index: idx)
+        VStack(spacing: 0) {
+            DisclosureGroup("Pen Gallery", isExpanded: $showingSavedPens) {
+                PenGallery(store: store)
+            }
+            .frame(minHeight: 44)
+            Divider().overlay(NotatorTokens.borderSubtle)
+            DisclosureGroup("Pen Feel", isExpanded: $showingPenFeel) {
+                VStack(spacing: 8) {
+                    Toggle("Clean Ink", isOn: $store.toolSettings.cleanInk)
+                        .frame(minHeight: 44)
+                    if store.toolSettings.cleanInk {
+                        adjustment("Stabilization", value: $store.toolSettings.smoothing)
+                    }
+                    if store.toolSettings.penTip != .fineliner {
+                        adjustment("Pressure", value: $store.toolSettings.pressureDynamics)
+                        adjustment("Tip Sharpness", value: $store.toolSettings.tipSharpness)
                     }
                 }
             }
-
-            Divider().overlay(NotatorTokens.borderSubtle)
+            .frame(minHeight: 44)
         }
-
-        NotatorSegmentedControl(
-            options: PenTip.allCases,
-            selection: $store.toolSettings.penTip,
-            title: \.displayName
-        )
-
-        Divider().overlay(NotatorTokens.borderSubtle)
-
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Stabilization")
-                    .font(NotatorTokens.Typography.menuRow)
-                    .foregroundStyle(NotatorTokens.inkPrimary)
-                Spacer()
-                Text("\(Int(round(store.toolSettings.smoothing * 100)))%")
-                    .font(NotatorTokens.Typography.numericReadout)
-                    .foregroundStyle(NotatorTokens.inkSecondary)
-            }
-            NotatorFluidSlider(value: $store.toolSettings.smoothing, in: 0...1)
-        }
-
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Pressure Dynamics")
-                    .font(NotatorTokens.Typography.menuRow)
-                    .foregroundStyle(NotatorTokens.inkPrimary)
-                Spacer()
-                Text("\(Int(round(store.toolSettings.pressureDynamics * 100)))%")
-                    .font(NotatorTokens.Typography.numericReadout)
-                    .foregroundStyle(NotatorTokens.inkSecondary)
-            }
-            NotatorFluidSlider(value: $store.toolSettings.pressureDynamics, in: 0...1)
-        }
-
-        if store.toolSettings.penTip != .fineliner {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Tip Sharpness")
-                        .font(NotatorTokens.Typography.menuRow)
-                        .foregroundStyle(NotatorTokens.inkPrimary)
-                    Spacer()
-                    Text("\(Int(round(store.toolSettings.tipSharpness * 100)))%")
-                        .font(NotatorTokens.Typography.numericReadout)
-                        .foregroundStyle(NotatorTokens.inkSecondary)
-                }
-                NotatorFluidSlider(value: $store.toolSettings.tipSharpness, in: 0...1)
-            }
-        }
-
-        Toggle("Clean Ink", isOn: $store.toolSettings.cleanInk)
-            .font(NotatorTokens.Typography.menuRow)
-            .foregroundStyle(NotatorTokens.inkPrimary)
-            .tint(NotatorTokens.accentPrimary)
-            .frame(minHeight: 40)
+        .font(NotatorTokens.Typography.menuRow)
+        .foregroundStyle(NotatorTokens.inkPrimary)
+        .tint(NotatorTokens.accentPrimary)
     }
 
-    private func penPresetChip(preset: PenQuickPreset, index: Int) -> some View {
-        let isActive = store.toolSettings.activePenPresetIndex == index
-        let swatchIdx = min(max(preset.inkSwatchIndex, 0), NotatorTokens.inkSwatches.count - 1)
-        let dotColor = preset.customInkRGBA8.map(Color.fromPackedRGBA8) ?? NotatorTokens.inkSwatches[swatchIdx].color(for: currentSurface)
-        let dotDiameter = min(max(CGFloat(preset.widthMm) * 6.5, 5.5), 11.5)
-
-        return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
-            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                store.applyPenPreset(at: index)
+    private func adjustment(_ name: String, value: Binding<Float>) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(name)
+                Spacer()
+                Text(value.wrappedValue, format: .percent.precision(.fractionLength(0)))
+                    .font(NotatorTokens.Typography.numericReadout)
+                    .foregroundStyle(NotatorTokens.inkSecondary)
             }
-        } label: {
-            VStack(spacing: 4) {
-                HStack(spacing: 3) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: dotDiameter, height: dotDiameter)
-                        .overlay(Circle().strokeBorder(NotatorTokens.borderHairline, lineWidth: 0.75))
-
-                    Text(preset.name)
-                        .font(NotatorTokens.Typography.sectionLabel)
-                        .foregroundStyle(isActive ? NotatorTokens.inkPrimary : NotatorTokens.inkSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                }
-
-                Text(String(format: "%.1f mm", preset.widthMm))
-                    .font(NotatorTokens.Typography.metadata)
-                    .foregroundStyle(isActive ? NotatorTokens.accentText : NotatorTokens.inkMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 48)
-            .padding(.horizontal, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isActive ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(
-                        isActive ? NotatorTokens.accentPrimary : NotatorTokens.borderSubtle,
-                        lineWidth: isActive ? (differentiateWithoutColor ? 2 : 1.5) : 1
-                    )
-            )
-            .contentShape(Rectangle())
+            NotatorFluidSlider(value: value, in: 0...1)
+                .accessibilityLabel(name)
         }
-        .buttonStyle(NotatorPressButtonStyle(scale: 0.96))
-        .contextMenu {
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.65)
-                store.saveCurrentAsPenPreset(at: index)
-            } label: {
-                Label("Save Current Style to \(preset.name)", systemImage: "square.and.arrow.down")
-            }
-        }
-        .accessibilityLabel("\(preset.name), \(String(format: "%.1f millimeters", preset.widthMm))")
-        .accessibilityHint("Tap to apply preset, press and hold to save current style to this slot")
-        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -791,6 +706,44 @@ struct ColorPalettePopover: View {
     }
 }
 
+struct StrokeWidthControl: View {
+    @Bindable var store: NotatorStore
+    let slotIndex: Int
+
+    static func label(_ width: Float) -> String {
+        width.formatted(.number.precision(.fractionLength(1...2))) + " mm"
+    }
+
+    var body: some View {
+        let settings = store.toolSettings
+        let title = settings.activeTool == .eraser ? "Eraser Size" : "Stroke Width"
+        let width = settings.activeStrokeWidthMM
+        let scale = StrokeWidthScale(range: settings.activeStrokeWidthRangeMM,
+                                     handwriting: settings.activeTool == .pen || settings.activeTool == .pencil)
+        VStack(spacing: 0) {
+            HStack {
+                Text(title)
+                    .font(NotatorTokens.Typography.menuRow)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                Spacer()
+                Text(Self.label(width))
+                    .font(NotatorTokens.Typography.numericReadout)
+                    .foregroundStyle(NotatorTokens.accentText)
+            }
+            NotatorFluidSlider(value: Binding(
+                get: { scale.position(for: width) },
+                set: { position in
+                    guard store.toolSettings.selectedQuickSizeSlot == slotIndex else { return }
+                    store.toolSettings.activeStrokeWidthMM = scale.width(at: position)
+                    if case .sizeSlider = store.activePopover { store.syncBrush() }
+                }
+            ), in: 0...1)
+            .accessibilityLabel(title)
+            .accessibilityValue(Self.label(width))
+        }
+    }
+}
+
 // MARK: - Continuous Stroke Size Slider Popover (324pt Claude Card + 72pt Curve Preview)
 
 struct SizeSliderPopover: View {
@@ -801,43 +754,10 @@ struct SizeSliderPopover: View {
         store.activePage?.paperSurface ?? .warmAlabaster
     }
 
-    private var widthRange: ClosedRange<Float> {
-        store.toolSettings.activeStrokeWidthRangeMM
-    }
-
-    private var currentWidthMM: Float {
-        let presets = store.toolSettings.quickSizePresetsMM
-        guard !presets.isEmpty else { return widthRange.lowerBound }
-        let safeIdx = min(max(slotIndex, 0), presets.count - 1)
-        return presets[safeIdx]
-    }
-
-    private var sizeBinding: Binding<Float> {
-        Binding(
-            get: { currentWidthMM },
-            set: { newVal in
-                let range = widthRange
-                var presets = store.toolSettings.quickSizePresetsMM
-                guard !presets.isEmpty else { return }
-                let safeIdx = min(max(slotIndex, 0), presets.count - 1)
-                presets[safeIdx] = min(max(newVal, range.lowerBound), range.upperBound)
-                store.toolSettings.quickSizePresetsMM = presets
-                store.syncBrush()
-            }
-        )
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(store.toolSettings.activeTool == .eraser ? "Eraser Size" : "Stroke Width")
-                    .font(NotatorTokens.Typography.popoverHeader)
-                    .foregroundStyle(NotatorTokens.inkPrimary)
-                Spacer()
-                Text(String(format: "%.1f mm", currentWidthMM))
-                    .font(NotatorTokens.Typography.numericReadout)
-                    .foregroundStyle(NotatorTokens.accentText)
-            }
+        let currentWidthMM = store.toolSettings.activeStrokeWidthMM
+        VStack(alignment: .leading, spacing: 8) {
+            StrokeWidthControl(store: store, slotIndex: slotIndex)
 
             // Live rendered stroke curve preview on current paper surface
             ZStack {
@@ -861,7 +781,7 @@ struct SizeSliderPopover: View {
                     }
                     let baseWidth = store.toolSettings.activeTool == .eraser
                         ? CGFloat(store.toolSettings.eraserRadiusPoints * 2)
-                        : min(max(CGFloat(currentWidthMM) * 2.835, 1.2), 36)
+                        : min(max(CGFloat(currentWidthMM) * 2.835, 0.5), 36)
                     let isFountain = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .fountain
                     let isBrush = store.toolSettings.activeTool == .pen && store.toolSettings.penTip == .brush
                     let isHighlighter = store.toolSettings.activeTool == .highlighter
@@ -919,8 +839,6 @@ struct SizeSliderPopover: View {
                 }
             }
             .frame(height: 72)
-
-            NotatorFluidSlider(value: sizeBinding, in: widthRange)
         }
         .padding(NotatorTokens.Layout.popoverPadding)
     }

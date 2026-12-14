@@ -1,46 +1,40 @@
 import SwiftUI
 
-struct InkStylePicker: View {
+struct PenTipPicker: View {
     let store: NotatorStore
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let columns = typeSize.isAccessibilitySize ? 1 : (typeSize >= .xLarge ? 2 : 3)
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
-            ForEach(InkStyle.allCases) { style in
-                let settings = style.applying(to: store.toolSettings)
-                let selected = settings == store.toolSettings
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: typeSize.isAccessibilitySize ? 1 : 2)
+        LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(PenTip.writingTips) { tip in
+                let selected = store.toolSettings.penTip == tip
                 Button {
-                    store.toolSettings = settings
-                    store.syncBrush()
-                    store.activePopover = .none
+                    store.toolSettings.selectPenTip(tip)
                 } label: {
-                    VStack(spacing: 3) {
-                        if let path = InkStyle.previews[style] {
-                            Path(path)
-                                .fill(style == .highlighter ? Color(hex: 0xE7B53E) : NotatorTokens.inkPrimary)
-                                .opacity(style == .graphite ? 0.58 : 1)
+                    VStack(spacing: 2) {
+                        if let path = PenTip.previews[tip] {
+                            Path(path).fill(NotatorTokens.inkPrimary)
                                 .frame(width: 68, height: 21)
                                 .accessibilityHidden(true)
                         }
-                        Text(style.rawValue)
-                            .font(NotatorTokens.Typography.sectionLabel)
-                            .foregroundStyle(NotatorTokens.inkPrimary)
-                            .minimumScaleFactor(0.88)
+                        Text(tip.displayName)
+                            .font(NotatorTokens.Typography.menuRow)
+                            .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkPrimary)
                     }
+                    .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .background(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl,
                                 in: RoundedRectangle(cornerRadius: 11))
                     .overlay {
                         if selected {
-                            RoundedRectangle(cornerRadius: 11).strokeBorder(NotatorTokens.accentPrimary, lineWidth: 2)
+                            RoundedRectangle(cornerRadius: 11).strokeBorder(NotatorTokens.accentPrimary, lineWidth: 1.5)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(NotatorPressButtonStyle())
-                .accessibilityLabel(style.rawValue)
-                .accessibilityValue(String(format: "%.1f millimeters", settings.activeStrokeWidthMM))
+                .accessibilityLabel(tip.displayName)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
