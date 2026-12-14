@@ -82,6 +82,11 @@ impl OneEuro2D {
     }
 
     pub fn filter(&mut self, x: f32, y: f32, dt: f32) -> (f32, f32) {
+        let (fx, fy, _) = self.filter_with_motion(x, y, dt);
+        (fx, fy)
+    }
+
+    fn filter_with_motion(&mut self, x: f32, y: f32, dt: f32) -> (f32, f32, bool) {
         let Some((prev_x, prev_y)) = self.last_pos else {
             self.last_pos = Some((x, y));
             self.dir_anchor = Some((x, y));
@@ -90,7 +95,7 @@ impl OneEuro2D {
             self.corner_boost = 0.0;
             self.dx_filter.filter(0.0, 1.0);
             self.dy_filter.filter(0.0, 1.0);
-            return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0));
+            return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0), false);
         };
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
         let step_dx = x - prev_x;
@@ -109,7 +114,8 @@ impl OneEuro2D {
         // sharp letter corners (`w`, `v`, `z`, `L`) while eliminating post-corner leg bowing.
         let previous_step = self.last_step_dir;
         self.corner_boost *= 0.62;
-        if step_d >= 0.25 {
+        let moving = step_d >= 0.25;
+        if moving {
             let cur_step = (step_dx / step_d, step_dy / step_d);
             let step_consistent = self
                 .last_step_dir
@@ -153,7 +159,7 @@ impl OneEuro2D {
         let fy = self.y_filter.filter(y, a);
         // Release only forward lag, along the bisector of two consistent steps.
         // Feed the correction back so a sudden stop cannot snap the tip backward.
-        if self.pen_follow > 0.0 && step_d >= 0.25
+        if self.pen_follow > 0.0 && moving
             && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
         {
             let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
@@ -166,7 +172,7 @@ impl OneEuro2D {
             self.x_filter.y += advance * tx;
             self.y_filter.y += advance * ty;
         }
-        (self.x_filter.y, self.y_filter.y)
+        (self.x_filter.y, self.y_filter.y, moving)
     }
 
     pub fn reset(&mut self) {
@@ -265,13 +271,8 @@ impl StrokeFilter {
         if self.smoothing > 1e-3 {
             // Motion thresholds describe the hand moving on the glass.
             let (x, y) = (pt.x * self.zoom, pt.y * self.zoom);
-            // A stationary dot retains peak force, including provisional readings.
-            // Avoid boosting a transient spike before the corrected force arrives.
-            moving = self.pos_filter.last_pos.is_some_and(|(px, py)| {
-                let (dx, dy) = (x - px, y - py);
-                dx * dx + dy * dy >= 0.25 * 0.25
-            });
-            let (fx, fy) = self.pos_filter.filter(x, y, dt);
+            let (fx, fy, advanced) = self.pos_filter.filter_with_motion(x, y, dt);
+            moving = advanced;
             pt.x = fx / self.zoom;
             pt.y = fy / self.zoom;
         }
@@ -337,8 +338,8 @@ impl StrokeFilter {
         } else {
             base_force_alpha
         };
-        // Keep the quiet band for sensor chatter. Open the filter for a
-        // deliberate accent or lift so the pressure change lands at the nib.
+        // Open the filter for a moving accent or lift. Stationary dots retain
+        // peak force, so boosting provisional readings can overfill a tap.
         if moving && self.pos_filter.pen_follow > 0.0 && self.force_ema.initialized {
             let delta = (pt.force - self.force_ema.y).abs();
             let accent = ((delta - 0.06) / 0.30).clamp(0.0, 1.0);
