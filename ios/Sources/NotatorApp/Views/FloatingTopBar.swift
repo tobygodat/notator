@@ -6,7 +6,7 @@ import SwiftUI
 struct FloatingTopBar: View {
     @Bindable var store: NotatorStore
     let availableWidth: CGFloat
-    var onToggleSidebar: () -> Void
+    let reservesSidebarToggle: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editingNotebookID: String?
@@ -35,17 +35,10 @@ struct FloatingTopBar: View {
 
     private var leftCapsule: some View {
         HStack(spacing: 4) {
-            Button(action: onToggleSidebar) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(NotatorTokens.inkPrimary)
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
-                    .contentShape(Rectangle())
+            if reservesSidebarToggle {
+                Color.clear.frame(width: NotatorTokens.Layout.minTouchTarget)
+                dividerHairline
             }
-            .buttonStyle(NotatorPressButtonStyle())
-            .accessibilityLabel("Toggle Library Sidebar")
-
-            dividerHairline
 
             if isEditingTitle {
                 TextField("Note title", text: $draftTitle)

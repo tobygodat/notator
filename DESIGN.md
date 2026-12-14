@@ -121,7 +121,8 @@ The paper canvas runs edge-to-edge across the full viewport with safe-area bleed
 
 The workspace uses a native `NavigationSplitView` (`300pt` ideal sidebar width, `280–320pt` range in landscape) that adapts to a 1:1 interactive finger-only overlay drawer with `scrim.modal`, rubber-banding, and momentum projection in portrait. Apple Pencil touches near the left edge pass straight through to the canvas without triggering the drawer.
 
-- **Sidebar header row**: `Notator` wordmark on the left and an instant circular terracotta `+` New Note button (`38pt` visible fill in `#D97757`, `44x44 pt` tap target, zero tap latency) on the right, with `.contextMenu` paper/template presets on long press.
+- **Sidebar header row**. The sidebar toggle stays fixed at the workspace’s top leading inset as the sidebar opens and closes. The `Notator` wordmark follows it, with the terracotta `+` New Note button on the right (`38pt` visible fill, `44x44 pt` tap target).
+- **New Note**. Tap in the sidebar or empty library to choose paper, template, size and orientation or import a PDF. Hold to create a note from one of the last three distinct styles, most recent first. Dotted, Ruled and Blank fill unused slots.
 - **Search bar**: Spacious `42pt` rounded pill (`Search notes`, `surface.control`, `1px` hairline).
 - **Core views**: `All Notes`, `Pinned`, and `Recent` (`46pt` rows with sliding `matchedGeometryEffect` selection pill and right-aligned tabular counts).
 - **Folders**: Indented rows with the `folder` SF Symbol, folder name, and tabular count. Only the section header carries a `44x44 pt` `+` button.

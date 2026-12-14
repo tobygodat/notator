@@ -218,7 +218,7 @@ public enum PageOrientation: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
-public struct NewNotePreset: Equatable, Codable, Sendable {
+public struct NewNotePreset: Hashable, Codable, Sendable {
     public var surface: NotatorTokens.PaperSurface
     public var template: NotatorTokens.PaperTemplate
     public var sizePreset: PageSizePreset
