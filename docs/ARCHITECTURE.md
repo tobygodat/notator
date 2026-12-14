@@ -62,6 +62,12 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 
 The Rust core tests the eraser path against the original stroke centerlines, including any already cut during this gesture. Each interval along the path targets the topmost stroke in page order, with pen and pencil above highlighter. Fragments keep their original position in that order until lift. This lets a single swipe erase separate marks without cutting through exposed ink on a return pass. Layer uses the same splitting, cancellation, save and undo paths as Precision.
 
+### Paper on imported PDFs
+
+The Metal compositor samples the paper pattern in page coordinates for the base PDF texture, zoomed detail and extra margin. Pure blank paper uses the original texture directly. Other light surfaces multiply the PDF by the paper. Charcoal inverts the PDF and uses screen blending. Thumbnails and vector export use the same blend order before adding highlights and ink.
+
+A single SQLite update applies paper changes to a notebook. Omitted fields keep their per-page values. The operation leaves source assets, page sizes and stroke blobs intact.
+
 ### Storage and memory budget
 
 - SQLite stores ink in `pages.strokes_blob`. The additive `right_margin_pt` column widens the sheet and exported page while keeping the source PDF at its original scale.

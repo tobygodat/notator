@@ -32,7 +32,7 @@ public struct WritingStripPageMetrics: Equatable, Sendable {
         let w = max(pageSize.width, 100)
         let h = max(pageSize.height, 100)
 
-        if hasPDFBackground {
+        if hasPDFBackground && template == .blank {
             let marginX = min(max(w * 0.06, 20), 48)
             let topY = min(max(h * 0.06, 24), 56)
             let lineH = min(max(h * 0.032, 22), 32)

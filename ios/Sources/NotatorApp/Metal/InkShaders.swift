@@ -27,7 +27,20 @@ struct PaperUniforms {
     var spacing: Float
     var templateKind: UInt32
     var pixelsPerPoint: Float
-    var _pad: Float = 0
+    var paperIsDark: UInt32
+
+    init(page: PageSummary, rect: CGRect, pixelsPerPoint: Float) {
+        fillColor = page.paperSurface.fillRGBA
+        ruleColor = page.paperSurface.ruleRGBA
+        marginColor = page.paperSurface.marginRGBA
+        tileOriginPage = SIMD2(Float(rect.minX), Float(rect.minY))
+        tileSizePage = SIMD2(Float(rect.width), Float(rect.height))
+        pageSize = SIMD2(page.canvasWidthPoints, page.heightPoints)
+        spacing = page.template.spacingPoints
+        templateKind = UInt32(page.template.rawValue)
+        self.pixelsPerPoint = pixelsPerPoint
+        paperIsDark = page.paperSurface.isDark ? 1 : 0
+    }
 }
 
 /// Uniforms for tile compositing blit.
@@ -112,12 +125,14 @@ final class InkShaderLibrary {
 
     let device: MTLDevice
     let paperPipeline: MTLRenderPipelineState
+    let pdfPaperPipeline: MTLRenderPipelineState
     let paperShadowPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let opaqueTileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
+    let screenHighlighterPipeline: MTLRenderPipelineState
     let pdfHighlighterBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
     let lassoHandlePipeline: MTLRenderPipelineState
@@ -156,6 +171,14 @@ final class InkShaderLibrary {
         paperDesc.colorAttachments[0].pixelFormat = pixelFormat
         paperDesc.binaryArchives = archives
         self.paperPipeline = try device.makeRenderPipelineState(descriptor: paperDesc)
+
+        let pdfPaperDesc = MTLRenderPipelineDescriptor()
+        pdfPaperDesc.label = "Notator.PDFPaper"
+        pdfPaperDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        pdfPaperDesc.fragmentFunction = library.makeFunction(name: "pdf_paper_frag")
+        pdfPaperDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pdfPaperDesc.binaryArchives = archives
+        self.pdfPaperPipeline = try device.makeRenderPipelineState(descriptor: pdfPaperDesc)
 
         // 1b. Tactile Paper Sheet Drop Shadow & 1px Hairline Border pipeline
         let shadowDesc = MTLRenderPipelineDescriptor()
@@ -246,6 +269,20 @@ final class InkShaderLibrary {
         premulBlitDesc.binaryArchives = archives
         self.premulBlitPipeline = try device.makeRenderPipelineState(descriptor: premulBlitDesc)
 
+        // Screen premultiplied highlights so white text on charcoal stays white.
+        let screenDesc = MTLRenderPipelineDescriptor()
+        screenDesc.label = "Notator.ScreenHighlighter"
+        screenDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        screenDesc.fragmentFunction = library.makeFunction(name: "tile_blit_frag")
+        screenDesc.colorAttachments[0].pixelFormat = pixelFormat
+        screenDesc.colorAttachments[0].isBlendingEnabled = true
+        screenDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        screenDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceColor
+        screenDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        screenDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        screenDesc.binaryArchives = archives
+        self.screenHighlighterPipeline = try device.makeRenderPipelineState(descriptor: screenDesc)
+
         // 4c. PDF Highlighter Multiply Blit pipeline (keeps black PDF text crisp underneath highlights)
         let pdfHlBlitDesc = MTLRenderPipelineDescriptor()
         pdfHlBlitDesc.label = "Notator.PDFHighlighterBlit"
@@ -322,8 +359,8 @@ final class InkShaderLibrary {
         // Persist pipeline binaries to Library/Caches/notator_shaders_v6.metallib on physical devices.
         if let archive {
             for desc in [
-                paperDesc, shadowDesc, inkDesc, hlAccumDesc,
-                blitDesc, premulBlitDesc, pdfHlBlitDesc,
+                paperDesc, pdfPaperDesc, shadowDesc, inkDesc, hlAccumDesc,
+                blitDesc, premulBlitDesc, screenDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
@@ -436,7 +473,7 @@ final class InkShaderLibrary {
         float spacing;
         uint templateKind;
         float pixelsPerPoint;
-        float _pad;
+        uint paperIsDark;
     };
 
     struct TileBlitUniforms {
@@ -630,14 +667,7 @@ final class InkShaderLibrary {
         return out;
     }
 
-    fragment float4 paper_template_frag(QuadOut in [[stage_in]],
-                                        constant PaperUniforms& u [[buffer(0)]]) {
-        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
-        float4 color = u.fillColor;
-
-        // Subtle organic paper warmth
-        float microTooth = (paperTooth(pagePos * 0.5) - 0.5) * 0.012;
-        color.rgb = clamp(color.rgb + microTooth, 0.0, 1.0);
+    inline float4 paper_pattern(float2 pagePos, float4 color, constant PaperUniforms& u) {
 
         // 0=Blank, 1=Dotted(5mm), 2=RuledNarrow(6.5mm), 3=RuledStandard(8mm), 4=Grid(5mm), 5=Cornell
         if (u.templateKind == 0u || u.spacing <= 0.1) {
@@ -704,6 +734,27 @@ final class InkShaderLibrary {
         }
 
         return color;
+    }
+
+    fragment float4 paper_template_frag(QuadOut in [[stage_in]],
+                                        constant PaperUniforms& u [[buffer(0)]]) {
+        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
+        float4 color = u.fillColor;
+        float microTooth = (paperTooth(pagePos * 0.5) - 0.5) * 0.012;
+        color.rgb = clamp(color.rgb + microTooth, 0.0, 1.0);
+        return paper_pattern(pagePos, color, u);
+    }
+
+    fragment float4 pdf_paper_frag(QuadOut in [[stage_in]],
+                                   texture2d<float> tex [[texture(0)]],
+                                   sampler samp [[sampler(0)]],
+                                   constant PaperUniforms& u [[buffer(1)]]) {
+        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
+        float3 paper = paper_pattern(pagePos, u.fillColor, u).rgb;
+        float3 pdf = tex.sample(samp, in.uv).rgb;
+        // Multiply on light paper. Screen the inverted PDF on charcoal.
+        float3 result = u.paperIsDark != 0u ? 1.0 - pdf * (1.0 - paper) : pdf * paper;
+        return float4(result, 1.0);
     }
 
     // -------------------------------------------------------------------------

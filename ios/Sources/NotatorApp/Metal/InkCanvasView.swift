@@ -2304,10 +2304,7 @@ final class MetalInkCanvasUIView: UIView {
     }
 
     private func syncBrushToCore() {
-        let effectiveSurface: NotatorTokens.PaperSurface = currentPage.hasPDFBackground
-            ? .purePaper
-            : currentPage.paperSurface
-        bridge.setBrush(toolSettings.toCBrushConfig(for: effectiveSurface))
+        bridge.setBrush(toolSettings.toCBrushConfig(for: currentPage.paperSurface))
     }
 
     // MARK: - Gesture Recognizers (Palm Rejection, Pan, Pinch Zoom, 2/3-Finger Undo/Redo, 120Hz Hover)

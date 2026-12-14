@@ -709,6 +709,10 @@ public struct PageSummary: Identifiable, Hashable, Codable, Sendable {
         set { templateRaw = newValue.rawValue }
     }
 
+    var isOriginalPDF: Bool {
+        hasPDFBackground && paperSurface == .purePaper && template == .blank
+    }
+
     public var hasPDFBackground: Bool {
         pdfAssetId != nil && pdfPageIndex != nil
     }

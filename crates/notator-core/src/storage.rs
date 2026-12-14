@@ -1833,6 +1833,40 @@ impl Storage {
         Ok(changed)
     }
 
+    pub fn set_notebook_appearance(
+        &self,
+        notebook_id: &str,
+        surface: Option<NotatorPaperSurface>,
+        template: Option<NotatorPaperTemplate>,
+    ) -> Result<bool, String> {
+        if surface.is_none() && template.is_none() {
+            return Ok(false);
+        }
+        // One atomic edit, preserving the other setting on mixed-paper notebooks.
+        let mut stmt = self.db.prepare(
+            "UPDATE pages SET surface = COALESCE(?1, surface), template = COALESCE(?2, template),
+             updated_at = ?3, updated_at_ms = ?5, sync_dirty = 1, local_revision = local_revision + 1
+             WHERE notebook_id = ?4 AND is_deleted = 0",
+        )?;
+        match surface {
+            Some(value) => stmt.bind_i64(1, value as i64)?,
+            None => stmt.bind_null(1)?,
+        }
+        match template {
+            Some(value) => stmt.bind_i64(2, value as i64)?,
+            None => stmt.bind_null(2)?,
+        }
+        stmt.bind_i64(3, now_unix_sec())?;
+        stmt.bind_text(4, notebook_id)?;
+        stmt.bind_i64(5, now_unix_ms() as i64)?;
+        stmt.execute()?;
+        let changed = self.db.changes() > 0;
+        if changed {
+            let _ = self.clear_auto_blank(notebook_id);
+        }
+        Ok(changed)
+    }
+
     pub fn set_page_appearance(
         &self,
         page_id: &str,
@@ -1964,6 +1998,51 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notebook_paper_edit_is_atomic_and_scoped() {
+        use NotatorPaperSurface::{PurePaper, Sepia};
+        use NotatorPaperTemplate::{Blank, Dotted5mm, Grid5mm};
+
+        let store = Storage::open(":memory:").unwrap();
+        let nb = store
+            .create_notebook("Exam", None, PurePaper, Blank)
+            .unwrap();
+        let other = store.create_notebook("Other", None, Sepia, Blank).unwrap();
+        let page = store
+            .add_page_with_pdf(&nb.id, Sepia, Dotted5mm, 612.0, 792.0, Some("pdf"), Some(1))
+            .unwrap();
+        store.save_page_blob(&page.id, b"ink").unwrap();
+        store
+            .db
+            .exec(
+                "CREATE TRIGGER reject_paper BEFORE UPDATE OF template ON pages
+             WHEN OLD.page_index = 1 BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .set_notebook_appearance(&nb.id, None, Some(Grid5mm))
+                .is_err()
+        );
+        let info = |id| store.get_page_info(id).unwrap().unwrap();
+        assert_eq!(info(&nb.first_page_id).template, Blank as u32);
+        store.db.exec("DROP TRIGGER reject_paper").unwrap();
+        assert!(
+            store
+                .set_notebook_appearance(&nb.id, None, Some(Grid5mm))
+                .unwrap()
+        );
+        assert_eq!(info(&nb.first_page_id).template, Grid5mm as u32);
+        assert_eq!(info(&nb.first_page_id).surface, PurePaper as u32);
+        let updated = info(&page.id);
+        assert_eq!(updated.surface, Sepia as u32);
+        assert_eq!(updated.template, Grid5mm as u32);
+        assert_eq!(updated.pdf_asset_id.as_deref(), Some("pdf"));
+        assert_eq!(updated.pdf_page_index, Some(1));
+        assert_eq!(store.load_page_blob(&page.id).unwrap(), b"ink");
+        assert_eq!(info(&other.first_page_id).template, Blank as u32);
     }
 
     #[test]
