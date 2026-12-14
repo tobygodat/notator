@@ -1878,7 +1878,7 @@ public final class NotatorStore {
         }
     }
 
-    public func startBenchmark(iterations: Int = 5, usePDF: Bool? = nil) {
+    public func startBenchmark(iterations: Int = 5, usePDF: Bool? = nil, replayHandwriting: Bool = false) {
         guard !isBenchmarkRunning, let canvasView else { return }
         guard !canvasView.hasActiveTouch, !isWritingStripStrokeActive else {
             showWhisper("Finish the gesture before starting the benchmark")
@@ -1889,12 +1889,13 @@ public final class NotatorStore {
         }
         saveWorkspacePreferences()
         isBenchmarkRunning = true
-        benchmarkProgressText = "Preparing 200-stroke page…"
+        benchmarkProgressText = replayHandwriting ? "Preparing handwriting…" : "Preparing 200-stroke page…"
         benchmarkRunner.start(
             store: self,
             canvasView: canvasView,
             iterations: iterations,
             usePDF: usePDF ?? (activePage?.hasPDFBackground == true),
+            replayHandwriting: replayHandwriting,
             onProgress: { [weak self] _, _, status in
                 self?.benchmarkProgressText = status
             },
@@ -1918,7 +1919,8 @@ public final class NotatorStore {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(450))
             self?.startBenchmark(iterations: InkBenchmarkRunner.launchIterations,
-                                 usePDF: ProcessInfo.processInfo.arguments.contains("--perf-bench-pdf"))
+                                 usePDF: ProcessInfo.processInfo.arguments.contains("--perf-bench-pdf"),
+                                 replayHandwriting: InkBenchmarkRunner.launchReplayRequested)
         }
     }
 

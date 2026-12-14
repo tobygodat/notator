@@ -1773,6 +1773,15 @@ struct OverflowMenuPopover: View {
             }
 
             menuActionRow(
+                title: "Replay Handwriting",
+                symbol: "hand.draw",
+                trailingText: store.toolSettings.activeTool == .pencil ? "Pencil" : "Pen"
+            ) {
+                dismiss()
+                store.startBenchmark(replayHandwriting: true)
+            }
+
+            menuActionRow(
                 title: "Run 120Hz Benchmark",
                 symbol: "gauge.with.dots.needle.67percent",
                 trailingText: store.inputLoopMode == .uiUpdateLinkLowLatency ? store.inputLoopMode.shortName : nil

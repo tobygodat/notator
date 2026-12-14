@@ -127,3 +127,19 @@ struct PencilPrediction {
         return c
     }
 }
+
+enum PalmRejection {
+    static func allowsGesture(
+        radius: CGFloat, pencilDown: Bool, pinching: Bool, protectWriting: Bool,
+        hovering: Bool, sinceLift: TimeInterval
+    ) -> Bool {
+        guard !pencilDown, radius <= 58 else { return false }
+        if pinching { return true }
+        let recent = hovering || sinceLift < 0.16
+        return radius <= (protectWriting && recent ? 26 : 38)
+    }
+
+    static func restoresPan(panning: Bool, pinching: Bool, elapsed: TimeInterval, distance: CGFloat) -> Bool {
+        panning && !pinching && elapsed < 0.18 && distance < 44
+    }
+}

@@ -3460,10 +3460,10 @@ final class MetalInkCanvasUIView: UIView {
         let now = CACurrentMediaTime()
         // Restore the camera if a palm nudged it just before Pencil touch-down.
         if touch.type == .pencil {
-            if isPanning && !isAnyPinching &&
-                (now - panBeganTime) < 0.18 &&
-                panCumulativeDistance < 44.0
-            {
+            if PalmRejection.restoresPan(
+                panning: isPanning, pinching: isAnyPinching,
+                elapsed: now - panBeganTime, distance: panCumulativeDistance
+            ) {
                 camera.offset = cameraOffsetBeforePan
                 rawCameraOffset = cameraOffsetBeforePan
                 resetPullToAddIndicator()
@@ -4002,7 +4002,7 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
         }
 
         // UIKit asks before touchesBegan gets to cancel a provisional finger stroke.
-        if let active = activeStylusTouch {
+        if let active = activeStylusTouch, active.type != .pencil || touch.type != .direct {
             guard active.type == .direct, touch.type == .direct, touch !== active,
                   lassoDragMode == .none,
                   gestureRecognizer === pinchGesture || gestureRecognizer === panGesture else { return false }
@@ -4013,27 +4013,14 @@ extension MetalInkCanvasUIView: UIGestureRecognizerDelegate {
         }
 
         if touch.type == .direct {
-            // Reject resting flat palm/wrist touches so they never hijack pinch or pan touch slots.
-            // Keep pinch tolerance generous (<= 58pt) so flat thumbs/fingertips always zoom reliably,
-            // while tightening single-finger pan/tap palm rejection while writing.
-            if touch.majorRadius > 58.0 {
-                return false
-            }
-
-            if gestureRecognizer !== pinchGesture && !isAnyPinching {
-                if touch.majorRadius > 38.0 {
-                    return false
-                }
-                if (gestureRecognizer === panGesture && !toolSettings.drawWithFinger) ||
-                    gestureRecognizer === singleFingerWakeTap ||
-                    gestureRecognizer === singleFingerDoubleTap
-                {
-                    let recentlyWrote = hoverState.isVisible || (CACurrentMediaTime() - lastPencilLiftTime) < 0.16
-                    if recentlyWrote && touch.majorRadius > 26.0 {
-                        return false
-                    }
-                }
-            }
+            let protectWriting = (gestureRecognizer === panGesture && !toolSettings.drawWithFinger)
+                || gestureRecognizer === singleFingerWakeTap || gestureRecognizer === singleFingerDoubleTap
+            guard PalmRejection.allowsGesture(
+                radius: touch.majorRadius, pencilDown: activeStylusTouch?.type == .pencil,
+                pinching: gestureRecognizer === pinchGesture || isAnyPinching,
+                protectWriting: protectWriting, hovering: hoverState.isVisible,
+                sinceLift: CACurrentMediaTime() - lastPencilLiftTime
+            ) else { return false }
 
             // When "Draw with Finger" is ON, don't let single-finger wake tap interfere with drawing dots
             if gestureRecognizer === singleFingerWakeTap && toolSettings.drawWithFinger &&

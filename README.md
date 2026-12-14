@@ -64,6 +64,18 @@ Tap the page counter to open **Pages & Paper**. Choose **This Page** or **All Pa
 
 **Charcoal** inverts PDF content, including images. The original file stays unchanged. PDF exports include the selected paper and your handwriting.
 
+## Replay handwriting
+
+Select **Pen** or **Pencil** in a note and choose **More Options → Replay Handwriting**. Watch a right-handed pass on top and a left-handed pass below it. Each writes “hello” and an equation, then shades with a lower grip. **Stop** returns to the original note. **Run Again** repeats the same input. To compare brushes, close the results, change your settings and replay. For automation, launch with `--replay-handwriting`.
+
+The replay uses a temporary dotted page and disables Scribble to Erase for hatching. The seeded 240 Hz traces vary speed, tremor, pressure, tilt, azimuth, barrel roll and lift timing. The display loop batches samples, delivers delayed pressure and angle corrections, and occasionally omits a prediction to exercise the fallback. **Copy JSON** includes the seed, per-hand rendering data and checks for resting palms, short accidental pans, finger taps and pinches. These checks run the canvas gesture rules with synthetic contacts. Hardware palm classification and physical contact latency require a real Pencil.
+
+### Run in the background on a Mac
+
+Run `./scripts/test-ink-simulator.py` on an Apple silicon Mac with Xcode, an iOS Simulator runtime supporting the 12.9-inch iPad Pro (6th generation), XcodeGen, Python 3 and Rust. The runner creates or reuses **Notator Ink Lab**. It runs XCTest without opening Simulator.app, with a simulator-only destination and bundle ID, a temporary database and a separate build directory. Other worktrees wait for the same virtual iPad. A missing runtime stops the run.
+
+The command prints a directory under `ios/build/InkSimulator/` containing the XCTest result, a Metal render and a JSON report for each tool. The live test drives both passes through the display loop. The render test also drives a fixed clock at 60 and 120 Hz. Compare the rendered ink, gesture checks and cleanup across builds. Use simulator timing only to diagnose the simulator.
+
 ## Measure canvas performance
 
 From an open note, choose **More Options → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.
