@@ -90,4 +90,12 @@ A single SQLite update applies paper changes to a notebook. Omitted fields keep 
 
 ## External services
 
-None. Notator is local-first with no backend API, analytics SDK, or background OCR/AI service.
+Notator runs locally by default. [Agent sharing](AGENT_SHARING.md) is a foreground, opt-in WebSocket connection to a user-run bridge. Automatic setup runs MCP over stdio and opens a temporary private Tailscale Serve route for the iPad WebSocket only. A separate manual mode exposes MCP over HTTP for development or HTTP clients. Each conversation gets an independent capability and a separate one-use iPad credential. No library database, page IDs or original PDF files go to the bridge.
+
+The iPad supplies a separate random resume credential on first connection. When a resumable connection drops, the bridge clears the current image, rejects pending ink, and allows five minutes to reconnect without changing the original one-hour deadline or drawing permission. Stop Sharing and normal closure end the session. A reconnect replaces any stale socket. Old clients without a resume credential still disconnect immediately.
+
+`AgentShare` invalidates drawing revisions on edits. The existing save handoff coalesces updates. `notator_snapshot_new` retains immutable committed point buffers for the current page. `AnswerRenderer` draws paper or a single PDF background and simplified ink off the main actor. A generation check discards superseded renders. The bridge retains only the latest image. A Check Answer event is separate from ordinary updates.
+
+Check Answer temporarily places a one-finger or Pencil drag surface above the canvas. The overlay converts the active page frame into its local coordinates, clips the selection, and requests a crop in page points. Rendering uses the crop as the bitmap viewport, including for PDFs. The iPad keeps the crop with its drawing revision and maps normalized reply coordinates into that rectangle. Subsequent edits return to full-page sharing.
+
+Agent paths are validated against the current revision and page on the iPad. Rust bounds and validates the complete batch before allocating stroke IDs, reuses the document’s AddStrokes undo command and returns a dirty rectangle. The normal asynchronous save pipeline persists the edit. No sharing work runs in the Metal draw callback.

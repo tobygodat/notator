@@ -2099,6 +2099,125 @@ pub unsafe extern "C" fn notator_page_encoded_byte_size(engine: *const NotatorEn
 }
 
 /// # Safety
+/// Buffers must be valid for their declared lengths for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_add_agent_ink(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    size: NotatorPoint2D,
+    points: *const NotatorPoint2D,
+    count: usize,
+    lengths: *const u32,
+    paths: usize,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        let Some(id) = (unsafe { cstr_to_str(page_id) }) else {
+            return NotatorRect::EMPTY;
+        };
+        if points.is_null()
+            || lengths.is_null()
+            || !(2..=1024).contains(&count)
+            || !(1..=32).contains(&paths)
+        {
+            return NotatorRect::EMPTY;
+        }
+        let dirty = engine.add_agent_ink(
+            id,
+            size,
+            unsafe { std::slice::from_raw_parts(points, count) },
+            unsafe { std::slice::from_raw_parts(lengths, paths) },
+        );
+        if dirty.is_empty() {
+            engine.set_error("Invalid drawing or page busy");
+        }
+        dirty
+    })
+}
+
+pub struct NotatorSnapshot(Vec<crate::codec::SnapshotStroke>);
+
+/// # Safety
+/// Pass a live engine and a null-terminated page ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_new(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> *mut NotatorSnapshot {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let id = unsafe { cstr_to_str(page_id) };
+        match id.and_then(|id| engine.share_snapshot(id)) {
+            Some(strokes) => Box::into_raw(Box::new(NotatorSnapshot(strokes))),
+            None => {
+                engine.set_error("Finish editing the current page before sharing.");
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// # Safety
+/// The snapshot must remain live through all calls. The visitor must not retain
+/// the borrowed point or color buffers after returning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_draw(
+    snapshot: *const NotatorSnapshot,
+    context: *mut std::ffi::c_void,
+    visit: Option<
+        extern "C" fn(*mut std::ffi::c_void, *const f32, bool, *const NotatorPoint2D, usize, f32),
+    >,
+) -> bool {
+    guarded(false, || {
+        let (Some(snapshot), Some(visit)) = (unsafe { snapshot.as_ref() }, visit) else {
+            return false;
+        };
+        if context.is_null() {
+            return false;
+        }
+        let mut path = Vec::new();
+        for marker in [true, false] {
+            for stroke in &snapshot.0 {
+                if stroke.style.tool.is_highlighter() != marker || stroke.points.is_empty() {
+                    continue;
+                }
+                path.clear();
+                path.extend(
+                    stroke
+                        .points
+                        .iter()
+                        .map(|p| NotatorPoint2D { x: p.x, y: p.y }),
+                );
+                visit(
+                    context,
+                    stroke.style.color.as_ptr(),
+                    marker,
+                    path.as_ptr(),
+                    path.len(),
+                    stroke.style.width_pt,
+                );
+            }
+        }
+        true
+    })
+}
+
+/// # Safety
+/// Pass a snapshot created by notator_snapshot_new exactly once, after drawing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_free(snapshot: *mut NotatorSnapshot) {
+    guarded((), || {
+        if !snapshot.is_null() {
+            unsafe { drop(Box::from_raw(snapshot)) };
+        }
+    });
+}
+
+/// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_export_strokes_json(
@@ -2300,7 +2419,31 @@ mod tests {
             assert!(exp_str.contains("\"strokes\":[{"));
             notator_string_free(exp_ptr);
 
+            let wrong = CString::new("different").unwrap();
+            assert!(notator_snapshot_new(engine, wrong.as_ptr()).is_null());
+            let snapshot = notator_snapshot_new(engine, page_id.as_ptr());
+            assert!(!snapshot.is_null());
+            notator_page_clear(engine);
             notator_engine_free(engine);
+
+            extern "C" fn count_path(
+                ctx: *mut std::ffi::c_void,
+                _: *const f32,
+                _: bool,
+                _: *const NotatorPoint2D,
+                count: usize,
+                _: f32,
+            ) {
+                if count > 0 {
+                    unsafe { *ctx.cast::<usize>() += 1 };
+                }
+            }
+            let mut paths = 0usize;
+            let ctx = ptr::addr_of_mut!(paths).cast();
+            assert!(!notator_snapshot_draw(snapshot, ctx, None));
+            assert!(notator_snapshot_draw(snapshot, ctx, Some(count_path)));
+            assert_eq!(paths, 1);
+            notator_snapshot_free(snapshot);
         }
     }
 
