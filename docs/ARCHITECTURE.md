@@ -58,6 +58,12 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
    - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. The live highlighter reuses the 512×512 accumulation texture after tile rendering. Active and predicted geometry share a max-blend pass cropped to the visible stroke. The renderer composites the result once beneath ink, using multiply on light paper and PDFs. The Rust mesh uses flat ends and round joins. Each exported marker is a single vector path.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
 
+### Pen
+
+On two aligned steps the filter releases some lag along the direction of motion. The correction stays within the measured displacement, feeds back into the filter at stops and leaves transverse stabilization in place. Raw input bypasses it. Fountain, Ballpoint and Brush use the saved capture scale for velocity, width smoothing and tapers. Fountain smooths pressure before projecting a rolled elliptical nib onto each edge, corner and cap. PDF paths use the projected width.
+
+At lift, the core rebuilds from the earliest endpoint correction and applies the exit taper. Trimming the beginning still requires a full rebuild. Each Metal frame slot holds a revision for live ink at buffer offset zero. Rust tracks the first changed vertex over the last 16 revisions, so alternate slots can copy just the changed tail. Unknown revisions, new strokes, buffer replacement and writes over the prefix require a full upload. Live ink can grow each slot to 2 MiB. Larger uploads use temporary buffers.
+
 ### Graphite Pencil
 
 Rust maps pressure to tone and a smaller width change. Below 52° altitude the nib progressively stretches along the barrel azimuth. With Tilt to Shade enabled, a majority of the last 12 contacts below 35° suppresses Scribble-to-Erase and Hold-to-Snap. New Pencil strokes store softness in the existing pressure response field and the tilt switch in tilt sensitivity. Earlier Pencil strokes use their saved values with the new renderer. Stroke Smoothing still switches filtering off.
@@ -79,6 +85,7 @@ A single SQLite update applies paper changes to a notebook. Omitted fields keep 
 - SQLite stores ink in `pages.strokes_blob`. The additive `right_margin_pt` column widens the sheet and exported page while keeping the source PDF at its original scale.
 - Each notebook’s Scratch Paper uses a separate SQLite database and undo history. Document export excludes it. Personal pen setup keeps trials in memory and saves only the chosen response and previous settings.
 - `NTR3` uses 0.05 pt position deltas and LZ4. Bits 0–2 of the per-stroke flags describe changing telemetry. Bits 3–7 store capture density in quarter steps above 1× for consistent curve sampling at reopen and export. Legacy strokes decode as 1×.
+- An optional `PEN2` suffix after the roll stream stores one bit per stroke, low bit first. Only flagged strokes use the new nib and screen-space dynamics. Older readers ignore this suffix and discard it if they rewrite the page.
 - **Memory budget**: Decoded strokes are cached around the active page. On frame start and PDF texture installation the renderer gives page tiles up to 48 MiB of a shared 72 MiB allowance after accounting for resident PDF textures. PDF base and detail textures have separate 36 MiB and 12 MiB caps. Both caches evict textures on memory warnings.
 
 ## External services

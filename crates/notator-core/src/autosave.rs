@@ -795,6 +795,7 @@ mod tests {
             id,
             style: StrokeStyle {
                 density: 0,
+                pen_v2: false,
                 tool: NotatorToolKind::FountainPen,
                 width_pt: 2.0,
                 color: [0.1, 0.1, 0.1, 1.0],

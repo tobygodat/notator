@@ -59,6 +59,7 @@ pub struct OneEuro2D {
     dir_anchor: Option<(f32, f32)>,
     prev_dir: Option<(f32, f32)>,
     corner_boost: f32,
+    pen_follow: f32,
 }
 
 impl OneEuro2D {
@@ -76,6 +77,7 @@ impl OneEuro2D {
             dir_anchor: None,
             prev_dir: None,
             corner_boost: 0.0,
+            pen_follow: 0.0,
         }
     }
 
@@ -105,6 +107,7 @@ impl OneEuro2D {
 
         // Smooth decaying corner-release envelope: prevents a sudden 1-sample knee when exiting
         // sharp letter corners (`w`, `v`, `z`, `L`) while eliminating post-corner leg bowing.
+        let previous_step = self.last_step_dir;
         self.corner_boost *= 0.62;
         if step_d >= 0.25 {
             let cur_step = (step_dx / step_d, step_dy / step_d);
@@ -146,7 +149,22 @@ impl OneEuro2D {
         }
 
         self.last_pos = Some((x, y));
-        (self.x_filter.filter(x, a), self.y_filter.filter(y, a))
+        let fx = self.x_filter.filter(x, a);
+        let fy = self.y_filter.filter(y, a);
+        // Release only forward lag, along the bisector of two consistent steps.
+        // Feed the correction back so a sudden stop cannot snap the tip backward.
+        if self.pen_follow > 0.0 && step_d >= 0.25
+            && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
+        {
+            let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
+            let travel = ((step_d / dt - 108.0) / 252.0).clamp(0.0, 1.0);
+            let (tx, ty) = (0.5 * (px + cx), 0.5 * (py + cy));
+            let lag = (x - fx) * tx + (y - fy) * ty;
+            let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
+            self.x_filter.y += advance * tx;
+            self.y_filter.y += advance * ty;
+        }
+        (self.x_filter.y, self.y_filter.y)
     }
 
     pub fn reset(&mut self) {
@@ -250,6 +268,10 @@ impl StrokeFilter {
 
         self.filter_dynamics_in_place(&mut pt);
         pt
+    }
+
+    pub(crate) fn enable_pen_response(&mut self) {
+        self.pos_filter.pen_follow = 0.86 * (1.0 - self.smoothing);
     }
 
     /// Filters a UIKit ephemeral predicted sample on a transient clone of the active filter.
@@ -358,8 +380,8 @@ fn median_body_force(points: &[StrokePoint]) -> f32 {
     let lo = points.len() / 5;
     let hi = ((points.len() * 4) / 5).max(lo + 1);
     let mut body_forces: Vec<f32> = points[lo..hi].iter().map(|p| p.force).collect();
-    body_forces.sort_by(|a, b| a.total_cmp(b));
-    body_forces[body_forces.len() / 2]
+    let mid = body_forces.len() / 2;
+    *body_forces.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
 /// Estimates incoming unit tangent and signed curvature right before `points[k]`.
@@ -622,7 +644,7 @@ pub fn catch_up_endpoint_to_raw_tail(
     raw_tail_xy: &[(f32, f32)],
     preserve_anti_hooks: bool,
 ) -> bool {
-    catch_up_at_zoom(points, raw_tail_xy, preserve_anti_hooks, 1.0)
+    catch_up_at_zoom(points, raw_tail_xy, preserve_anti_hooks, 1.0).is_some()
 }
 
 pub(crate) fn catch_up_at_zoom(
@@ -630,10 +652,10 @@ pub(crate) fn catch_up_at_zoom(
     raw_tail_xy: &[(f32, f32)],
     preserve_anti_hooks: bool,
     zoom: f32,
-) -> bool {
+) -> Option<usize> {
     let n = points.len();
     if n < 2 || raw_tail_xy.is_empty() {
-        return false;
+        return None;
     }
     let target_xy = *raw_tail_xy.last().unwrap();
     let last_pt = points[n - 1];
@@ -641,7 +663,7 @@ pub(crate) fn catch_up_at_zoom(
     let lag_dy = target_xy.1 - last_pt.y;
     let lag_dist = (lag_dx * lag_dx + lag_dy * lag_dy).sqrt();
     if lag_dist * zoom <= 1e-3 {
-        return false;
+        return None;
     }
 
     // Guard against re-introducing an involuntary raw lift-off hook that strong smoothing had
@@ -667,7 +689,7 @@ pub(crate) fn catch_up_at_zoom(
                 if excess > 1.50
                     || (lag_dist * zoom <= 4.5 && (excess > 0.87 || (low_force_lift && excess > 0.45)))
                 {
-                    return false;
+                    return None;
                 }
             }
             Some(bf)
@@ -681,7 +703,7 @@ pub(crate) fn catch_up_at_zoom(
     const MAX_BLEND: usize = 8;
     let blend_count = (n - 1).min(raw_tail_xy.len()).min(MAX_BLEND);
     if blend_count == 0 {
-        return false;
+        return None;
     }
 
     let mut saved_xy = [(0.0f32, 0.0f32); MAX_BLEND];
@@ -707,11 +729,11 @@ pub(crate) fn catch_up_at_zoom(
                 points[pt_idx].x = saved_xy[step - 1].0;
                 points[pt_idx].y = saved_xy[step - 1].1;
             }
-            return false;
+            return None;
         }
     }
 
-    true
+    Some(n - blend_count)
 }
 
 /// Evaluates a polyline `pts` with monotonic cumulative arc lengths `cum_len` at exact
@@ -1173,6 +1195,37 @@ pub fn patch_estimated_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pen_follows_fast_runs_without_overshooting_stops_or_amplifying_tremor() {
+        for zoom in [1.0, 4.0] {
+            let mut pen = StrokeFilter::new(0.3);
+            pen.zoom = zoom;
+            let mut reference = pen.clone();
+            pen.enable_pen_response();
+            let mut last = 0.0;
+            let mut lag = 0.0;
+            let mut original_lag = 0.0;
+            for i in 0..90 {
+                let input = NotatorInputSample {
+                    x: i.min(80) as f32 * 2.0 / zoom,
+                    y: (if i % 2 == 0 { 0.10 } else { -0.10 }) / zoom,
+                    timestamp: i as f64 / 240.0,
+                    ..Default::default()
+                };
+                let pt = pen.filter_sample(input);
+                let old = reference.filter_sample(input);
+                assert!(pt.x >= last - 1e-4 && pt.x <= input.x + 1e-4);
+                if (15..80).contains(&i) {
+                    lag += input.x - pt.x;
+                    original_lag += input.x - old.x;
+                    assert!((pt.y - old.y).abs() < 1e-5);
+                }
+                last = pt.x;
+            }
+            assert!(lag < original_lag * 0.5);
+        }
+    }
 
     #[test]
     fn one_euro_reduces_slow_jitter_while_tracking_fast_motion() {

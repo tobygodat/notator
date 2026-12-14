@@ -1644,6 +1644,23 @@ pub unsafe extern "C" fn notator_active_vertices(
 }
 
 /// # Safety
+/// The engine and the writable revision pointer must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_active_vertex_prefix(
+    engine: *const NotatorEngine,
+    revision: *mut u64,
+) -> usize {
+    guarded(0, || {
+        let (Some(engine), Some(revision)) = (unsafe { engine.as_ref() }, unsafe { revision.as_mut() }) else {
+            return 0;
+        };
+        let (current, count) = engine.active_prefix(*revision);
+        *revision = current;
+        count
+    })
+}
+
+/// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_active_is_highlighter(engine: *const NotatorEngine) -> bool {

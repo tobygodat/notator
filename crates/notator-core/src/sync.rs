@@ -2479,6 +2479,7 @@ mod tests {
         let stroke = StoredStroke {
             id: seed.to_bits() as u64,
             style: StrokeStyle {
+                pen_v2: true,
                 density: 0,
                 tool: NotatorToolKind::FountainPen,
                 width_pt: 2.0,

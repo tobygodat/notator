@@ -351,6 +351,9 @@ NotatorRect notator_stroke_cancel(NotatorEngine *engine);
  * ============================================================================ */
 
 const NotatorInkVertex *notator_active_vertices(const NotatorEngine *engine, size_t *out_count);
+/* Update a buffer's revision token and return the length of its unchanged vertex prefix.
+ * Pass zero for a new buffer. Query together with active_vertices before the next mutation. */
+size_t                  notator_active_vertex_prefix(const NotatorEngine *engine, uint64_t *revision);
 bool                    notator_active_is_highlighter(const NotatorEngine *engine);
 const NotatorInkVertex *notator_predicted_vertices(const NotatorEngine *engine, size_t *out_count);
 const NotatorInkVertex *notator_scribble_highlight_vertices(const NotatorEngine *engine, size_t *out_count);

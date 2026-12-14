@@ -1127,6 +1127,75 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertLessThan(tone(120..<230), stamped - 20)
     }
 
+    func testPenUploadsOnlyChangedTailAndMatchesColdRenderer() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.pdfAssetId = nil
+        page.pdfPageIndex = nil
+        let bridge = fixture.bridge
+        let renderer = fixture.renderer
+        renderer.onFrameGPUCompleted = { _, _ in }
+        let target = makeOffscreenTexture(device: device, width: 612, height: 792)
+        var frame = makeFrameState(page: page, bridge: bridge)
+        frame.benchmarkFrameId = 1
+        func render() throws -> Int {
+            try XCTUnwrap(renderer.renderOffscreen(into: target, state: frame).vertexUploadBytes)
+        }
+        func pixels() -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 612 * 792 * 4)
+            target.getBytes(&bytes, bytesPerRow: 612 * 4, from: MTLRegionMake2D(0, 0, 612, 792), mipmapLevel: 0)
+            return bytes
+        }
+        var pen = ToolSettings()
+        pen.penTip = .fountain
+        pen.scribbleToEraseEnabled = false
+        bridge.setBrush(pen.toCBrushConfig(for: .purePaper))
+        let samples = (0..<610).map { i in
+            var point = makeSample(x: 40 + Float(i) * 0.8, y: 132 + sin(Float(i) * 0.23) * 14, t: Double(i) / 240)
+            point.estimation_id = UInt64(i + 1)
+            return point
+        }
+        _ = bridge.strokeBegin(samples[0])
+        _ = bridge.strokeAppend(Array(samples[1..<600]))
+        _ = try render()
+        let full = try render()
+        XCTAssertGreaterThan(full, 100_000)
+        XCTAssertEqual(try render(), 0)
+        _ = bridge.strokeAppend(Array(samples[600..<602]))
+        _ = bridge.strokeAppend(Array(samples[602..<604]))
+        let tail = try render()
+        XCTAssertGreaterThan(tail, 0)
+        XCTAssertLessThan(tail, full / 8)
+        print("Measured active Pen upload in bytes, full \(full), tail \(tail)")
+        let cold = try XCTUnwrap(MetalInkRenderer(device: device))
+        _ = bridge.strokeSetPredicted(Array(samples[604..<606]))
+        XCTAssertLessThan(try render(), full / 8)
+        let predicted = pixels()
+        _ = cold.renderOffscreen(into: target, state: frame)
+        XCTAssertTrue(predicted == pixels(), "Predictions must follow the reused real geometry")
+        var correction = samples[90]
+        correction.force = 0.04
+        _ = bridge.updateEstimatedSamples([correction])
+        _ = bridge.strokeAppend(Array(samples[604...]))
+        XCTAssertGreaterThan(try render(), full / 2)
+        let patched = pixels()
+        _ = cold.renderOffscreen(into: target, state: frame)
+        XCTAssertTrue(patched == pixels(), "Late pressure update must reach both frame buffers")
+        _ = try render()
+        XCTAssertTrue(patched == pixels())
+        renderer.trimIdleMemory()
+        XCTAssertGreaterThan(try render(), full / 2)
+        XCTAssertTrue(patched == pixels(), "An evicted buffer must start with a full upload")
+        _ = bridge.strokeCancel()
+        _ = drawStroke(bridge: bridge, points: [(130, 60), (210, 65)], tStart: 4, commit: false)
+        XCTAssertGreaterThan(try render(), 0)
+        let next = pixels()
+        _ = cold.renderOffscreen(into: target, state: frame)
+        XCTAssertTrue(next == pixels(), "New stroke must discard the previous prefix")
+    }
+
     func testShortPencilLiftUploadsOnlyNewInkInWarmPaperTile() throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
