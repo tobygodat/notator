@@ -1168,7 +1168,9 @@ impl NotatorEngine {
                 let smoothing = self.brush.smoothing.clamp(0.0, 1.0);
                 let mut filter = StrokeFilter::new(smoothing);
                 filter.zoom = zoom;
-                if style.pen_v2 || style.tool == NotatorToolKind::Monoline {
+                if style.pen_v2
+                    || matches!(style.tool, NotatorToolKind::Monoline | NotatorToolKind::Pencil)
+                {
                     filter.enable_pen_response();
                 }
                 let pt = filter.filter_sample(sample);
