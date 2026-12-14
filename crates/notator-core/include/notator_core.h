@@ -40,7 +40,8 @@ typedef enum NotatorToolKind {
     NOTATOR_TOOL_ERASER_STROKE    = 5,
     NOTATOR_TOOL_ERASER_PRECISION = 6,
     NOTATOR_TOOL_LASSO            = 7,
-    NOTATOR_TOOL_BRUSH_PEN        = 8
+    NOTATOR_TOOL_BRUSH_PEN        = 8,
+    NOTATOR_TOOL_ERASER_LAYER     = 9
 } NotatorToolKind;
 
 typedef enum NotatorPaperSurface {

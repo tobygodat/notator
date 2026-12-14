@@ -364,11 +364,10 @@ struct EraserDockTarget: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard touch.type != .direct || touch.majorRadius <= 26 else { return false }
-            if gestureRecognizer is UILongPressGestureRecognizer {
-                return [.pen, .pencil, .highlighter].contains(store.toolSettings.activeTool)
-            }
-            return true
+            // A broad fingertip can exceed the palm cutoff. Only filter sustained holds.
+            guard gestureRecognizer is UILongPressGestureRecognizer else { return true }
+            return touch.type == .direct && touch.majorRadius <= 26 &&
+                [.pen, .pencil, .highlighter].contains(store.toolSettings.activeTool)
         }
 
         @objc func tap() {

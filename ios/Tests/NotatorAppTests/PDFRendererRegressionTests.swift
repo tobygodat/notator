@@ -917,6 +917,7 @@ final class PDFRendererRegressionTests: XCTestCase {
 
         var eraser = ToolSettings()
         eraser.activeTool = .eraser
+        eraser.eraserMode = .stroke
         eraser.activeStrokeWidthMM = 2
         bridge.setBrush(eraser.toCBrushConfig(for: .purePaper))
         let target = makeOffscreenTexture(device: device, width: 612, height: 792)
