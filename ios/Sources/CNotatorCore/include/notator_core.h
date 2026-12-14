@@ -286,6 +286,12 @@ bool  notator_saves_flush(NotatorEngine *engine);
 bool  notator_saves_has_pending(const NotatorEngine *engine);
 /* Returns latest unrecovered background save error (free with notator_string_free), or NULL. */
 char *notator_saves_last_error(const NotatorEngine *engine);
+/* Flushes pending writes and truncates the SQLite WAL file cleanly for backgrounding/backups. */
+bool  notator_storage_checkpoint(NotatorEngine *engine);
+/* Returns JSON array of distinct referenced `pdf_asset_id` strings (free with notator_string_free). */
+char *notator_pdf_referenced_assets_json(NotatorEngine *engine);
+/* Evicts `page_id` from neighbor cache and reloads it if currently open with no active gesture. */
+bool  notator_page_reload(NotatorEngine *engine, const char *page_id);
 char *notator_page_info_json(NotatorEngine *engine, const char *page_id);
 
 /* ============================================================================
@@ -432,12 +438,58 @@ NotatorRect notator_page_clear(NotatorEngine *engine);
 uint32_t    notator_page_stroke_count(const NotatorEngine *engine);
 uint64_t    notator_page_encoded_byte_size(const NotatorEngine *engine);
 
+/* Append a bounded batch of page-coordinate paths as one undo step. */
+NotatorRect notator_add_agent_ink(NotatorEngine *engine, const char *page_id, NotatorPoint2D size,
+    const NotatorPoint2D *points, size_t count, const uint32_t *lengths, size_t paths);
+
+/* Only the idle, open page can be captured. The immutable result outlives the
+ * engine and can be drawn on a worker. Borrowed buffers expire on callback return. */
+typedef struct NotatorSnapshot NotatorSnapshot;
+typedef void (*NotatorDrawPath)(void *context, const float *rgba, bool highlighter,
+                                const NotatorPoint2D *points, size_t count, float width);
+NotatorSnapshot *notator_snapshot_new(NotatorEngine *engine, const char *page_id);
+bool notator_snapshot_draw(const NotatorSnapshot *snapshot, void *context, NotatorDrawPath visit);
+void notator_snapshot_free(NotatorSnapshot *snapshot);
+
 /* Exports vector stroke paths for crisp PDF rendering (caller frees via notator_string_free).
  * JSON: {"page_id":"...","width_pt":612.0,"height_pt":792.0,"surface":0,"template":1,
  *        "pdf_asset_id":null|"...","pdf_page_index":null|0,
  *        "strokes":[{"tool":0,"r":0.1,"g":0.1,"b":0.1,"a":1.0,"width_pt":2.0,
  *                    "is_highlighter":false,"points":[{"x":10.0,"y":20.0,"w":2.1},...]}]} */
 char *notator_page_export_strokes_json(NotatorEngine *engine, const char *page_id);
+
+/* ============================================================================
+ * CloudKit Sync State, Assets & Remote Batch Apply
+ * ============================================================================ */
+
+typedef struct NotatorByteBuf {
+    uint8_t *ptr;
+    size_t   len;
+    size_t   cap;
+    uint8_t  found;
+    uint8_t  _pad[7];
+} NotatorByteBuf;
+
+typedef struct NotatorBlobSlice {
+    const uint8_t *ptr;
+    size_t         len;
+} NotatorBlobSlice;
+
+void           notator_byte_buf_free(NotatorByteBuf buf);
+bool           notator_notebook_set_auto_blank(NotatorEngine *engine, const char *notebook_id, bool is_auto_blank);
+bool           notator_pdf_asset_upsert(NotatorEngine *engine, const char *asset_id, const char *sha256, int64_t byte_size, int32_t page_count, int32_t local_state);
+bool           notator_pdf_asset_set_local_state(NotatorEngine *engine, const char *asset_id, int32_t local_state);
+char          *notator_pdf_assets_list_json(NotatorEngine *engine);
+bool           notator_scratch_sheet_upsert(NotatorEngine *engine, const char *notebook_id, float width_pt, float height_pt, const uint8_t *blob_ptr, size_t blob_len);
+NotatorByteBuf notator_scratch_sheet_read_blob(NotatorEngine *engine, const char *notebook_id);
+bool           notator_sync_set_state(NotatorEngine *engine, const char *key, const uint8_t *data, size_t len);
+NotatorByteBuf notator_sync_get_state(NotatorEngine *engine, const char *key);
+char          *notator_sync_pending_changes_json(NotatorEngine *engine, uint32_t limit);
+NotatorByteBuf notator_sync_read_record_blob(NotatorEngine *engine, const char *record_type, const char *record_id);
+NotatorByteBuf notator_sync_read_system_fields(NotatorEngine *engine, const char *record_type, const char *record_id);
+bool           notator_sync_mark_pushed(NotatorEngine *engine, const char *record_type, const char *record_id, uint64_t pushed_local_revision, const char *pushed_blob_hash_nullable, const uint8_t *system_fields_ptr, size_t system_fields_len);
+char          *notator_sync_apply_remote_batch_json(NotatorEngine *engine, const char *changes_json, const NotatorBlobSlice *blobs, size_t blob_count);
+bool           notator_sync_reset_cloud_metadata(NotatorEngine *engine, bool mark_all_dirty);
 
 #ifdef __cplusplus
 }

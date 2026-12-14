@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::codec::{SnapshotStroke, encode_page_snapshot};
 use crate::sqlite::SqliteDb;
-use crate::storage::{now_unix_sec, save_page_blob_on_db};
+#[cfg(test)]
+use crate::storage::PageSaveOutcome;
+use crate::storage::{now_unix_sec, save_page_blob_checked_on_db};
 
 /// Maximum number of distinct dirty pages buffered simultaneously before applying backpressure.
 /// Updates to an already-queued page coalesce in-place without consuming another slot.
@@ -57,6 +59,8 @@ struct WriterState {
     pending_order: VecDeque<String>,
     in_flight: Option<InFlightSave>,
     persisted: HashMap<String, PersistedRecord>,
+    base_blob_hashes: HashMap<String, String>,
+    conflict_redirects: HashMap<String, String>,
     cancelled_gen: HashMap<String, u64>,
     failed_by_page: HashMap<String, FailedSave>,
     latest_error: Option<(String, u64, String)>,
@@ -74,6 +78,8 @@ impl WriterState {
             pending_order: VecDeque::new(),
             in_flight: None,
             persisted: HashMap::new(),
+            base_blob_hashes: HashMap::new(),
+            conflict_redirects: HashMap::new(),
             cancelled_gen: HashMap::new(),
             failed_by_page: HashMap::new(),
             latest_error: None,
@@ -187,6 +193,8 @@ fn worker_loop(db: SqliteDb, shared: Arc<SharedWriter>) {
 
     loop {
         let queued: QueuedSave;
+        let target_page_id: String;
+        let expected_hash: Option<String>;
         #[cfg(test)]
         let hook: Option<TestWriteHook>;
 
@@ -217,6 +225,12 @@ fn worker_loop(db: SqliteDb, shared: Arc<SharedWriter>) {
                         continue;
                     }
 
+                    target_page_id = st
+                        .conflict_redirects
+                        .get(&next.job.page_id)
+                        .cloned()
+                        .unwrap_or_else(|| next.job.page_id.clone());
+                    expected_hash = st.base_blob_hashes.get(&target_page_id).cloned();
                     st.in_flight = Some(InFlightSave {
                         page_id: next.job.page_id.clone(),
                         generation: next.job.generation,
@@ -256,15 +270,38 @@ fn worker_loop(db: SqliteDb, shared: Arc<SharedWriter>) {
         // Encode & write completely off the caller thread and without holding `state`.
         let blob = encode_page_snapshot(&queued.job.strokes);
         #[cfg(test)]
-        let write_res = match hook {
-            Some(ref f) => match f(&queued.job.page_id, queued.job.generation, &blob) {
-                Some(override_res) => override_res,
-                None => save_page_blob_on_db(&db, &queued.job.page_id, &blob, now_unix_sec()),
+        let write_res: Result<PageSaveOutcome, String> = match hook {
+            Some(ref f) => match f(&target_page_id, queued.job.generation, &blob) {
+                Some(Ok(changed)) => Ok(PageSaveOutcome {
+                    changed,
+                    new_blob_hash: Some(crate::sync::sha256_hex(&blob)),
+                    conflict_copy_page_id: None,
+                }),
+                Some(Err(e)) => Err(e),
+                None => save_page_blob_checked_on_db(
+                    &db,
+                    &target_page_id,
+                    &blob,
+                    now_unix_sec(),
+                    expected_hash.as_deref(),
+                ),
             },
-            None => save_page_blob_on_db(&db, &queued.job.page_id, &blob, now_unix_sec()),
+            None => save_page_blob_checked_on_db(
+                &db,
+                &target_page_id,
+                &blob,
+                now_unix_sec(),
+                expected_hash.as_deref(),
+            ),
         };
         #[cfg(not(test))]
-        let write_res = save_page_blob_on_db(&db, &queued.job.page_id, &blob, now_unix_sec());
+        let write_res = save_page_blob_checked_on_db(
+            &db,
+            &target_page_id,
+            &blob,
+            now_unix_sec(),
+            expected_hash.as_deref(),
+        );
 
         let mut st = shared
             .state
@@ -282,7 +319,18 @@ fn worker_loop(db: SqliteDb, shared: Arc<SharedWriter>) {
         }
 
         match write_res {
-            Ok(changed) => {
+            Ok(outcome) => {
+                if let Some(conflict_id) = outcome.conflict_copy_page_id {
+                    // Redirect subsequent saves from this stale window to the same conflict copy
+                    // page so ordinary follow-up strokes never multiply conflict copies.
+                    st.conflict_redirects
+                        .insert(page_id.clone(), conflict_id.clone());
+                    if let Some(hash) = outcome.new_blob_hash {
+                        st.base_blob_hashes.insert(conflict_id, hash);
+                    }
+                } else if let Some(hash) = outcome.new_blob_hash {
+                    st.base_blob_hashes.insert(target_page_id, hash);
+                }
                 let should_update = st
                     .persisted
                     .get(page_id)
@@ -292,7 +340,7 @@ fn worker_loop(db: SqliteDb, shared: Arc<SharedWriter>) {
                         page_id.clone(),
                         PersistedRecord {
                             generation,
-                            changed,
+                            changed: outcome.changed,
                         },
                     );
                 }
@@ -414,6 +462,34 @@ impl BackgroundPageWriter {
                 let _ = handle.join();
                 Err(err)
             }
+        }
+    }
+
+    /// Records the SHA-256 hash of `strokes_blob` observed when the owning engine loaded `page_id`
+    /// freshly from SQLite, resetting any prior conflict redirect for `page_id`.
+    pub fn set_base_blob_hash(&self, page_id: &str, blob_hash: String) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.base_blob_hashes.insert(page_id.to_string(), blob_hash);
+        st.conflict_redirects.remove(page_id);
+    }
+
+    /// Initializes the writer's base blob hash for `page_id` ONLY if the writer does not already
+    /// track a newer committed hash (or conflict redirect) for `page_id`. Used when promoting a
+    /// page from `neighbor_pages` so navigating away and back never downgrades the writer's hash
+    /// or drops an active conflict redirect.
+    pub fn set_base_blob_hash_if_absent(&self, page_id: &str, blob_hash: String) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !st.base_blob_hashes.contains_key(page_id) && !st.conflict_redirects.contains_key(page_id)
+        {
+            st.base_blob_hashes.insert(page_id.to_string(), blob_hash);
         }
     }
 

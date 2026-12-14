@@ -1,6 +1,23 @@
 import SwiftUI
 import UIKit
 
+/// Start readable even while the first canvas frame is being drawn.
+struct WorkspaceTitleReveal: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(appeared || reduceMotion ? 1 : 0.97, anchor: .leading)
+            .opacity(appeared ? 1 : 0.6)
+            .onAppear {
+                withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                    appeared = true
+                }
+            }
+    }
+}
+
 // MARK: - Tactile Pointer-Down Button Styles
 
 /// Immediate pointer-down compression (`scale(0.96)` in 110ms ease-out) with snappy spring release.

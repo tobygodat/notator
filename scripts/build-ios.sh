@@ -105,6 +105,8 @@ case "$(uname -s)" in
                     -framework Metal \
                     -framework QuartzCore \
                     -framework CoreGraphics \
+                    -framework CryptoKit \
+                    -framework CloudKit \
                     -framework UniformTypeIdentifiers \
                     -Xlinker -rpath -Xlinker /usr/lib/swift \
                     -Xlinker -rpath -Xlinker @executable_path/Frameworks \

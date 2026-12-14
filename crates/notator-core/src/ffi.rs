@@ -8,11 +8,69 @@ use serde::Serialize;
 
 use crate::document::NotatorEngine;
 use crate::shape::ShapeSnapOptions;
+use crate::sync::RemoteSyncChange;
 use crate::types::{
     NotatorBrushConfig, NotatorEstimationUpdateResult, NotatorInkVertex, NotatorInputSample,
     NotatorPaperSurface, NotatorPaperTemplate, NotatorPoint2D, NotatorRect, NotatorRenderPass,
     NotatorStrokeUpdateResult,
 };
+
+#[repr(C)]
+pub struct NotatorByteBuf {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+    pub found: u8,
+    pub _pad: [u8; 7],
+}
+
+impl NotatorByteBuf {
+    const NONE: Self = Self {
+        ptr: ptr::null_mut(),
+        len: 0,
+        cap: 0,
+        found: 0,
+        _pad: [0; 7],
+    };
+
+    fn from_vec(mut v: Vec<u8>) -> Self {
+        let len = v.len();
+        let cap = v.capacity();
+        let ptr = if cap == 0 {
+            ptr::null_mut()
+        } else {
+            let p = v.as_mut_ptr();
+            std::mem::forget(v);
+            p
+        };
+        Self {
+            ptr,
+            len,
+            cap,
+            found: 1,
+            _pad: [0; 7],
+        }
+    }
+}
+
+#[repr(C)]
+pub struct NotatorBlobSlice {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+unsafe fn checked_opt_bytes<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a [u8]>, &'static str> {
+    if ptr.is_null() {
+        if len > 0 {
+            return Err("null byte buffer pointer with non-zero length");
+        }
+        return Ok(None);
+    }
+    if len == 0 {
+        return Ok(Some(&[]));
+    }
+    Ok(Some(unsafe { std::slice::from_raw_parts(ptr, len) }))
+}
 
 unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
@@ -861,6 +919,489 @@ pub unsafe extern "C" fn notator_saves_last_error(engine: *const NotatorEngine) 
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_storage_checkpoint(engine: *mut NotatorEngine) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        match engine.checkpoint_storage() {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_pdf_referenced_assets_json(
+    engine: *mut NotatorEngine,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let res = engine.referenced_pdf_asset_ids();
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_page_reload(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(pid) = (unsafe { cstr_to_str(page_id) }) else {
+            engine.set_error("invalid page_id");
+            return false;
+        };
+        match engine.reload_cached_page(pid) {
+            Ok(reloaded) => reloaded,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+// ============================================================================
+// CloudKit Sync State, Assets & Remote Apply
+// ============================================================================
+
+/// # Safety
+/// `buf` must have been returned by a `notator_*` function and must not be freed twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_byte_buf_free(buf: NotatorByteBuf) {
+    guarded((), || {
+        if !buf.ptr.is_null() && buf.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(buf.ptr, buf.len, buf.cap));
+            }
+        }
+    });
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_set_auto_blank(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    is_auto_blank: bool,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        match engine.set_notebook_auto_blank(nid, is_auto_blank) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_pdf_asset_upsert(
+    engine: *mut NotatorEngine,
+    asset_id: *const c_char,
+    sha256: *const c_char,
+    byte_size: i64,
+    page_count: i32,
+    local_state: i32,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(aid) = (unsafe { cstr_to_str(asset_id) }) else {
+            engine.set_error("invalid asset_id");
+            return false;
+        };
+        let hash = unsafe { cstr_to_str(sha256) }.unwrap_or("");
+        match engine.upsert_pdf_asset(aid, hash, byte_size, page_count, local_state) {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_pdf_asset_set_local_state(
+    engine: *mut NotatorEngine,
+    asset_id: *const c_char,
+    local_state: i32,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(aid) = (unsafe { cstr_to_str(asset_id) }) else {
+            engine.set_error("invalid asset_id");
+            return false;
+        };
+        match engine.set_pdf_asset_local_state(aid, local_state) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_pdf_assets_list_json(engine: *mut NotatorEngine) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let res = engine.list_pdf_assets();
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_scratch_sheet_upsert(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    width_pt: f32,
+    height_pt: f32,
+    blob_ptr: *const u8,
+    blob_len: usize,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        let blob = match unsafe { checked_opt_bytes(blob_ptr, blob_len) } {
+            Ok(Some(b)) => b,
+            Ok(None) => &[],
+            Err(e) => {
+                engine.set_error(e);
+                return false;
+            }
+        };
+        match engine.upsert_scratch_sheet(nid, width_pt, height_pt, blob) {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_scratch_sheet_read_blob(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+) -> NotatorByteBuf {
+    guarded(NotatorByteBuf::NONE, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorByteBuf::NONE;
+        };
+        let Some(nid) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return NotatorByteBuf::NONE;
+        };
+        match engine.get_scratch_sheet_blob(nid) {
+            Ok(Some(v)) => NotatorByteBuf::from_vec(v),
+            Ok(None) => NotatorByteBuf::NONE,
+            Err(e) => {
+                engine.set_error(e);
+                NotatorByteBuf::NONE
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_set_state(
+    engine: *mut NotatorEngine,
+    key: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(k) = (unsafe { cstr_to_str(key) }) else {
+            engine.set_error("invalid sync state key");
+            return false;
+        };
+        let bytes = match unsafe { checked_opt_bytes(data, len) } {
+            Ok(Some(b)) => b,
+            Ok(None) => &[],
+            Err(e) => {
+                engine.set_error(e);
+                return false;
+            }
+        };
+        match engine.sync_set_state(k, bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_get_state(
+    engine: *mut NotatorEngine,
+    key: *const c_char,
+) -> NotatorByteBuf {
+    guarded(NotatorByteBuf::NONE, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorByteBuf::NONE;
+        };
+        let Some(k) = (unsafe { cstr_to_str(key) }) else {
+            engine.set_error("invalid sync state key");
+            return NotatorByteBuf::NONE;
+        };
+        match engine.sync_get_state(k) {
+            Ok(Some(v)) => NotatorByteBuf::from_vec(v),
+            Ok(None) => NotatorByteBuf::NONE,
+            Err(e) => {
+                engine.set_error(e);
+                NotatorByteBuf::NONE
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_pending_changes_json(
+    engine: *mut NotatorEngine,
+    limit: u32,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let res = engine.sync_pending_changes(limit);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_read_record_blob(
+    engine: *mut NotatorEngine,
+    record_type: *const c_char,
+    record_id: *const c_char,
+) -> NotatorByteBuf {
+    guarded(NotatorByteBuf::NONE, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorByteBuf::NONE;
+        };
+        let Some(rtype) = (unsafe { cstr_to_str(record_type) }) else {
+            engine.set_error("invalid record_type");
+            return NotatorByteBuf::NONE;
+        };
+        let Some(rid) = (unsafe { cstr_to_str(record_id) }) else {
+            engine.set_error("invalid record_id");
+            return NotatorByteBuf::NONE;
+        };
+        match engine.sync_read_record_blob(rtype, rid) {
+            Ok(Some(v)) => NotatorByteBuf::from_vec(v),
+            Ok(None) => NotatorByteBuf::NONE,
+            Err(e) => {
+                engine.set_error(e);
+                NotatorByteBuf::NONE
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_read_system_fields(
+    engine: *mut NotatorEngine,
+    record_type: *const c_char,
+    record_id: *const c_char,
+) -> NotatorByteBuf {
+    guarded(NotatorByteBuf::NONE, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorByteBuf::NONE;
+        };
+        let Some(rtype) = (unsafe { cstr_to_str(record_type) }) else {
+            engine.set_error("invalid record_type");
+            return NotatorByteBuf::NONE;
+        };
+        let Some(rid) = (unsafe { cstr_to_str(record_id) }) else {
+            engine.set_error("invalid record_id");
+            return NotatorByteBuf::NONE;
+        };
+        match engine.sync_read_system_fields(rtype, rid) {
+            Ok(Some(v)) => NotatorByteBuf::from_vec(v),
+            Ok(None) => NotatorByteBuf::NONE,
+            Err(e) => {
+                engine.set_error(e);
+                NotatorByteBuf::NONE
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_mark_pushed(
+    engine: *mut NotatorEngine,
+    record_type: *const c_char,
+    record_id: *const c_char,
+    pushed_local_revision: u64,
+    pushed_blob_hash_nullable: *const c_char,
+    system_fields_ptr: *const u8,
+    system_fields_len: usize,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(rtype) = (unsafe { cstr_to_str(record_type) }) else {
+            engine.set_error("invalid record_type");
+            return false;
+        };
+        let Some(rid) = (unsafe { cstr_to_str(record_id) }) else {
+            engine.set_error("invalid record_id");
+            return false;
+        };
+        let hash = unsafe { cstr_to_str(pushed_blob_hash_nullable) }.filter(|s| !s.is_empty());
+        let sf = match unsafe { checked_opt_bytes(system_fields_ptr, system_fields_len) } {
+            Ok(v) => v,
+            Err(e) => {
+                engine.set_error(e);
+                return false;
+            }
+        };
+        match engine.sync_mark_pushed(rtype, rid, pushed_local_revision, hash, sf) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_apply_remote_batch_json(
+    engine: *mut NotatorEngine,
+    changes_json: *const c_char,
+    blobs: *const NotatorBlobSlice,
+    blob_count: usize,
+) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some(json_str) = (unsafe { cstr_to_str(changes_json) }) else {
+            engine.set_error("invalid changes_json");
+            return ptr::null_mut();
+        };
+        let changes: Vec<RemoteSyncChange> = match serde_json::from_str(json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                engine.set_error(format!("invalid remote batch json: {e}"));
+                return ptr::null_mut();
+            }
+        };
+        let mut blob_refs: Vec<&[u8]> = Vec::with_capacity(blob_count);
+        if blob_count > 0 {
+            if blobs.is_null() {
+                engine.set_error("null blobs pointer with non-zero blob_count");
+                return ptr::null_mut();
+            }
+            let raw_slices = unsafe { std::slice::from_raw_parts(blobs, blob_count) };
+            for item in raw_slices {
+                let slice = match unsafe { checked_opt_bytes(item.ptr, item.len) } {
+                    Ok(Some(b)) => b,
+                    Ok(None) => &[],
+                    Err(e) => {
+                        engine.set_error(e);
+                        return ptr::null_mut();
+                    }
+                };
+                blob_refs.push(slice);
+            }
+        }
+        let res = engine.sync_apply_remote_batch(&changes, &blob_refs);
+        to_json_c(engine, res)
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_sync_reset_cloud_metadata(
+    engine: *mut NotatorEngine,
+    mark_all_dirty: bool,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        match engine.sync_reset_cloud_metadata(mark_all_dirty) {
+            Ok(()) => true,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_info_json(
     engine: *mut NotatorEngine,
     page_id: *const c_char,
@@ -1558,6 +2099,125 @@ pub unsafe extern "C" fn notator_page_encoded_byte_size(engine: *const NotatorEn
 }
 
 /// # Safety
+/// Buffers must be valid for their declared lengths for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_add_agent_ink(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+    size: NotatorPoint2D,
+    points: *const NotatorPoint2D,
+    count: usize,
+    lengths: *const u32,
+    paths: usize,
+) -> NotatorRect {
+    guarded(NotatorRect::EMPTY, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return NotatorRect::EMPTY;
+        };
+        let Some(id) = (unsafe { cstr_to_str(page_id) }) else {
+            return NotatorRect::EMPTY;
+        };
+        if points.is_null()
+            || lengths.is_null()
+            || !(2..=1024).contains(&count)
+            || !(1..=32).contains(&paths)
+        {
+            return NotatorRect::EMPTY;
+        }
+        let dirty = engine.add_agent_ink(
+            id,
+            size,
+            unsafe { std::slice::from_raw_parts(points, count) },
+            unsafe { std::slice::from_raw_parts(lengths, paths) },
+        );
+        if dirty.is_empty() {
+            engine.set_error("Invalid drawing or page busy");
+        }
+        dirty
+    })
+}
+
+pub struct NotatorSnapshot(Vec<crate::codec::SnapshotStroke>);
+
+/// # Safety
+/// Pass a live engine and a null-terminated page ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_new(
+    engine: *mut NotatorEngine,
+    page_id: *const c_char,
+) -> *mut NotatorSnapshot {
+    guarded(ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let id = unsafe { cstr_to_str(page_id) };
+        match id.and_then(|id| engine.share_snapshot(id)) {
+            Some(strokes) => Box::into_raw(Box::new(NotatorSnapshot(strokes))),
+            None => {
+                engine.set_error("Finish editing the current page before sharing.");
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// # Safety
+/// The snapshot must remain live through all calls. The visitor must not retain
+/// the borrowed point or color buffers after returning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_draw(
+    snapshot: *const NotatorSnapshot,
+    context: *mut std::ffi::c_void,
+    visit: Option<
+        extern "C" fn(*mut std::ffi::c_void, *const f32, bool, *const NotatorPoint2D, usize, f32),
+    >,
+) -> bool {
+    guarded(false, || {
+        let (Some(snapshot), Some(visit)) = (unsafe { snapshot.as_ref() }, visit) else {
+            return false;
+        };
+        if context.is_null() {
+            return false;
+        }
+        let mut path = Vec::new();
+        for marker in [true, false] {
+            for stroke in &snapshot.0 {
+                if stroke.style.tool.is_highlighter() != marker || stroke.points.is_empty() {
+                    continue;
+                }
+                path.clear();
+                path.extend(
+                    stroke
+                        .points
+                        .iter()
+                        .map(|p| NotatorPoint2D { x: p.x, y: p.y }),
+                );
+                visit(
+                    context,
+                    stroke.style.color.as_ptr(),
+                    marker,
+                    path.as_ptr(),
+                    path.len(),
+                    stroke.style.width_pt,
+                );
+            }
+        }
+        true
+    })
+}
+
+/// # Safety
+/// Pass a snapshot created by notator_snapshot_new exactly once, after drawing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_snapshot_free(snapshot: *mut NotatorSnapshot) {
+    guarded((), || {
+        if !snapshot.is_null() {
+            unsafe { drop(Box::from_raw(snapshot)) };
+        }
+    });
+}
+
+/// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_export_strokes_json(
@@ -1759,7 +2419,31 @@ mod tests {
             assert!(exp_str.contains("\"strokes\":[{"));
             notator_string_free(exp_ptr);
 
+            let wrong = CString::new("different").unwrap();
+            assert!(notator_snapshot_new(engine, wrong.as_ptr()).is_null());
+            let snapshot = notator_snapshot_new(engine, page_id.as_ptr());
+            assert!(!snapshot.is_null());
+            notator_page_clear(engine);
             notator_engine_free(engine);
+
+            extern "C" fn count_path(
+                ctx: *mut std::ffi::c_void,
+                _: *const f32,
+                _: bool,
+                _: *const NotatorPoint2D,
+                count: usize,
+                _: f32,
+            ) {
+                if count > 0 {
+                    unsafe { *ctx.cast::<usize>() += 1 };
+                }
+            }
+            let mut paths = 0usize;
+            let ctx = ptr::addr_of_mut!(paths).cast();
+            assert!(!notator_snapshot_draw(snapshot, ctx, None));
+            assert!(notator_snapshot_draw(snapshot, ctx, Some(count_path)));
+            assert_eq!(paths, 1);
+            notator_snapshot_free(snapshot);
         }
     }
 
@@ -2137,6 +2821,381 @@ mod tests {
             assert!(notator_page_open(reopened, p1_id.as_ptr()));
             assert_eq!(notator_page_stroke_count(reopened), 2);
             notator_engine_free(reopened);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_checkpoint_referenced_pdfs_and_cross_engine_page_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "notator_ffi_durability_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("durability.sqlite");
+        let c_db_path = CString::new(db_path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            assert!(!notator_storage_checkpoint(ptr::null_mut()));
+            assert!(notator_pdf_referenced_assets_json(ptr::null_mut()).is_null());
+            assert!(!notator_page_reload(ptr::null_mut(), ptr::null()));
+
+            let eng_a = notator_engine_new(c_db_path.as_ptr());
+            let eng_b = notator_engine_new(c_db_path.as_ptr());
+            assert!(!eng_a.is_null() && !eng_b.is_null());
+
+            let title = CString::new("Shared Note").unwrap();
+            let nb_ptr = notator_notebook_create(
+                eng_a,
+                title.as_ptr(),
+                ptr::null(),
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+            );
+            let nb_json = CStr::from_ptr(nb_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_ptr);
+            let nb_val: serde_json::Value = serde_json::from_str(&nb_json).unwrap();
+            let p0_id = CString::new(nb_val["first_page_id"].as_str().unwrap()).unwrap();
+            let asset_id = CString::new("pdf_shared_1").unwrap();
+            assert!(notator_page_set_pdf_background(
+                eng_a,
+                p0_id.as_ptr(),
+                asset_id.as_ptr(),
+                0
+            ));
+
+            let refs_ptr = notator_pdf_referenced_assets_json(eng_a);
+            assert!(!refs_ptr.is_null());
+            let refs_json = CStr::from_ptr(refs_ptr).to_str().unwrap().to_string();
+            notator_string_free(refs_ptr);
+            let refs: Vec<String> = serde_json::from_str(&refs_json).unwrap();
+            assert_eq!(refs, vec!["pdf_shared_1".to_string()]);
+
+            // Open page in both engines, draw in eng_a, flush + checkpoint, then reload in eng_b.
+            assert!(notator_page_open(eng_a, p0_id.as_ptr()));
+            assert!(notator_page_open(eng_b, p0_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(eng_b), 0);
+
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample {
+                    x: 20.0,
+                    y: 20.0,
+                    timestamp: 0.0,
+                    force: 0.5,
+                    ..Default::default()
+                },
+            );
+            let tail = [NotatorInputSample {
+                x: 120.0,
+                y: 25.0,
+                timestamp: 0.02,
+                force: 0.5,
+                ..Default::default()
+            }];
+            notator_stroke_append(eng_a, tail.as_ptr(), tail.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_storage_checkpoint(eng_a));
+
+            assert!(notator_page_reload(eng_b, p0_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(eng_b), 1);
+
+            // Regression (#8): dirty unsaved in-memory page in eng_b must NOT be overwritten by reload.
+            notator_stroke_begin(
+                eng_b,
+                NotatorInputSample {
+                    x: 40.0,
+                    y: 60.0,
+                    timestamp: 0.0,
+                    force: 0.5,
+                    ..Default::default()
+                },
+            );
+            let tail_b = [NotatorInputSample {
+                x: 90.0,
+                y: 65.0,
+                timestamp: 0.02,
+                force: 0.5,
+                ..Default::default()
+            }];
+            notator_stroke_append(eng_b, tail_b.as_ptr(), tail_b.len());
+            notator_stroke_end(eng_b);
+            assert_eq!(notator_page_stroke_count(eng_b), 2);
+            assert!(!notator_page_reload(eng_b, p0_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(eng_b), 2);
+
+            // Regression (#18): null byte buffer pointer with non-zero length must be rejected.
+            let key = CString::new("test_key").unwrap();
+            assert!(!notator_sync_set_state(eng_a, key.as_ptr(), ptr::null(), 16));
+            let nb_id_c = CString::new(nb_val["id"].as_str().unwrap()).unwrap();
+            assert!(!notator_scratch_sheet_upsert(
+                eng_a,
+                nb_id_c.as_ptr(),
+                300.0,
+                400.0,
+                ptr::null(),
+                8
+            ));
+            let rtype = CString::new("Notebook").unwrap();
+            assert!(!notator_sync_mark_pushed(
+                eng_a,
+                rtype.as_ptr(),
+                nb_id_c.as_ptr(),
+                1,
+                ptr::null(),
+                ptr::null(),
+                4
+            ));
+            let empty_batch = CString::new("[]").unwrap();
+            let bad_slice = [NotatorBlobSlice {
+                ptr: ptr::null(),
+                len: 12,
+            }];
+            assert!(
+                notator_sync_apply_remote_batch_json(
+                    eng_a,
+                    empty_batch.as_ptr(),
+                    bad_slice.as_ptr(),
+                    1
+                )
+                .is_null()
+            );
+
+            // Regression (#8 round 2): two engines editing the same page independently must
+            // preserve BOTH strokes via a Zero-Loss Conflict Copy instead of silently overwriting.
+            // eng_a draws a concurrent stroke and flushes first; eng_b then flushes its independent stroke.
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample {
+                    x: 150.0,
+                    y: 120.0,
+                    timestamp: 0.1,
+                    force: 0.5,
+                    ..Default::default()
+                },
+            );
+            let tail_a2 = [NotatorInputSample {
+                x: 210.0,
+                y: 125.0,
+                timestamp: 0.12,
+                force: 0.5,
+                ..Default::default()
+            }];
+            notator_stroke_append(eng_a, tail_a2.as_ptr(), tail_a2.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_saves_flush(eng_a));
+
+            assert!(notator_saves_flush(eng_b));
+            // Follow-up saves from eng_b must update the SAME conflict copy in-place (never multiplying pages).
+            for step in 0..2 {
+                let x = 30.0 + (step as f32) * 20.0;
+                notator_stroke_begin(
+                    eng_b,
+                    NotatorInputSample {
+                        x,
+                        y: 180.0,
+                        timestamp: 0.2 + (step as f64) * 0.05,
+                        force: 0.5,
+                        ..Default::default()
+                    },
+                );
+                let t = [NotatorInputSample {
+                    x: x + 15.0,
+                    y: 185.0,
+                    timestamp: 0.22 + (step as f64) * 0.05,
+                    force: 0.5,
+                    ..Default::default()
+                }];
+                notator_stroke_append(eng_b, t.as_ptr(), t.len());
+                notator_stroke_end(eng_b);
+                assert!(notator_saves_flush(eng_b));
+            }
+            let nb_detail_ptr = notator_notebook_get_json(eng_a, nb_id_c.as_ptr());
+            assert!(!nb_detail_ptr.is_null());
+            let nb_detail_json = CStr::from_ptr(nb_detail_ptr).to_str().unwrap().to_string();
+            notator_string_free(nb_detail_ptr);
+            let nb_detail: serde_json::Value = serde_json::from_str(&nb_detail_json).unwrap();
+            let pages = nb_detail["pages"].as_array().unwrap();
+            assert_eq!(pages.len(), 2, "concurrent sibling edits must create exactly 1 conflict copy page");
+
+            // Regression (round-3 P1): metadata edit (right margin) + 3 saves in eng_a must NEVER trigger conflict copies!
+            assert!(notator_page_extend_right_margin(eng_a, p0_id.as_ptr(), 120.0));
+            for step in 0..3 {
+                let x = 200.0 + (step as f32) * 15.0;
+                notator_stroke_begin(
+                    eng_a,
+                    NotatorInputSample {
+                        x,
+                        y: 220.0,
+                        timestamp: 0.5 + (step as f64) * 0.05,
+                        force: 0.5,
+                        ..Default::default()
+                    },
+                );
+                let t = [NotatorInputSample {
+                    x: x + 10.0,
+                    y: 225.0,
+                    timestamp: 0.52 + (step as f64) * 0.05,
+                    force: 0.5,
+                    ..Default::default()
+                }];
+                notator_stroke_append(eng_a, t.as_ptr(), t.len());
+                notator_stroke_end(eng_a);
+                assert!(notator_saves_flush(eng_a));
+            }
+            let nb_detail_ptr2 = notator_notebook_get_json(eng_a, nb_id_c.as_ptr());
+            let nb_detail_json2 = CStr::from_ptr(nb_detail_ptr2).to_str().unwrap().to_string();
+            notator_string_free(nb_detail_ptr2);
+            let nb_detail2: serde_json::Value = serde_json::from_str(&nb_detail_json2).unwrap();
+            assert_eq!(
+                nb_detail2["pages"].as_array().unwrap().len(),
+                2,
+                "single-window right-margin edit + 3 saves must not create spurious conflict copies"
+            );
+
+            // Regression (round-3 P1): preloaded neighbor page must preserve base hash and detect sibling conflict!
+            let p2_ptr = notator_page_add(
+                eng_a,
+                nb_id_c.as_ptr(),
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+                612.0,
+                792.0,
+            );
+            let p2_json = CStr::from_ptr(p2_ptr).to_str().unwrap().to_string();
+            notator_string_free(p2_ptr);
+            let p2_val: serde_json::Value = serde_json::from_str(&p2_json).unwrap();
+            let p2_id = CString::new(p2_val["id"].as_str().unwrap()).unwrap();
+            // Preload p2 into eng_b's neighbor cache via query_page_rect_vertices while p0 is active.
+            let mut vcount: usize = 0;
+            let _ = notator_query_page_rect_vertices(
+                eng_b,
+                p2_id.as_ptr(),
+                NotatorRect::new(0.0, 0.0, 612.0, 792.0),
+                NotatorRenderPass::Ink,
+                &mut vcount,
+            );
+            // eng_a opens p2, draws, and flushes.
+            assert!(notator_page_open(eng_a, p2_id.as_ptr()));
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample { x: 10.0, y: 10.0, timestamp: 1.0, force: 0.5, ..Default::default() },
+            );
+            let ta = [NotatorInputSample { x: 60.0, y: 15.0, timestamp: 1.02, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_a, ta.as_ptr(), ta.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_saves_flush(eng_a));
+
+            // eng_b opens preloaded p2 from neighbor cache, draws different ink, and flushes -> must create conflict copy!
+            assert!(notator_page_open(eng_b, p2_id.as_ptr()));
+            notator_stroke_begin(
+                eng_b,
+                NotatorInputSample { x: 100.0, y: 100.0, timestamp: 1.1, force: 0.5, ..Default::default() },
+            );
+            let tb = [NotatorInputSample { x: 160.0, y: 105.0, timestamp: 1.12, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_b, tb.as_ptr(), tb.len());
+            notator_stroke_end(eng_b);
+            assert!(notator_saves_flush(eng_b));
+
+            let nb_detail_ptr3 = notator_notebook_get_json(eng_a, nb_id_c.as_ptr());
+            let nb_detail_json3 = CStr::from_ptr(nb_detail_ptr3).to_str().unwrap().to_string();
+            notator_string_free(nb_detail_ptr3);
+            let nb_detail3: serde_json::Value = serde_json::from_str(&nb_detail_json3).unwrap();
+            assert_eq!(
+                nb_detail3["pages"].as_array().unwrap().len(),
+                4,
+                "preloaded neighbor page concurrent edit must create conflict copy instead of overwriting eng_a"
+            );
+
+            // Regression (round-4 P1 & P2): navigating away & back to a cached page in a single writer
+            // must NOT create a false conflict copy, and navigating away & back in eng_b must keep its conflict redirect.
+            assert!(notator_page_open(eng_a, p0_id.as_ptr()));
+            assert!(notator_page_open(eng_a, p2_id.as_ptr()));
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample { x: 20.0, y: 80.0, timestamp: 1.2, force: 0.5, ..Default::default() },
+            );
+            let ta2 = [NotatorInputSample { x: 70.0, y: 85.0, timestamp: 1.22, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_a, ta2.as_ptr(), ta2.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_saves_flush(eng_a));
+
+            assert!(notator_page_open(eng_b, p0_id.as_ptr()));
+            assert!(notator_page_open(eng_b, p2_id.as_ptr()));
+            notator_stroke_begin(
+                eng_b,
+                NotatorInputSample { x: 120.0, y: 140.0, timestamp: 1.3, force: 0.5, ..Default::default() },
+            );
+            let tb2 = [NotatorInputSample { x: 170.0, y: 145.0, timestamp: 1.32, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_b, tb2.as_ptr(), tb2.len());
+            notator_stroke_end(eng_b);
+            assert!(notator_saves_flush(eng_b));
+
+            let nb_detail_ptr4 = notator_notebook_get_json(eng_a, nb_id_c.as_ptr());
+            let nb_detail_json4 = CStr::from_ptr(nb_detail_ptr4).to_str().unwrap().to_string();
+            notator_string_free(nb_detail_ptr4);
+            let nb_detail4: serde_json::Value = serde_json::from_str(&nb_detail_json4).unwrap();
+            assert_eq!(
+                nb_detail4["pages"].as_array().unwrap().len(),
+                4,
+                "returning to cached pages in eng_a or eng_b must not multiply conflict copies"
+            );
+
+            // Regression (round-4 P1): a stale clear from a sibling engine must NOT erase concurrent ink!
+            let p3_ptr = notator_page_add(
+                eng_a,
+                nb_id_c.as_ptr(),
+                NotatorPaperSurface::PurePaper,
+                NotatorPaperTemplate::Blank,
+                612.0,
+                792.0,
+            );
+            let p3_json = CStr::from_ptr(p3_ptr).to_str().unwrap().to_string();
+            notator_string_free(p3_ptr);
+            let p3_val: serde_json::Value = serde_json::from_str(&p3_json).unwrap();
+            let p3_id = CString::new(p3_val["id"].as_str().unwrap()).unwrap();
+            assert!(notator_page_open(eng_a, p3_id.as_ptr()));
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample { x: 10.0, y: 10.0, timestamp: 2.0, force: 0.5, ..Default::default() },
+            );
+            let tc0 = [NotatorInputSample { x: 50.0, y: 10.0, timestamp: 2.02, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_a, tc0.as_ptr(), tc0.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_saves_flush(eng_a));
+
+            // Both engines observe 1 stroke on p3.
+            assert!(notator_page_open(eng_b, p3_id.as_ptr()));
+            assert_eq!(notator_page_stroke_count(eng_b), 1);
+
+            // eng_a adds a second stroke and flushes.
+            notator_stroke_begin(
+                eng_a,
+                NotatorInputSample { x: 10.0, y: 40.0, timestamp: 2.1, force: 0.5, ..Default::default() },
+            );
+            let tc1 = [NotatorInputSample { x: 50.0, y: 40.0, timestamp: 2.12, force: 0.5, ..Default::default() }];
+            notator_stroke_append(eng_a, tc1.as_ptr(), tc1.len());
+            notator_stroke_end(eng_a);
+            assert!(notator_saves_flush(eng_a));
+
+            // eng_b performs a stale clear (emptying p3) and flushes -> eng_a's 2 strokes on p3 MUST survive!
+            let _ = notator_page_clear(eng_b);
+            assert_eq!(notator_page_stroke_count(eng_b), 0);
+            assert!(notator_saves_flush(eng_b));
+
+            let eng_verify = notator_engine_new(c_db_path.as_ptr());
+            assert!(notator_page_open(eng_verify, p3_id.as_ptr()));
+            assert_eq!(
+                notator_page_stroke_count(eng_verify),
+                2,
+                "stale clear from sibling engine must preserve concurrent committed ink on original page"
+            );
+            notator_engine_free(eng_verify);
+
+            notator_engine_free(eng_b);
+            notator_engine_free(eng_a);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

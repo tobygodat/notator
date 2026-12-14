@@ -11,7 +11,9 @@ final class PageThumbnailCache {
 
     private let cache = NSCache<NSString, UIImage>()
     private var keysByPageId: [String: Set<NSString>] = [:]
-    private var pageInfoById: [String: PageSummary] = [:]
+    private var rendering = false
+    private var renderingPageID: String?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
     private var memoryObserver: NSObjectProtocol?
 
     private init() {
@@ -29,7 +31,7 @@ final class PageThumbnailCache {
     }
 
     func invalidate(pageId: String) {
-        pageInfoById.removeValue(forKey: pageId)
+        if renderingPageID == pageId { renderingPageID = nil }
         guard let keys = keysByPageId.removeValue(forKey: pageId) else { return }
         for key in keys {
             cache.removeObject(forKey: key)
@@ -39,70 +41,105 @@ final class PageThumbnailCache {
     func invalidateAll() {
         cache.removeAllObjects()
         keysByPageId.removeAll(keepingCapacity: false)
-        pageInfoById.removeAll(keepingCapacity: false)
+        renderingPageID = nil
     }
 
-    func pdfBackground(
-        bridge: NotatorBridge,
-        pageId: String?
-    ) -> (assetId: String, pageIndex: Int)? {
-        guard let pageId else { return nil }
-        guard let info = pageInfoById[pageId] ?? bridge.pageInfo(id: pageId) else { return nil }
-        pageInfoById[pageId] = info
-        guard let assetId = info.pdfAssetId, let index = info.pdfPageIndex else { return nil }
-        return (assetId, index)
+    struct Request: Equatable, Sendable {
+        let pageID: String
+        let size: CGSize
+        let scale: CGFloat
+        let revision: Int
+
+        // Edits evict every size of the affected page. Other pages survive a revision change.
+        var key: NSString { "\(pageID)|\(size.width)x\(size.height)@\(scale)" as NSString }
     }
 
-    func thumbnail(
-        bridge: NotatorBridge,
-        pageId: String?,
-        surface: NotatorTokens.PaperSurface,
-        template: NotatorTokens.PaperTemplate,
-        widthPt: Float,
-        heightPt: Float,
-        pdfAssetId: String? = nil,
-        pdfPageIndex: Int? = nil,
-        rightMargin: Float? = nil,
-        revision: Int,
-        pointSize: CGSize,
-        displayScale: CGFloat
-    ) -> UIImage {
-        let w = max(Int(round(pointSize.width)), 16)
-        let h = max(Int(round(pointSize.height)), 16)
-        let scale = min(max(displayScale, 1.0), 2.0)
-        let pixelW = Int(round(CGFloat(w) * scale))
-        let pixelH = Int(round(CGFloat(h) * scale))
+    func cached(_ request: Request) -> UIImage? {
+        cache.object(forKey: request.key)
+    }
 
-        let resolvedPDF: (assetId: String, pageIndex: Int)? = if let pdfAssetId, let pdfPageIndex {
-            (pdfAssetId, pdfPageIndex)
-        } else {
-            pdfBackground(bridge: bridge, pageId: pageId)
-        }
-        let pdfKeyPart = resolvedPDF.map { "\($0.assetId)#\($0.pageIndex)" } ?? "paper"
-        let key = "\(pageId ?? "empty")|\(surface.rawValue)|\(template.rawValue)|\(pdfKeyPart)|\(pixelW)x\(pixelH)" as NSString
-        if let cached = cache.object(forKey: key) {
-            return cached
-        }
+    func cachedPreview(pageID: String) -> UIImage? {
+        guard let keys = keysByPageId[pageID] else { return nil }
+        return keys.compactMap { cache.object(forKey: $0) }.max { $0.size.width < $1.size.width }
+    }
 
-        let size = CGSize(width: w, height: h)
+    func thumbnail(bridge: NotatorBridge, request: Request) async -> UIImage? {
+        if let image = cached(request) { return image }
+
+        // Take only one page of live vertices at a time, even for a whole grid of misses.
+        if rendering {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        rendering = true
+        defer {
+            renderingPageID = nil
+            if waiters.isEmpty {
+                rendering = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if let image = cached(request) { return image }
+        let id = request.pageID
+        guard let page = bridge.pageInfo(id: id) else { return nil }
+        renderingPageID = id
+        let image = await Self.render(
+            page: page, size: request.size, scale: request.scale,
+            pdfURL: page.pdfAssetId.map { PDFDocumentStore.shared.assetURL(for: $0) },
+            highlighter: bridge.copyThumbnailVertices(pageId: id, pass: NOTATOR_PASS_HIGHLIGHTER),
+            ink: bridge.copyThumbnailVertices(pageId: id, pass: NOTATOR_PASS_INK)
+        )
+        guard !Task.isCancelled, renderingPageID == id else { return nil }
+        guard let bitmap = image.cgImage else { return image }
+        cache.setObject(image, forKey: request.key, cost: bitmap.bytesPerRow * bitmap.height)
+        keysByPageId[id, default: []].insert(request.key)
+        return image
+    }
+
+    nonisolated private static func render(
+        page: PageSummary, size: CGSize, scale: CGFloat, pdfURL: URL?,
+        highlighter: [NotatorInkVertex], ink: [NotatorInkVertex]
+    ) async -> UIImage {
+        let surface = page.paperSurface
+        let template = page.template
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
 
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        let image = renderer.image { ctx in
+        return renderer.image { ctx in
             let cg = ctx.cgContext
             let rect = CGRect(origin: .zero, size: size)
-            let margin = rightMargin ?? pageId.flatMap { pageInfoById[$0]?.rightMarginPoints } ?? 0
-            let scaleX = size.width / CGFloat(max(widthPt + margin, 1))
-            let scaleY = size.height / CGFloat(max(heightPt, 1))
+            let scaleX = size.width / CGFloat(max(page.canvasWidthPoints, 1))
+            let scaleY = size.height / CGFloat(max(page.heightPoints, 1))
             let uniformScale = min(scaleX, scaleY)
 
-            VectorPDFExporter.drawBackground(
-                in: cg, rect: rect, sourceWidth: CGFloat(widthPt) * scaleX,
-                assetId: resolvedPDF?.assetId, pageIndex: resolvedPDF?.pageIndex,
-                surface: surface, template: template
-            ) {
+            if let pdfURL, let index = page.pdfPageIndex {
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(rect)
+                if let doc = CGPDFDocument(pdfURL as CFURL), index >= 0, index < doc.numberOfPages,
+                   let pdfPage = doc.page(at: index + 1) {
+                    cg.saveGState()
+                    cg.translateBy(x: 0, y: size.height)
+                    cg.scaleBy(x: 1, y: -1)
+                    let target = CGRect(x: 0, y: 0, width: CGFloat(page.widthPoints) * scaleX, height: size.height)
+                    cg.clip(to: target)
+                    cg.interpolationQuality = .high
+                    PDFDocumentStore.drawPDFPageYUp(pdfPage, in: cg, targetYUpRect: target)
+                    cg.restoreGState()
+                }
+                if surface != .purePaper || template != .blank {
+                if surface.isDark {
+                    cg.setBlendMode(.difference)
+                    cg.setFillColor(UIColor.white.cgColor)
+                    cg.fill(rect)
+                }
+                cg.setBlendMode(surface.isDark ? .screen : .multiply)
+                }
+            }
+            if pdfURL == nil || surface != .purePaper || template != .blank {
+                if pdfURL != nil { cg.beginTransparencyLayer(auxiliaryInfo: nil) }
                 cg.setFillColor(surface.fillUIColor.cgColor)
                 cg.fill(rect)
                 drawMiniTemplate(
@@ -112,50 +149,27 @@ final class PageThumbnailCache {
                     surface: surface,
                     template: template
                 )
+                if pdfURL != nil {
+                    cg.endTransparencyLayer()
+                    cg.setBlendMode(.normal)
+                }
             }
 
             let effectivePaperIsDark = surface.isDark
 
-            if let pageId {
-                // 1. Highlighters behind ink (color-batched CGMutablePath per color run)
-                let hlVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_HIGHLIGHTER)
-                if hlVerts.count >= 3 {
-                    cg.saveGState()
-                    cg.setBlendMode(effectivePaperIsDark ? .screen : .multiply)
-                    drawBatchedTriangles(
-                        hlVerts,
-                        in: cg,
-                        scaleX: scaleX,
-                        scaleY: scaleY,
-                        paperIsDark: effectivePaperIsDark,
-                        adaptNeutralInk: false
-                    )
-                    cg.restoreGState()
-                }
-
-                // 2. Pen & Graphite Pencil on top (with adaptive Obsidian <-> Warm Ivory transform)
-                let inkVerts = bridge.copyThumbnailVertices(pageId: pageId, pass: NOTATOR_PASS_INK)
-                if inkVerts.count >= 3 {
-                    drawBatchedTriangles(
-                        inkVerts,
-                        in: cg,
-                        scaleX: scaleX,
-                        scaleY: scaleY,
-                        paperIsDark: effectivePaperIsDark,
-                        adaptNeutralInk: true
-                    )
-                }
+            if !highlighter.isEmpty {
+                cg.saveGState()
+                cg.setBlendMode(effectivePaperIsDark ? .screen : .multiply)
+                drawBatchedTriangles(highlighter, in: cg, scaleX: scaleX, scaleY: scaleY,
+                                     paperIsDark: effectivePaperIsDark, adaptNeutralInk: false)
+                cg.restoreGState()
             }
+            drawBatchedTriangles(ink, in: cg, scaleX: scaleX, scaleY: scaleY,
+                                 paperIsDark: effectivePaperIsDark, adaptNeutralInk: true)
         }
-
-        cache.setObject(image, forKey: key, cost: pixelW * pixelH * 4)
-        if let pageId {
-            keysByPageId[pageId, default: []].insert(key)
-        }
-        return image
     }
 
-    private func drawMiniTemplate(
+    nonisolated private static func drawMiniTemplate(
         in cg: CGContext,
         size: CGSize,
         scale: CGFloat,
@@ -262,7 +276,7 @@ final class PageThumbnailCache {
     }
 
     /// Batches contiguous same-color triangles into a single `CGMutablePath` per color run.
-    private func drawBatchedTriangles(
+    nonisolated private static func drawBatchedTriangles(
         _ verts: [NotatorInkVertex],
         in cg: CGContext,
         scaleX: CGFloat,
@@ -293,6 +307,11 @@ final class PageThumbnailCache {
 
         var i = 0
         while i + 2 < verts.count {
+            if i.isMultiple(of: 3 * 1024) {
+                if Task.isCancelled { return }
+                // Bound Core Graphics path complexity for long runs of opaque ink.
+                if currentRGBA.3 == 1 { flush() }
+            }
             let v0 = verts[i]
             let v1 = verts[i + 1]
             let v2 = verts[i + 2]
@@ -340,36 +359,33 @@ struct PageVectorThumbnailView: View {
     let bridge: NotatorBridge
     let pageId: String?
     let surface: NotatorTokens.PaperSurface
-    let template: NotatorTokens.PaperTemplate
-    let widthPt: Float
-    let heightPt: Float
-    var pdfAssetId: String? = nil
-    var pdfPageIndex: Int? = nil
-    var rightMargin: Float? = nil
-    var revision: Int = 0
+    let revision: Int
 
     @Environment(\.displayScale) private var displayScale
+    @State private var loaded: (PageThumbnailCache.Request, UIImage)?
 
     var body: some View {
         GeometryReader { geo in
-            if geo.size.width >= 4 && geo.size.height >= 4 {
-                let image = PageThumbnailCache.shared.thumbnail(
-                    bridge: bridge,
-                    pageId: pageId,
-                    surface: surface,
-                    template: template,
-                    widthPt: widthPt,
-                    heightPt: heightPt,
-                    pdfAssetId: pdfAssetId,
-                    pdfPageIndex: pdfPageIndex,
-                    rightMargin: rightMargin,
-                    revision: revision,
-                    pointSize: geo.size,
-                    displayScale: displayScale
+            if let pageId, geo.size.width >= 4, geo.size.height >= 4 {
+                let request = PageThumbnailCache.Request(
+                    pageID: pageId,
+                    size: CGSize(width: max(geo.size.width.rounded(), 16), height: max(geo.size.height.rounded(), 16)),
+                    scale: min(max(displayScale, 1), 2),
+                    revision: revision
                 )
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
+                let image = loaded?.0 == request ? loaded?.1 : PageThumbnailCache.shared.cached(request)
+                surface.fillColor
+                    .overlay {
+                        if let image {
+                            Image(uiImage: image).resizable().interpolation(.high)
+                        }
+                    }
+                    .task(id: request) {
+                        guard let image = await PageThumbnailCache.shared.thumbnail(bridge: bridge, request: request),
+                              !Task.isCancelled else { return }
+                        loaded = (request, image)
+                    }
+                    .onDisappear { loaded = nil }
             } else {
                 surface.fillColor
             }
@@ -1315,12 +1331,6 @@ struct PageSettingsPopover: View {
                                         bridge: store.bridge,
                                         pageId: page.id,
                                         surface: page.paperSurface,
-                                        template: page.template,
-                                        widthPt: page.widthPoints,
-                                        heightPt: page.heightPoints,
-                                        pdfAssetId: page.pdfAssetId,
-                                        pdfPageIndex: page.pdfPageIndex,
-                                        rightMargin: page.rightMarginPoints,
                                         revision: store.thumbnailRevision
                                     )
                                     .frame(width: thumbW, height: thumbH)
@@ -1618,6 +1628,19 @@ struct OverflowMenuPopover: View {
             menuActionRow(title: "Export PDF", symbol: "square.and.arrow.up") {
                 dismiss()
                 onExportPDF()
+            }
+
+            menuActionRow(
+                title: store.agentShare == nil ? "Share with Agent…" : "Stop Sharing",
+                symbol: store.agentShare == nil ? "person.crop.circle.badge.plus" : "stop.circle",
+                isSelected: store.agentShare != nil
+            ) {
+                dismiss()
+                if let share = store.agentShare {
+                    share.stop()
+                } else {
+                    store.showingAgentSheet = true
+                }
             }
 
             menuActionRow(title: "Import PDF Pages…", symbol: "doc.badge.plus") {

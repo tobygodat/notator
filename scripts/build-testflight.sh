@@ -21,7 +21,7 @@ mkdir "$project"
 
 "$root/scripts/build-rust-ios.sh" --release
 cp -R "$root/ios/Sources" "$root/ios/Assets.xcassets" "$project/"
-cp "$root/ios/Info.plist" "$root/ios/PrivacyInfo.xcprivacy" "$root/ios/project.yml" "$project/"
+cp "$root/ios/Info.plist" "$root/ios/PrivacyInfo.xcprivacy" "$root/ios/NotatorApp.entitlements" "$root/ios/project.yml" "$project/"
 mkdir "$project/Vendor"
 cp "$root/ios/Vendor/libnotator_core.a" "$project/Vendor/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $1" "$project/Info.plist"

@@ -10,7 +10,7 @@ use crate::filter::{
     StrokeFilter, catch_up_at_zoom, corrected_dynamics, patch_estimated_point,
     smooth_window_at_zoom, trim_hooks_at_zoom,
 };
-use crate::scribble::{check_scribble_kinematics, find_scribble_targets};
+use crate::scribble::ScribblePath;
 use crate::shape::{
     ShapeSnapOptions, SnappedShape, adjust_snapped_shape_with_options, fit_shape_with_options,
 };
@@ -191,6 +191,11 @@ impl RawTailXY {
     }
 
     #[inline]
+    fn latest(&self) -> (f32, f32) {
+        self.buf[(self.next + RAW_TAIL_CAP - 1) % RAW_TAIL_CAP]
+    }
+
+    #[inline]
     fn push(&mut self, xy: (f32, f32)) {
         self.buf[self.next] = xy;
         self.next = (self.next + 1) % RAW_TAIL_CAP;
@@ -254,7 +259,6 @@ struct ActiveInkStroke {
     tess: IncrementalTessellator,
     snapped: Option<SnappedShape>,
     snap_options: ShapeSnapOptions,
-    scribble_targets: Vec<u64>,
 }
 
 impl ActiveInkStroke {
@@ -337,11 +341,13 @@ pub struct PageDocument {
     redo_stack: Vec<UndoCommand>,
     pub dirty: bool,
     last_enqueued_gen: u64,
+    base_blob_hash: Option<String>,
+    conflict_redirect_page_id: Option<String>,
     next_stroke_id: u64,
 }
 
 impl PageDocument {
-    fn from_stored(page_id: String, stored: Vec<StoredStroke>) -> Self {
+    fn from_stored(page_id: String, stored: Vec<StoredStroke>, base_blob_hash: Option<String>) -> Self {
         let mut strokes = Vec::with_capacity(stored.len());
         let mut stroke_index_by_id = HashMap::with_capacity(stored.len());
         let mut spatial = SpatialIndex::new();
@@ -363,6 +369,8 @@ impl PageDocument {
             redo_stack: Vec::new(),
             dirty: false,
             last_enqueued_gen: 0,
+            base_blob_hash,
+            conflict_redirect_page_id: None,
             next_stroke_id: max_id + 1,
         }
     }
@@ -538,6 +546,7 @@ pub struct NotatorEngine {
     predicted_bounds: NotatorRect,
     pred_points_scratch: Vec<StrokePoint>,
     pred_tail_scratch: PredictedTailScratch,
+    scribble_targets: HashSet<u64>,
     scribble_highlight_vertices: Vec<NotatorInkVertex>,
     query_scratch_vertices: Vec<NotatorInkVertex>,
     hover_scratch_vertices: Vec<NotatorInkVertex>,
@@ -571,7 +580,8 @@ impl NotatorEngine {
             predicted_bounds: NotatorRect::EMPTY,
             pred_points_scratch: Vec::with_capacity(8),
             pred_tail_scratch: PredictedTailScratch::new(),
-            scribble_highlight_vertices: Vec::new(),
+            scribble_targets: HashSet::with_capacity(64),
+            scribble_highlight_vertices: Vec::with_capacity(512),
             query_scratch_vertices: Vec::new(),
             hover_scratch_vertices: Vec::new(),
             thumb_scratch_vertices: Vec::new(),
@@ -873,11 +883,22 @@ impl NotatorEngine {
             Ok(true)
         } else {
             let blob = encode_page_snapshot(&strokes);
-            let saved = storage.save_page_blob(&page.page_id, &blob)?;
-            if saved {
+            let target_id = page
+                .conflict_redirect_page_id
+                .as_deref()
+                .unwrap_or(&page.page_id);
+            let outcome =
+                storage.save_page_blob_checked(target_id, &blob, page.base_blob_hash.as_deref())?;
+            if outcome.changed {
                 page.dirty = false;
+                if let Some(conflict_id) = outcome.conflict_copy_page_id {
+                    page.conflict_redirect_page_id = Some(conflict_id);
+                }
+                if let Some(hash) = outcome.new_blob_hash {
+                    page.base_blob_hash = Some(hash);
+                }
             }
-            Ok(saved)
+            Ok(outcome.changed)
         }
     }
 
@@ -986,14 +1007,24 @@ impl NotatorEngine {
             .iter()
             .position(|p| p.page_id == page_id)
         {
-            self.neighbor_pages.remove(pos)
+            let doc = self.neighbor_pages.remove(pos);
+            if let Some(ref writer) = self.writer
+                && let Some(ref hash) = doc.base_blob_hash
+            {
+                writer.set_base_blob_hash_if_absent(page_id, hash.clone());
+            }
+            doc
         } else {
             // Wait for any pending/in-flight background write for this page before reading from SQLite,
             // without permanently locking out reopening an already-evicted page whose earlier write failed.
             self.flush_page_if_pending(page_id)?;
             let blob = self.storage.load_page_blob(page_id)?;
+            let blob_hash = crate::sync::sha256_hex(&blob);
             let stored = decode_page_strokes(&blob)?;
-            PageDocument::from_stored(page_id.to_string(), stored)
+            if let Some(ref writer) = self.writer {
+                writer.set_base_blob_hash(page_id, blob_hash.clone());
+            }
+            PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash))
         };
 
         self.reset_ephemeral_state();
@@ -1077,12 +1108,209 @@ impl NotatorEngine {
             .and_then(BackgroundPageWriter::last_error)
     }
 
+    /// Flushes all dirty/queued page writes and checkpoints the SQLite WAL cleanly.
+    pub fn checkpoint_storage(&mut self) -> Result<(), String> {
+        self.flush_saves()?;
+        self.storage.checkpoint_wal()
+    }
+
+    /// Returns all distinct non-empty `pdf_asset_id` values currently referenced by any page.
+    pub fn referenced_pdf_asset_ids(&mut self) -> Result<Vec<String>, String> {
+        self.clear_error();
+        self.storage.referenced_pdf_asset_ids()
+    }
+
+    /// Evicts `page_id` from the neighbor cache and, if it is the currently open page with no
+    /// active ink/eraser gesture AND no unsaved local edits, reloads its strokes from SQLite
+    /// so sibling windows stay in sync without discarding unsaved local strokes.
+    pub fn reload_cached_page(&mut self, page_id: &str) -> Result<bool, String> {
+        self.clear_error();
+        let writer = self.writer.as_ref();
+        self.neighbor_pages.retain(|p| {
+            p.page_id != page_id
+                || p.dirty
+                || (p.last_enqueued_gen > 0
+                    && writer.is_some_and(|w| w.has_failed_generation(&p.page_id, p.last_enqueued_gen)))
+        });
+        let Some(ref open_page) = self.page else {
+            return Ok(false);
+        };
+        if open_page.page_id != page_id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || open_page.dirty
+            || self.page_has_failed_save(open_page)
+        {
+            return Ok(false);
+        }
+        self.flush_page_if_pending(page_id)?;
+        let blob = self.storage.load_page_blob(page_id)?;
+        let blob_hash = crate::sync::sha256_hex(&blob);
+        let stored = decode_page_strokes(&blob)?;
+        if let Some(ref writer) = self.writer {
+            writer.set_base_blob_hash(page_id, blob_hash.clone());
+        }
+        self.reset_ephemeral_state();
+        self.page = Some(PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash)));
+        Ok(true)
+    }
+
+    // ---- CloudKit Sync Engine Facade ----
+
+    pub fn set_notebook_auto_blank(&mut self, notebook_id: &str, is_auto_blank: bool) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.set_notebook_auto_blank(notebook_id, is_auto_blank)
+    }
+
+    pub fn upsert_pdf_asset(
+        &mut self,
+        asset_id: &str,
+        sha256: &str,
+        byte_size: i64,
+        page_count: i32,
+        local_state: i32,
+    ) -> Result<(), String> {
+        self.clear_error();
+        self.storage
+            .upsert_pdf_asset(asset_id, sha256, byte_size, page_count, local_state)
+    }
+
+    pub fn set_pdf_asset_local_state(&mut self, asset_id: &str, local_state: i32) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.set_pdf_asset_local_state(asset_id, local_state)
+    }
+
+    pub fn list_pdf_assets(&mut self) -> Result<Vec<crate::sync::PdfAssetRecord>, String> {
+        self.clear_error();
+        self.storage.list_pdf_assets()
+    }
+
+    pub fn upsert_scratch_sheet(
+        &mut self,
+        notebook_id: &str,
+        width_pt: f32,
+        height_pt: f32,
+        strokes_blob: &[u8],
+    ) -> Result<(), String> {
+        self.clear_error();
+        self.storage
+            .upsert_scratch_sheet(notebook_id, width_pt, height_pt, strokes_blob)
+    }
+
+    pub fn get_scratch_sheet_blob(&mut self, notebook_id: &str) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.get_scratch_sheet_blob(notebook_id)
+    }
+
+    pub fn sync_set_state(&mut self, key: &str, value: &[u8]) -> Result<(), String> {
+        self.clear_error();
+        self.storage.sync_set_state(key, value)
+    }
+
+    pub fn sync_get_state(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.sync_get_state(key)
+    }
+
+    pub fn sync_pending_changes(&mut self, limit: u32) -> Result<Vec<crate::sync::PendingSyncChange>, String> {
+        self.clear_error();
+        self.flush_saves()?;
+        self.storage.sync_pending_changes(limit)
+    }
+
+    pub fn sync_read_record_blob(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        if record_type == "Page" {
+            self.flush_page_if_pending(record_id)?;
+        }
+        self.storage.sync_read_record_blob(record_type, record_id)
+    }
+
+    pub fn sync_read_system_fields(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.clear_error();
+        self.storage.sync_read_system_fields(record_type, record_id)
+    }
+
+    pub fn sync_mark_pushed(
+        &mut self,
+        record_type: &str,
+        record_id: &str,
+        pushed_local_revision: u64,
+        pushed_blob_hash: Option<&str>,
+        system_fields: Option<&[u8]>,
+    ) -> Result<bool, String> {
+        self.clear_error();
+        self.storage.sync_mark_pushed(
+            record_type,
+            record_id,
+            pushed_local_revision,
+            pushed_blob_hash,
+            system_fields,
+        )
+    }
+
+    pub fn sync_apply_remote_batch(
+        &mut self,
+        changes: &[crate::sync::RemoteSyncChange],
+        blobs: &[&[u8]],
+    ) -> Result<crate::sync::SyncApplySummary, String> {
+        self.clear_error();
+        self.flush_saves()?;
+        let summary = self.storage.sync_apply_remote_batch(changes, blobs)?;
+        for page_id in &summary.affected_page_ids {
+            let writer = self.writer.as_ref();
+            self.neighbor_pages.retain(|p| {
+                p.page_id != *page_id
+                    || p.dirty
+                    || (p.last_enqueued_gen > 0
+                        && writer.is_some_and(|w| w.has_failed_generation(&p.page_id, p.last_enqueued_gen)))
+            });
+            if self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.page_id == *page_id && !p.dirty && !self.page_has_failed_save(p))
+                && self.active_ink.is_none()
+                && self.active_eraser.is_none()
+            {
+                if let Ok(blob) = self.storage.load_page_blob(page_id)
+                    && let Ok(stored) = decode_page_strokes(&blob)
+                {
+                    let blob_hash = crate::sync::sha256_hex(&blob);
+                    if let Some(ref writer) = self.writer {
+                        writer.set_base_blob_hash(page_id, blob_hash.clone());
+                    }
+                    self.reset_ephemeral_state();
+                    self.page = Some(PageDocument::from_stored(page_id.clone(), stored, Some(blob_hash)));
+                } else {
+                    self.page = None;
+                    self.reset_ephemeral_state();
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn sync_reset_cloud_metadata(&mut self, mark_all_dirty: bool) -> Result<(), String> {
+        self.clear_error();
+        self.flush_saves()?;
+        self.storage.sync_reset_cloud_metadata(mark_all_dirty)
+    }
+
     fn reset_ephemeral_state(&mut self) {
         self.active_ink = None;
         self.rollback_active_eraser();
         self.lasso = LassoState::default();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
+        self.scribble_targets.clear();
         self.scribble_highlight_vertices.clear();
         // Shrink oversized scratch buffers on page switch / close so dense pages
         // never pin multi-MB transient buffers forever.
@@ -1126,6 +1354,7 @@ impl NotatorEngine {
         let rollback_dirty = self.rollback_active_eraser();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
+        self.scribble_targets.clear();
         self.scribble_highlight_vertices.clear();
 
         let mut result = match self.brush.tool {
@@ -1192,7 +1421,6 @@ impl NotatorEngine {
                     tess,
                     snapped: None,
                     snap_options: ShapeSnapOptions::default(),
-                    scribble_targets: Vec::new(),
                 });
                 NotatorStrokeUpdateResult {
                     dirty_rect: dirty,
@@ -1274,6 +1502,7 @@ impl NotatorEngine {
                 let mut segment_dirty = prev_pred_bounds;
                 let style = active.style;
                 let old_raw_len = active.points.len();
+                let previous_contact = active.raw_tail.latest();
                 let stabilize = active.smoothing > 1e-3 && style.tool.is_ink_tool() && !style.tool.is_highlighter();
                 let mut rebuild_from = old_raw_len;
                 for &s in samples {
@@ -1324,58 +1553,41 @@ impl NotatorEngine {
                     dirty = active_bounds;
                 }
 
-                // Live Scribble-to-Erase detection (kinematic-first: zero alloc & zero spatial
-                // queries on normal handwriting; O(1) id->index lookup on candidates when gated in).
-                let mut scribble_active = 0u8;
-                let mut scribble_target_count = 0u32;
-                self.scribble_highlight_vertices.clear();
                 if self.brush.scribble_to_erase_enabled != 0
                     && style.tool.is_ink_tool()
                     && let Some(ref page) = self.page
-                    && let Some(ref mut active_mut) = self.active_ink
+                    && !active.is_shading()
+                    && let Some(path) = ScribblePath::for_update(
+                        &active.points,
+                        previous_contact,
+                        samples,
+                        !self.scribble_targets.is_empty(),
+                    )
                 {
-                    if !active_mut.is_shading()
-                        && let Some(kinematics) = check_scribble_kinematics(&active_mut.points)
-                    {
-                        // Keep the margin within one screen point even with a wide nib or zoomed paper.
-                        let hit_tol = 1.0 / active_mut.filter.zoom.max(1.0);
-                        page.spatial.query_rect_into(
-                            kinematics.window_bounds.expand(hit_tol),
-                            &mut self.spatial_scratch_ids,
-                        );
-                        let candidates = self.spatial_scratch_ids.iter().filter_map(|id| {
-                            let &idx = page.stroke_index_by_id.get(id)?;
-                            let st = page.strokes.get(idx)?;
-                            Some((st.id, st.points.as_slice(), st.bounds))
-                        });
-                        let analysis =
-                            find_scribble_targets(&active_mut.points, kinematics, candidates, hit_tol);
-                        if analysis.is_scribble {
-                            scribble_active = 1;
-                            scribble_target_count = analysis.target_stroke_ids.len() as u32;
-                            active_mut.scribble_targets = analysis.target_stroke_ids;
-                            for &tid in &active_mut.scribble_targets {
-                                if let Some(&idx) = page.stroke_index_by_id.get(&tid)
-                                    && let Some(st) = page.strokes.get(idx)
-                                {
-                                    self.scribble_highlight_vertices
-                                        .extend_from_slice(&st.vertices);
-                                    dirty = dirty.union(st.bounds);
-                                }
-                            }
-                        } else {
-                            active_mut.scribble_targets.clear();
+                    let hit_tol = 1.0 / active.filter.zoom.max(1.0);
+                    let area = path.bounds().expand(hit_tol);
+                    page.spatial.query_rect_into(area, &mut self.spatial_scratch_ids);
+                    for &id in &self.spatial_scratch_ids {
+                        if self.scribble_targets.contains(&id) {
+                            continue;
                         }
-                    } else {
-                        active_mut.scribble_targets.clear();
+                        if let Some(&idx) = page.stroke_index_by_id.get(&id)
+                            && let Some(st) = page.strokes.get(idx)
+                            && area.intersects(st.bounds)
+                            && path.hits(&st.points, hit_tol)
+                        {
+                            self.scribble_targets.insert(id);
+                            self.scribble_highlight_vertices.extend_from_slice(&st.vertices);
+                            dirty = dirty.union(st.bounds);
+                        }
                     }
                 }
 
                 NotatorStrokeUpdateResult {
                     dirty_rect: dirty,
                     active_vertex_count: active_count,
-                    scribble_target_count,
-                    scribble_active,
+                    scribble_target_count: self.scribble_targets.len() as u32,
+                    scribble_active: u8::from(!self.scribble_targets.is_empty()),
                     ..Default::default()
                 }
             }
@@ -1400,6 +1612,8 @@ impl NotatorEngine {
             return NotatorStrokeUpdateResult {
                 dirty_rect: prev_bounds,
                 active_vertex_count: active.tess.vertices().len() as u32,
+                scribble_target_count: self.scribble_targets.len() as u32,
+                scribble_active: u8::from(!self.scribble_targets.is_empty()),
                 ..Default::default()
             };
         }
@@ -1441,8 +1655,8 @@ impl NotatorEngine {
             dirty_rect: prev_bounds.union(self.predicted_bounds),
             active_vertex_count: active.tess.vertices().len() as u32,
             predicted_vertex_count: self.predicted_vertices.len() as u32,
-            scribble_target_count: active.scribble_targets.len() as u32,
-            scribble_active: u8::from(!active.scribble_targets.is_empty()),
+            scribble_target_count: self.scribble_targets.len() as u32,
+            scribble_active: u8::from(!self.scribble_targets.is_empty()),
             snapped_shape: active
                 .snapped
                 .as_ref()
@@ -1596,6 +1810,14 @@ impl NotatorEngine {
         let Some(ref mut active) = self.active_ink else {
             return NotatorStrokeUpdateResult::default();
         };
+        if !self.scribble_targets.is_empty() {
+            return NotatorStrokeUpdateResult {
+                active_vertex_count: active.tess.vertices().len() as u32,
+                scribble_target_count: self.scribble_targets.len() as u32,
+                scribble_active: 1,
+                ..Default::default()
+            };
+        }
         if let Some(ref snapped) = active.snapped {
             active.snap_options = options;
             return NotatorStrokeUpdateResult {
@@ -1625,8 +1847,6 @@ impl NotatorEngine {
         active.live_smoothed = false;
         active.snap_options = options;
         active.snapped = Some(snapped);
-        active.scribble_targets.clear();
-        self.scribble_highlight_vertices.clear();
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
 
@@ -1737,14 +1957,13 @@ impl NotatorEngine {
         };
 
         // Scribble-to-Erase: atomically remove targeted strokes WITHOUT committing scribble!
-        if !active.scribble_targets.is_empty() && !active.is_shading() {
-            let target_set: HashSet<u64> = active.scribble_targets.iter().copied().collect();
+        if !self.scribble_targets.is_empty() && !active.is_shading() {
             let mut removed = Vec::new();
             let mut dirty = active_bounds.union(pred_dirty);
             let mut kept = Vec::with_capacity(page.strokes.len());
             let old_strokes = std::mem::take(&mut page.strokes);
             for (idx, st) in old_strokes.into_iter().enumerate() {
-                if target_set.contains(&st.id) {
+                if self.scribble_targets.contains(&st.id) {
                     dirty = dirty.union(st.bounds);
                     page.spatial.remove(st.id);
                     removed.push((idx, st));
@@ -1752,6 +1971,7 @@ impl NotatorEngine {
                     kept.push(st);
                 }
             }
+            self.scribble_targets.clear();
             page.strokes = kept;
             page.rebuild_stroke_index();
             let erased_count = removed.len() as u32;
@@ -1858,6 +2078,7 @@ impl NotatorEngine {
         dirty = dirty.union(self.rollback_active_eraser());
         self.predicted_vertices.clear();
         self.predicted_bounds = NotatorRect::EMPTY;
+        self.scribble_targets.clear();
         self.scribble_highlight_vertices.clear();
         self.lasso.outline.clear();
         dirty
@@ -2087,10 +2308,14 @@ impl NotatorEngine {
             let Ok(blob) = self.storage.load_page_blob(page_id) else {
                 return &self.query_scratch_vertices;
             };
+            let blob_hash = crate::sync::sha256_hex(&blob);
             let Ok(stored) = decode_page_strokes(&blob) else {
                 return &self.query_scratch_vertices;
             };
-            let doc = PageDocument::from_stored(page_id.to_string(), stored);
+            if let Some(ref writer) = self.writer {
+                writer.set_base_blob_hash(page_id, blob_hash.clone());
+            }
+            let doc = PageDocument::from_stored(page_id.to_string(), stored, Some(blob_hash));
             self.insert_neighbor_page(doc);
         }
 
@@ -2839,6 +3064,96 @@ impl NotatorEngine {
         dirty
     }
 
+    pub(crate) fn add_agent_ink(
+        &mut self,
+        id: &str,
+        size: NotatorPoint2D,
+        points: &[NotatorPoint2D],
+        lengths: &[u32],
+    ) -> NotatorRect {
+        let Some(page) = self.page.as_mut() else {
+            return NotatorRect::EMPTY;
+        };
+        if page.page_id != id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+            || !(1.0..=14400.0).contains(&size.x)
+            || !(1.0..=14400.0).contains(&size.y)
+            || !(1..=32).contains(&lengths.len())
+            || points.len() > 1024
+            || lengths.iter().any(|&n| !(2..=512).contains(&n))
+            || lengths.iter().sum::<u32>() as usize != points.len()
+            || points
+                .iter()
+                .any(|p| !(0.0..=size.x).contains(&p.x) || !(0.0..=size.y).contains(&p.y))
+        {
+            return NotatorRect::EMPTY;
+        }
+        // Bound tessellation work as well as payload size before touching history.
+        let mut paths = Vec::with_capacity(lengths.len());
+        let mut start = 0;
+        let mut length = 0.0;
+        for &count in lengths {
+            let end = start + count as usize;
+            let path = &points[start..end];
+            let distance: f32 = path
+                .windows(2)
+                .map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y))
+                .sum();
+            length += distance;
+            if distance < 0.1 || length > 4096.0 {
+                return NotatorRect::EMPTY;
+            }
+            paths.push(path);
+            start = end;
+        }
+        let style = StrokeStyle {
+            pen_v2: false,
+            density: 0,
+            tool: NotatorToolKind::Monoline,
+            width_pt: 2.0,
+            color: [0.85, 0.38, 0.23, 1.0],
+            pressure_sensitivity: 0.0,
+            tilt_sensitivity: 0.0,
+        };
+        let mut dirty = NotatorRect::EMPTY;
+        let mut added = Vec::with_capacity(paths.len());
+        for path in paths {
+            let samples = path
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    StrokePoint::from_input(NotatorInputSample {
+                        x: p.x,
+                        y: p.y,
+                        timestamp: i as f64 / 120.0,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let stroke = CommittedStroke::new(page.alloc_id(), style, samples);
+            dirty = dirty.union(stroke.bounds);
+            page.push_stroke(stroke.clone());
+            added.push(stroke);
+        }
+        page.push_undo(UndoCommand::AddStrokes(added));
+        dirty
+    }
+
+    pub(crate) fn share_snapshot(&mut self, id: &str) -> Option<Vec<SnapshotStroke>> {
+        self.clear_error();
+        let page = self.page.as_ref()?;
+        if page.page_id != id
+            || self.active_ink.is_some()
+            || self.active_eraser.is_some()
+            || self.lasso.transform_origin.is_some()
+        {
+            return None;
+        }
+        Some(page.snapshot_strokes(None))
+    }
+
     pub fn page_stroke_count(&self) -> u32 {
         self.page.as_ref().map_or(0, |p| p.strokes.len() as u32)
     }
@@ -2977,6 +3292,117 @@ mod tests {
                 assert_eq!(engine.page_stroke_count(), 0);
             }
         }
+    }
+
+    #[test]
+    fn agent_paths_fail_atomically_and_never_interrupt_a_stroke() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let id = engine
+            .create_notebook(
+                "Test",
+                None,
+                NotatorPaperSurface::WarmAlabaster,
+                NotatorPaperTemplate::Blank,
+            )
+            .unwrap()
+            .first_page_id;
+        engine.open_page(&id).unwrap();
+        let size = NotatorPoint2D::new(612.0, 792.0);
+        let a = NotatorPoint2D::new(10.0, 10.0);
+        let b = NotatorPoint2D::new(25.0, 25.0);
+        let bad = NotatorPoint2D::new(f32::NAN, 10.0);
+        assert!(
+            engine
+                .add_agent_ink(&id, size, &[a, b, a, bad], &[2, 2])
+                .is_empty()
+        );
+        assert!(engine.add_agent_ink(&id, size, &[a, b], &[3]).is_empty());
+        assert!(
+            engine
+                .add_agent_ink("wrong", size, &[a, b], &[2])
+                .is_empty()
+        );
+        assert!(
+            engine
+                .add_agent_ink(&id, size, &[a, size, a, size, a, size], &[6])
+                .is_empty()
+        );
+        engine.stroke_begin(NotatorInputSample::default());
+        assert!(engine.share_snapshot(&id).is_none());
+        assert!(engine.add_agent_ink(&id, size, &[a, b], &[2]).is_empty());
+        engine.stroke_cancel();
+        assert_eq!(engine.page_stroke_count(), 0);
+        assert!(!engine.can_undo());
+        assert!(
+            !engine
+                .add_agent_ink(&id, size, &[a, b, b, a], &[2, 2])
+                .is_empty()
+        );
+        assert_eq!(engine.page_stroke_count(), 2);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 0);
+        engine.redo();
+        assert_eq!(engine.page_stroke_count(), 2);
+    }
+
+    #[test]
+    fn scribble_sweeps_crossed_ink_after_a_pause_until_lift_or_cancel() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let nb = engine
+            .create_notebook("Test", None, NotatorPaperSurface::WarmAlabaster, NotatorPaperTemplate::Dotted5mm)
+            .unwrap();
+        engine.open_page(&nb.first_page_id).unwrap();
+        for x in [100.0, 200.0, 300.0] {
+            draw_stroke(&mut engine, &[(x, 50.0), (x, 150.0)], 0.01);
+        }
+        draw_stroke(&mut engine, &[(250.0, 120.0), (250.0, 150.0)], 0.01);
+        let sample = |x, timestamp| NotatorInputSample {
+            x,
+            y: 100.0,
+            timestamp,
+            force: 0.6,
+            ..Default::default()
+        };
+        let scribble = |engine: &mut NotatorEngine, x: f32, start: f64| {
+            for i in 0..=60 {
+                let offset = ((i % 20) as f32 - 10.0).abs() * 6.0 - 30.0;
+                engine.stroke_append(&[sample(x + offset, start + i as f64 * 0.005)]);
+            }
+        };
+
+        engine.stroke_begin(sample(130.0, 0.0));
+        scribble(&mut engine, 100.0, 0.01);
+        let first = engine.scribble_highlight_vertices().len();
+        assert!(first > 0);
+        let paused = engine.stroke_append(&[sample(130.0, 1.5)]);
+        assert_eq!(paused.scribble_active, 1);
+        assert_eq!(paused.scribble_target_count, 1);
+        assert_eq!(engine.stroke_set_predicted(&[]).scribble_active, 1);
+        assert_eq!(engine.stroke_hold_snap().scribble_active, 1);
+        assert_eq!(engine.scribble_highlight_vertices().len(), first);
+        // Only the real path counts, including crossings between samples.
+        assert_eq!(engine.stroke_set_predicted(&[sample(330.0, 1.51)]).scribble_target_count, 1);
+        assert_eq!(engine.stroke_append(&[sample(230.0, 2.5)]).scribble_target_count, 2);
+        let sweep = engine.stroke_append(&[sample(330.0, 3.0), sample(230.0, 3.25)]);
+        assert_eq!(sweep.scribble_target_count, 3);
+        let sweep = engine.stroke_append(&[sample(330.0, 3.5)]);
+        assert_eq!(sweep.scribble_target_count, 3);
+        scribble(&mut engine, 300.0, 3.51);
+        assert_eq!(engine.scribble_highlight_vertices().len(), first * 3);
+        assert_eq!(engine.stroke_append(&[sample(330.0, 5.0)]).scribble_target_count, 3);
+        assert_eq!(engine.stroke_end().erased_by_scribble, 1);
+        assert_eq!(engine.page_stroke_count(), 1);
+        assert_eq!(engine.page.as_ref().unwrap().strokes[0].points[0].x, 250.0);
+        engine.undo();
+        assert_eq!(engine.page_stroke_count(), 4);
+
+        engine.stroke_begin(sample(130.0, 6.0));
+        scribble(&mut engine, 100.0, 6.01);
+        assert!(!engine.scribble_highlight_vertices().is_empty());
+        engine.stroke_cancel();
+        assert!(engine.scribble_highlight_vertices().is_empty());
+        draw_stroke(&mut engine, &[(50.0, 75.0), (150.0, 75.0)], 0.1);
+        assert_eq!(engine.page_stroke_count(), 5);
     }
 
     #[test]
