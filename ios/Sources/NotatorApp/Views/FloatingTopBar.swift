@@ -25,6 +25,7 @@ struct FloatingTopBar: View {
         let shared = topDock && availableWidth >= DockPlacement.sharedRowWidth
         HStack(spacing: isCompactWidth ? 4 : 12) {
             leftCapsule
+                .modifier(WorkspaceTitleReveal())
                 .frame(maxWidth: shared ? 246 : nil, alignment: .leading)
             Spacer(minLength: 8)
             rightCapsule
@@ -51,7 +52,8 @@ struct FloatingTopBar: View {
                     .focused($titleFieldFocused)
                     .submitLabel(.done)
                     .frame(minWidth: isCompactWidth || (store.dockEdge == .top && availableWidth >= DockPlacement.sharedRowWidth) ? 44 : 150, maxWidth: isCompactWidth ? 180 : 320)
-                    .padding(.horizontal, 10)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 14)
                     .onSubmit { commitInlineRename() }
                     .onChange(of: titleFieldFocused) { _, focused in
                         if !focused && isEditingTitle {
@@ -71,8 +73,8 @@ struct FloatingTopBar: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.leading, 8)
-                    .padding(.trailing, store.notebookShortcuts.isEmpty ? 10 : 0)
+                    .padding(.leading, 12)
+                    .padding(.trailing, store.notebookShortcuts.isEmpty ? 14 : 4)
                     .frame(minWidth: NotatorTokens.Layout.minTouchTarget, minHeight: NotatorTokens.Layout.topPillHeight)
                     .contentShape(Rectangle())
                 }

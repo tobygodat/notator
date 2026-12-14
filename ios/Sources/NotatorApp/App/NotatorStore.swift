@@ -75,6 +75,7 @@ public final class NotatorStore {
 
     // MARK: - Library State
 
+    let notebookZoom = NotebookZoom()
     public var folders: [FolderItem] = []
     public var tags: [TagItem] = []
     public var notebooks: [NotebookItem] = []
@@ -90,6 +91,7 @@ public final class NotatorStore {
     public var recentNotebooksCount: Int = 0
 
     public var activeFilter: LibraryFilter = .allNotes
+    var sidebarSelection: LibraryFilter? { activeNotebook == nil ? activeFilter : nil }
     public var searchQuery: String = ""
     public var layoutMode: LibraryLayoutMode = .grid
 
@@ -574,7 +576,8 @@ public final class NotatorStore {
         let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
         recentNotebooksCount = all.filter { $0.updatedAt >= weekAgo }.count
 
-        applyCurrentFilter()
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        applyFilter(to: query.isEmpty ? all : bridge.listNotebooks(searchQuery: query), weekAgo: weekAgo)
     }
 
     // Build this small title-menu snapshot on library changes, never while laying out the canvas.
@@ -605,21 +608,17 @@ public final class NotatorStore {
     }
 
     public func applyCurrentFilter() {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searchArg = query.isEmpty ? nil : query
+        let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
+        applyFilter(to: bridge.listNotebooks(searchQuery: searchQuery), weekAgo: weekAgo)
+    }
 
+    private func applyFilter(to items: [NotebookItem], weekAgo: Int64) {
         switch activeFilter {
-        case .allNotes:
-            notebooks = bridge.listNotebooks(searchQuery: searchArg)
-        case .pinned:
-            notebooks = bridge.listNotebooks(pinnedOnly: true, searchQuery: searchArg)
-        case .recent:
-            let weekAgo = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
-            notebooks = bridge.listNotebooks(searchQuery: searchArg).filter { $0.updatedAt >= weekAgo }
-        case .folder(let folderId):
-            notebooks = bridge.listNotebooks(folderId: folderId, searchQuery: searchArg)
-        case .tag(let tagId):
-            notebooks = bridge.listNotebooks(tagId: tagId, searchQuery: searchArg)
+        case .allNotes: notebooks = items
+        case .pinned: notebooks = items.filter(\.isPinned)
+        case .recent: notebooks = items.filter { $0.updatedAt >= weekAgo }
+        case .folder(let id): notebooks = items.filter { $0.folderId == id }
+        case .tag(let id): notebooks = items.filter { $0.tags.contains { $0.id == id } }
         }
     }
 
@@ -716,7 +715,6 @@ public final class NotatorStore {
         cancelPencilLatencyRecording()
         rememberCanvasPosition()
         flushPendingPageSave(force: true)
-        markThumbnailsDirty(pageId: activePage?.id)
         activeNotebook = nil
         restoreWritingControls()
         openedBridgePageId = nil

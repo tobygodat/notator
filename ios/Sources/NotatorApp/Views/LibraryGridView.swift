@@ -7,7 +7,7 @@ struct LibraryGridView: View {
     @Bindable var store: NotatorStore
     let reservesSidebarToggle: Bool
     var onNoteCreated: () -> Void
-    var onOpenNotebook: (String) -> Void
+    var onOpenNotebook: (String, CGRect) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var layoutModeNamespace
@@ -46,6 +46,8 @@ struct LibraryGridView: View {
                         .tracking(-0.3)
                         .foregroundStyle(NotatorTokens.inkPrimary)
                         .lineLimit(1)
+                        .modifier(WorkspaceTitleReveal())
+                        .id(store.activeFilter)
 
                     Spacer()
 
@@ -64,10 +66,19 @@ struct LibraryGridView: View {
 
                 if store.notebooks.isEmpty {
                     emptyLibraryState
-                } else if store.layoutMode == .grid {
-                    gridBody(width: geo.size.width)
                 } else {
-                    listBody
+                    ScrollViewReader { proxy in
+                        Group {
+                            if store.layoutMode == .grid {
+                                gridBody(width: geo.size.width)
+                            } else {
+                                listBody
+                            }
+                        }
+                        .onAppear {
+                            if let id = store.notebookZoom.returnID { proxy.scrollTo(id) }
+                        }
+                    }
                 }
             }
             .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
@@ -179,27 +190,17 @@ struct LibraryGridView: View {
 
     private func notebookGridCard(_ notebook: NotebookItem) -> some View {
         let aspect = CGFloat(notebook.firstPageWidthPt / max(notebook.firstPageHeightPt, 1))
-        let pdfBg = PageThumbnailCache.shared.pdfBackground(
-            bridge: store.bridge,
-            pageId: notebook.firstPageId
-        )
-        return Button {
-            onOpenNotebook(notebook.id)
-        } label: {
+        return NotebookButton(id: notebook.id, zoom: store.notebookZoom, open: onOpenNotebook) { track in
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topTrailing) {
                     PageVectorThumbnailView(
                         bridge: store.bridge,
                         pageId: notebook.firstPageId,
                         surface: notebook.coverSurface,
-                        template: notebook.coverTemplate,
-                        widthPt: notebook.firstPageWidthPt,
-                        heightPt: notebook.firstPageHeightPt,
-                        pdfAssetId: pdfBg?.assetId,
-                        pdfPageIndex: pdfBg?.pageIndex,
                         revision: store.thumbnailRevision
                     )
                     .aspectRatio(aspect, contentMode: .fit)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }, action: track)
                     .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous)
@@ -244,28 +245,18 @@ struct LibraryGridView: View {
         ScrollView {
             LazyVStack(spacing: 1) {
                 ForEach(store.notebooks) { notebook in
-                    Button {
-                        onOpenNotebook(notebook.id)
-                    } label: {
+                    NotebookButton(id: notebook.id, zoom: store.notebookZoom, open: onOpenNotebook) { track in
                         HStack(spacing: 12) {
                             let thumbW: CGFloat = notebook.isFirstPageLandscape ? 46 : 36
                             let thumbH: CGFloat = notebook.isFirstPageLandscape ? 34 : 46
-                            let pdfBg = PageThumbnailCache.shared.pdfBackground(
-                                bridge: store.bridge,
-                                pageId: notebook.firstPageId
-                            )
                             PageVectorThumbnailView(
                                 bridge: store.bridge,
                                 pageId: notebook.firstPageId,
                                 surface: notebook.coverSurface,
-                                template: notebook.coverTemplate,
-                                widthPt: notebook.firstPageWidthPt,
-                                heightPt: notebook.firstPageHeightPt,
-                                pdfAssetId: pdfBg?.assetId,
-                                pdfPageIndex: pdfBg?.pageIndex,
                                 revision: store.thumbnailRevision
                             )
                             .frame(width: thumbW, height: thumbH)
+                            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }, action: track)
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -401,6 +392,25 @@ struct LibraryGridView: View {
             deletingNotebook = notebook
         } label: {
             Label("Delete", systemImage: "trash")
+        }
+    }
+}
+
+private struct NotebookButton<Label: View>: View {
+    let id: String
+    let zoom: NotebookZoom
+    let open: (String, CGRect) -> Void
+    @ViewBuilder var label: (@escaping (CGRect) -> Void) -> Label
+    @State private var frame = CGRect.zero
+
+    var body: some View {
+        Button {
+            open(id, frame)
+        } label: {
+            label { rect in
+                frame = rect
+                zoom.landIfNeeded(id, frame: rect)
+            }
         }
     }
 }

@@ -25,7 +25,9 @@ public struct RootWorkspaceView: View {
                     NavigationSplitView(columnVisibility: $store.columnVisibility) {
                         LibrarySidebarView(
                             store: store,
-                            onSelectLibraryView: store.closeActiveNotebookToLibrary,
+                            onSelectLibraryView: {
+                                store.notebookZoom.closeToLibrary(store: store, reduceMotion: reduceMotion)
+                            },
                             onNoteCreated: closeSidebar
                         )
                         .navigationSplitViewColumnWidth(
@@ -84,7 +86,7 @@ public struct RootWorkspaceView: View {
                             LibrarySidebarView(
                                 store: store,
                                 onSelectLibraryView: {
-                                    store.closeActiveNotebookToLibrary()
+                                    store.notebookZoom.closeToLibrary(store: store, reduceMotion: reduceMotion)
                                     closeSidebar()
                                 },
                                 onNoteCreated: closeSidebar
@@ -265,14 +267,22 @@ public struct RootWorkspaceView: View {
     private func detailContent(reservesSidebarToggle: Bool) -> some View {
         if store.activeNotebook != nil {
             EditorCanvasScreen(store: store, reservesSidebarToggle: reservesSidebarToggle)
+                .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
         } else {
             LibraryGridView(
                 store: store,
                 reservesSidebarToggle: reservesSidebarToggle,
                 onNoteCreated: closeSidebar,
-                onOpenNotebook: { id in
-                    store.openNotebook(id: id)
-                    closeSidebar()
+                onOpenNotebook: { id, frame in
+                    // Present the editor at its final width so the outgoing sidebar never covers the title.
+                    withTransaction(\.disablesAnimations, true) {
+                        store.openNotebook(id: id)
+                        guard store.activeNotebook?.id == id else { return }
+                        store.notebookZoom.prepareOpen(id, frame: frame, reduceMotion: reduceMotion)
+                        store.columnVisibility = .detailOnly
+                        isPortraitDrawerOpen = false
+                        drawerDragTranslation = 0
+                    }
                 }
             )
         }
