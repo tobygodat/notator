@@ -43,48 +43,11 @@ extension ToolSettings {
         activePenPresetIndex = profile.previousPreset
         personalPen = nil
     }
-}
 
-enum InkStyle: String, CaseIterable, Identifiable {
-    case everyday = "Everyday"
-    case fountain = "Fountain"
-    case technical = "Technical"
-    case gel = "Gel"
-    case graphite = "Graphite"
-    case highlighter = "Highlighter"
-
-    var id: Self { self }
-
-    private var response: PenResponse? {
-        switch self {
-        case .everyday: PenResponse(tip: .ballpoint, stabilization: 0.22, pressure: 0.48, sharpness: 0.32)
-        case .fountain: PenResponse(tip: .fountain, stabilization: 0.28, pressure: 0.83, sharpness: 0.76)
-        case .technical: PenResponse(tip: .fineliner, stabilization: 0.14, pressure: 0, sharpness: 0)
-        case .gel: PenResponse(tip: .brush, stabilization: 0.34, pressure: 0.23, sharpness: 0.08)
-        case .graphite, .highlighter: nil
-        }
-    }
-
-    /// Select existing width slots. A style never overwrites a saved width, color or quick preset.
-    func applying(to settings: ToolSettings) -> ToolSettings {
-        var result = settings
-        if let response {
-            result.activeTool = .pen
-            response.apply(to: &result)
-            result.penQuickSizeSlot = self == .technical ? 0 : 1
-        } else if self == .graphite {
-            result.activeTool = .pencil
-            result.pencilTiltToShade = true
-            result.pencilSoftness = 0.68
-            result.pencilQuickSizeSlot = 1
-        } else {
-            result.activeTool = .highlighter
-            result.highlighterOpacity = 0.30
-            result.highlighterStraightLineSnap = true
-            result.highlighterQuickSizeSlot = 1
-        }
-        result.previousDrawingTool = result.activeTool
-        return result
+    mutating func selectPenTip(_ tip: PenTip) {
+        guard penTip != tip else { return }
+        penTip = tip
+        activePenPresetIndex = nil
     }
 }
 

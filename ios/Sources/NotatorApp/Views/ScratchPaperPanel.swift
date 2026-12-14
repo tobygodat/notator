@@ -14,7 +14,7 @@ struct ScratchPaperLayout {
         let dockSpace = NotatorTokens.Layout.penDockHeight + inset * 2
         let topBar = NotatorTokens.Layout.topPillHeight + inset * 2
         insets = EdgeInsets(
-            top: stacked ? 0 : topBar + (dock == .top ? dockSpace : 0),
+            top: stacked ? 0 : (dock == .top ? DockPlacement.topInset(width: size.width) + dockSpace : topBar),
             leading: stacked && dock == .left ? dockSpace : 0,
             bottom: dock == .bottom ? dockSpace : 0,
             trailing: dock == .right ? dockSpace : 0

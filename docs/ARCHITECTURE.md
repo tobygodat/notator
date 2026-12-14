@@ -55,7 +55,7 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 3. Both canvases keep predictions out of saved ink. On a steady run, one missing prediction can extend the preview by up to 2.2 screen points.
 4. The device uses `CAMetalDisplayLink` with two drawables by default. Optional `UIUpdateLink` uses three for prefetching. Display links pause at idle. If both vertex arenas are busy, the next tick retries the latest state and pending commit.
    - **Layer 1 (Committed Tile Cache)**: Procedural paper and ink use `512x512` tiles. The active page caches paper and committed highlights together, then draws the live marker beneath cached pen and pencil ink. The renderer uses flattened paper during zoom gestures and when both layers would exceed the visible tile budget. On oversized views it restores overlapping ink over a live marker. PDF backgrounds use a cached page texture, with extra detail requested once the camera settles. Ink edits invalidate only the affected ink and highlighter tiles.
-   - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. Highlighters render in a dedicated behind-ink pass with max-alpha or multiply blending so overlapping strokes do not darken.
+   - **Layer 2 (Active Stroke Layer)**: Incremental vertices for the in-progress stroke. The live highlighter reuses the 512×512 accumulation texture after tile rendering. Active and predicted geometry share a max-blend pass cropped to the visible stroke. The renderer composites the result once beneath ink, using multiply on light paper and PDFs. The Rust mesh uses flat ends and round joins. Each exported marker is a single vector path.
    - **Layer 3 (Ephemeral Overlay)**: Predicted tail geometry, muted terracotta Scribble-to-Erase wash (`#D97757` at 35%), and the 120Hz hover nib cursor.
 
 ### Graphite Pencil
@@ -63,6 +63,16 @@ For why this split was selected over other UI frameworks, see [ADR 0001](adr/000
 Rust maps pressure to tone and a smaller width change. Below 52° altitude the nib progressively stretches along the barrel azimuth. With Tilt to Shade enabled, a majority of the last 12 contacts below 35° suppresses Scribble-to-Erase and Hold-to-Snap. New Pencil strokes store softness in the existing pressure response field and the tilt switch in tilt sensitivity. Earlier Pencil strokes use their saved values with the new renderer. Stroke Smoothing still switches filtering off.
 
 Each six-vertex Pencil quad carries a swept unit disc in nib coordinates. Metal integrates the contact profile over the segment, then converts the graphite deposit to opacity. This keeps corners smooth, lets repeated passes darken the paper, and lets predictions continue without a second cap. Paper grain follows page coordinates and fades at low resolution. Core Graphics previews use the projected outline. Vector PDF export uses projected widths and a single mean opacity per stroke without raster grain.
+
+### Layer Eraser
+
+The Rust core tests the eraser path against the original stroke centerlines, including any already cut during this gesture. Each interval along the path targets the topmost stroke in page order, with pen and pencil above highlighter. Fragments keep their original position in that order until lift. This lets a single swipe erase separate marks without cutting through exposed ink on a return pass. Layer uses the same splitting, cancellation, save and undo paths as Precision.
+
+### Paper on imported PDFs
+
+The Metal compositor samples the paper pattern in page coordinates for the base PDF texture, zoomed detail and extra margin. Pure blank paper uses the original texture directly. Other light surfaces multiply the PDF by the paper. Charcoal inverts the PDF and uses screen blending. Thumbnails and vector export use the same blend order before adding highlights and ink.
+
+A single SQLite update applies paper changes to a notebook. Omitted fields keep their per-page values. The operation leaves source assets, page sizes and stroke blobs intact.
 
 ### Storage and memory budget
 

@@ -329,7 +329,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
     private func mountEditorScreen(store: NotatorStore) -> HostedEditor {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 834, height: 1194))
         let hostingController = UIHostingController(
-            rootView: EditorCanvasScreen(store: store, onToggleSidebar: {})
+            rootView: EditorCanvasScreen(store: store, reservesSidebarToggle: true)
         )
         window.rootViewController = hostingController
         window.makeKeyAndVisible()

@@ -121,7 +121,8 @@ The paper canvas runs edge-to-edge across the full viewport with safe-area bleed
 
 The workspace uses a native `NavigationSplitView` (`300pt` ideal sidebar width, `280–320pt` range in landscape) that adapts to a 1:1 interactive finger-only overlay drawer with `scrim.modal`, rubber-banding, and momentum projection in portrait. Apple Pencil touches near the left edge pass straight through to the canvas without triggering the drawer.
 
-- **Sidebar header row**: `Notator` wordmark on the left and an instant circular terracotta `+` New Note button (`38pt` visible fill in `#D97757`, `44x44 pt` tap target, zero tap latency) on the right, with `.contextMenu` paper/template presets on long press.
+- **Sidebar header row**. The sidebar toggle stays fixed at the workspace’s top leading inset as the sidebar opens and closes. The `Notator` wordmark follows it, with the terracotta `+` New Note button on the right (`38pt` visible fill, `44x44 pt` tap target).
+- **New Note**. Tap in the sidebar or empty library to choose paper, template, size and orientation or import a PDF. Hold to create a note from one of the last three distinct styles, most recent first. Dotted, Ruled and Blank fill unused slots.
 - **Search bar**: Spacious `42pt` rounded pill (`Search notes`, `surface.control`, `1px` hairline).
 - **Core views**: `All Notes`, `Pinned`, and `Recent` (`46pt` rows with sliding `matchedGeometryEffect` selection pill and right-aligned tabular counts).
 - **Folders**: Indented rows with the `folder` SF Symbol, folder name, and tabular count. Only the section header carries a `44x44 pt` `+` button.
@@ -151,23 +152,25 @@ Height `48pt` (`24pt` corner radius), split into Left and Right high-opacity Cla
 
 ### Floating pen dock
 
-Height `58pt`, corner radius `29pt`, anchored bottom-center by default. Uses `AnyLayout` to preserve view identity and drag velocity across Bottom, Left, Right, or Top edge snaps using Apple exponential momentum projection (`d = 0.998`). Every dock control maintains a `44×44 pt` minimum hit area with `matchedGeometryEffect` liquid sliding active indicators.
+The 58 pt dock starts at bottom center. Drag it to float within the editor or move near an edge to preview docking there. The grab point follows the finger as the controls turn. Releasing uses the previewed placement. Floating positions are saved relative to the available space above the Writing Strip. At 1140 pt and wider, the top dock fits between the title and page controls.
 
 Single horizontal row (vertical when snapped to Left or Right):
 
 1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside a sliding `42×42 pt` `accent.subtle` capsule with an `accent.primary` icon tint.
-2. **Hairline divider**: `1px` vertical hairline, `22pt` tall (`border.subtle`).
-3. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `32pt` `accent.primary` active ring.
-4. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` `accent.subtle` active circle (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
+2. **Pinned pens** from the Pen Gallery follow the five tools. The dock collapses quick colors and sizes to the current selections to make space. Excess pins share a menu when space permits. The gallery remains accessible from Pen.
+3. **Hairline divider**: `1px` vertical hairline, `22pt` tall (`border.subtle`).
+4. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `32pt` `accent.primary` active ring.
+5. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` `accent.subtle` active circle (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
 
 **Tap-active-for-popover & instant morph-switch pattern**:
 
 - Tapping an inactive tool, color dot, or size dot selects it on pointer-down (`scale(0.96)` in `110ms`) with zero delay.
 - Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. Switching between any two open popovers smoothly glides and morphs the single persistent card shell with zero close-then-reopen wait.
 - Touching the canvas with Apple Pencil dismisses any open popover directly on `touchesBegan` without swallowing ink input (no blocking SwiftUI dismiss backdrop).
-  - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Custom `NotatorSegmentedControl` and `NotatorFluidSlider` controls with live numeric readouts.
+  - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Pen offers Ballpoint and Fountain, width, Personalize, Pen Gallery and Pen Feel. Save, rename, replace, pin or delete pens in the gallery. Existing Brush and Fineliner settings still render. Pencil owns Graphite and Highlighter has its own opacity and snap controls.
+  - **Eraser modes** — Standard is the default at 4.5 mm. It rubs a tip-sized gap through all touched ink with 2, 4.5 and 9 mm presets. Precision makes the same cut with finer 0.2, 1 and 4.5 mm presets. Stroke removes entire strokes. Layer Eraser cuts only the top stroke under the tip and protects the ink revealed until lift. Highlighter Only limits the choice to highlights. Each mode remembers its own three sizes and selection.
   - **Color dot popover (`320pt`)**: 4x2 adaptive ink swatch grid (`34pt` swatches / `48×48pt` hit targets) and full-width `Custom Ink` `ColorPicker` row.
-  - **Size dot popover (`324pt`)**: Continuous `0.2mm` to `6.0mm` `NotatorFluidSlider` with a `72pt` live rendered curve preview.
+  - **Size dot popover (`324pt`)**: The Pen and Pencil slider gives 0.2–1 mm the first 75% of the track and 1–6 mm the rest. Highlighter and Eraser retain linear scales.
 
 **Distraction-free auto-fade**: When the nib writes within `24pt` of floating chrome or during strokes lasting longer than `1.2s`, pills fade to `0.22` opacity (or hide completely in Focus Mode) and stop intercepting touch input. A single finger tap on empty canvas or tapping any screen edge restores chrome.
 
@@ -179,7 +182,7 @@ Single horizontal row (vertical when snapped to Left or Right):
 | Hover preview (up to 12mm) | 120Hz hairline cursor showing exact stroke diameter and ink hue. Fountain Pen, chisel Highlighter, and tilted Pencil render a live-rotating angled nib ellipse tracking altitude, azimuth, and Pencil Pro barrel roll. Precision Eraser shows a dashed circle; Stroke Eraser subtly highlights the hovered target stroke. |
 | Pencil Pro squeeze | Native haptic click plus a compact floating radial or pill palette anchored next to the nib (5 tools, 3 quick colors, Undo). Dismisses immediately when ink touches glass or on a second squeeze. |
 | Double-tap (Pencil 2 and Pro) | Honors system `UIPencilInteraction.preferredTapAction` (default toggles active tool and Eraser) with an icon swap and subtle haptic. |
-| Barrel roll (Pencil Pro) | Continuously rotates Fountain Pen nib angle and Highlighter chisel orientation with zero latency. |
+| Barrel roll (Pencil Pro) | Rotates the Fountain Pen nib and the Highlighter hover cursor. The drawn marker stays perpendicular to travel to keep its width through turns. |
 | Scribble-to-Erase | Rapid back-and-forth scribble over existing ink highlights intersected strokes in a muted terracotta wash (`#D97757` at 35%). On lift, strokes dissolve over `140ms` ease-out with a soft haptic tap and commit as one atomic Undo step. The scribble stroke never enters history. Toggleable in the overflow menu. |
 | Hold-to-Snap shapes | Holding the nib still for `350ms` at stroke end morphs lines, arrows, circles, ellipses, rectangles, and triangles into clean geometry with a light haptic tick. Keep dragging before lift to scale or rotate. |
 | Touch gestures | 1-finger pan scrolls the page when Pencil is paired. 1-finger double-tap fits the page to the viewport, or zooms in when the page already fits. 2-finger pinch zooms from `50%` to `500%` with a magnetic detent and soft haptic at `100%` fit-width. 2-finger tap triggers Undo. 3-finger tap triggers Redo (shows a subtle whisper toast only when the top pill is hidden). |

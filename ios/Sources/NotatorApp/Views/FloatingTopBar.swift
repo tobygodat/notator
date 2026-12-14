@@ -6,7 +6,7 @@ import SwiftUI
 struct FloatingTopBar: View {
     @Bindable var store: NotatorStore
     let availableWidth: CGFloat
-    var onToggleSidebar: () -> Void
+    let reservesSidebarToggle: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editingNotebookID: String?
@@ -21,13 +21,17 @@ struct FloatingTopBar: View {
     }
 
     var body: some View {
+        let topDock = store.dockEdge == .top
+        let shared = topDock && availableWidth >= DockPlacement.sharedRowWidth
         HStack(spacing: isCompactWidth ? 4 : 12) {
             leftCapsule
+                .frame(maxWidth: shared ? 246 : nil, alignment: .leading)
             Spacer(minLength: 8)
             rightCapsule
+                .frame(maxWidth: shared ? 246 : nil, alignment: .trailing)
         }
         .padding(.horizontal, NotatorTokens.Layout.chromeInset)
-        .padding(.top, NotatorTokens.Layout.chromeInset)
+        .padding(.top, topDock ? (shared ? 13 : 6) : NotatorTokens.Layout.chromeInset)
         .onChange(of: store.activeNotebook?.id) { _, _ in editingNotebookID = nil }
     }
 
@@ -35,17 +39,10 @@ struct FloatingTopBar: View {
 
     private var leftCapsule: some View {
         HStack(spacing: 4) {
-            Button(action: onToggleSidebar) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(NotatorTokens.inkPrimary)
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
-                    .contentShape(Rectangle())
+            if reservesSidebarToggle {
+                Color.clear.frame(width: NotatorTokens.Layout.minTouchTarget)
+                dividerHairline
             }
-            .buttonStyle(NotatorPressButtonStyle())
-            .accessibilityLabel("Toggle Library Sidebar")
-
-            dividerHairline
 
             if isEditingTitle {
                 TextField("Note title", text: $draftTitle)
@@ -53,7 +50,7 @@ struct FloatingTopBar: View {
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .focused($titleFieldFocused)
                     .submitLabel(.done)
-                    .frame(minWidth: isCompactWidth ? 44 : 150, maxWidth: isCompactWidth ? 180 : 320)
+                    .frame(minWidth: isCompactWidth || (store.dockEdge == .top && availableWidth >= DockPlacement.sharedRowWidth) ? 44 : 150, maxWidth: isCompactWidth ? 180 : 320)
                     .padding(.horizontal, 10)
                     .onSubmit { commitInlineRename() }
                     .onChange(of: titleFieldFocused) { _, focused in
@@ -174,6 +171,8 @@ struct FloatingTopBar: View {
                     let current = min(store.activePageIndex + 1, count)
                     Text("\(current) / \(count)")
                         .font(NotatorTokens.Typography.numericReadout)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(isPageOpen ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
                         .padding(.horizontal, 12)
                         .frame(minWidth: 64)

@@ -702,6 +702,35 @@ pub unsafe extern "C" fn notator_page_extend_right_margin(
 /// # Safety
 /// All non-null pointer arguments must be valid for the duration of this FFI call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn notator_notebook_set_appearance(
+    engine: *mut NotatorEngine,
+    notebook_id: *const c_char,
+    surface: *const NotatorPaperSurface,
+    template_kind: *const NotatorPaperTemplate,
+) -> bool {
+    guarded(false, || {
+        let Some(engine) = (unsafe { engine.as_mut() }) else {
+            return false;
+        };
+        let Some(id) = (unsafe { cstr_to_str(notebook_id) }) else {
+            engine.set_error("invalid notebook_id");
+            return false;
+        };
+        let surface = unsafe { surface.as_ref() }.copied();
+        let template = unsafe { template_kind.as_ref() }.copied();
+        match engine.set_notebook_appearance(id, surface, template) {
+            Ok(ok) => ok,
+            Err(e) => {
+                engine.set_error(e);
+                false
+            }
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointer arguments must be valid for the duration of this FFI call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn notator_page_set_appearance(
     engine: *mut NotatorEngine,
     page_id: *const c_char,

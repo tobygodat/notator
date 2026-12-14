@@ -71,6 +71,34 @@ final class PDFRendererRegressionTests: XCTestCase {
 
     // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
 
+    func testGridOnOpaquePDFKeepsTextAndSpansMarginWithoutRerasterizing() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        var page = fixture.page0
+        page.rightMarginPoints = 100
+        let target = makeOffscreenTexture(device: device, width: 712, height: 792)
+        let base = try await loadBaseTexture(page: page, renderer: fixture.renderer)
+        for surface in NotatorTokens.PaperSurface.allCases {
+            page.paperSurface = surface
+            page.template = .grid
+            let state = makeFrameState(page: page, viewSize: CGSize(width: 712, height: 792), bridge: fixture.bridge)
+            fixture.renderer.renderOffscreen(into: target, state: state)
+            for x in [350, 650] {
+                let values = (300...320).map { Int(readPixel(target, x: x, y: $0).r) }
+                XCTAssertGreaterThan(try XCTUnwrap(values.max()) - XCTUnwrap(values.min()), 7, "Grid at x=\(x)")
+            }
+            let mark = readPixel(target, x: 160, y: 125)
+            XCTAssertTrue(surface.isDark ? mark.r > 250 : mark.r < 5)
+            XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: page, priority: 0) === base)
+        }
+        page.paperSurface = .purePaper
+        page.template = .blank
+        fixture.renderer.renderOffscreen(into: target, state: makeFrameState(page: page, bridge: fixture.bridge))
+        XCTAssertGreaterThan(readPixel(target, x: 350, y: 311).r, 250)
+        XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
+    }
+
     func testWarmPDFEditsNeverRerasterizePDFAndPreserveOpticalMultiplyBlend() async throws {
         let device = try requireMetalDevice()
         let fixture = try makeFixture(device: device)
@@ -221,7 +249,7 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
         XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
 
-        // 7. Warm Dark appearance + surface/template change -> 0 PDF rasterizations & white PDF preserved.
+        // 7. A paper edit reuses the warm PDF, including on opaque white source pages.
         var darkAppearancePage = fixture.page0
         darkAppearancePage.paperSurface = .warmCharcoalDark
         darkAppearancePage.template = .grid
@@ -233,9 +261,8 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertEqual(fixture.pdfStore.tileRasterizationCount, 0)
         XCTAssertTrue(fixture.renderer.pdfTextureCache.baseTexture(for: fixture.page0, priority: 0) === base)
         let pdfBgInDark = readPixel(targetTex, x: 450, y: 400)
-        XCTAssertGreaterThan(pdfBgInDark.r, 250)
-        XCTAssertGreaterThan(pdfBgInDark.g, 250)
-        XCTAssertGreaterThan(pdfBgInDark.b, 250)
+        XCTAssertLessThan(pdfBgInDark.r, 45)
+        XCTAssertGreaterThan(readPixel(targetTex, x: 160, y: 125).r, 245)
 
         // 8. Warm Undo all the way to empty + Redo -> 0 PDF rasterizations & composite tiles reclaimed.
         var undoCount = 0
@@ -320,6 +347,13 @@ final class PDFRendererRegressionTests: XCTestCase {
         let liveWhiteHL = readPixel(liveTex, x: 255, y: 125)
         let liveTerracotta = readPixel(liveTex, x: 340, y: 125)
 
+        var charcoal = fixture.page0
+        charcoal.paperSurface = .warmCharcoalDark
+        let darkState = makeFrameState(page: charcoal, bridge: fixture.bridge, toolSettings: hlSettings)
+        fixture.renderer.renderOffscreen(into: liveTex, state: darkState)
+        let liveText = readPixel(liveTex, x: 160, y: 125)
+        XCTAssertGreaterThan(min(liveText.r, liveText.g, liveText.b), 250)
+
         let hlDirty = fixture.bridge.strokeEnd().dirty_rect
         fixture.renderer.tileCache.invalidate(
             pageId: fixture.page0.id,
@@ -343,6 +377,10 @@ final class PDFRendererRegressionTests: XCTestCase {
         XCTAssertLessThanOrEqual(liveWhiteHL.maxChannelDelta(from: committedWhiteHL), 3)
         XCTAssertLessThanOrEqual(liveTerracotta.maxChannelDelta(from: committedTerracotta), 3)
         XCTAssertLessThanOrEqual(liveTerracotta.maxChannelDelta(from: terracottaBaseline), 3)
+
+        fixture.renderer.renderOffscreen(into: committedTex, state: darkState)
+        let highlightedText = readPixel(committedTex, x: 160, y: 125)
+        XCTAssertGreaterThan(min(highlightedText.r, highlightedText.g, highlightedText.b), 250)
 
         // Dark Charcoal procedural paper with Warm Ivory ink + live Yellow highlighter
         let darkPageId = try XCTUnwrap(fixture.bridge.addPage(
@@ -371,7 +409,10 @@ final class PDFRendererRegressionTests: XCTestCase {
         let ivoryBaseline = readPixel(targetTex, x: 220, y: 200)
 
         fixture.bridge.setBrush(hlSettings.toCBrushConfig(for: .warmCharcoalDark))
-        _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (340, 200)], tStart: 4.0, commit: false)
+        _ = drawStroke(bridge: fixture.bridge, points: [(100, 200), (220, 200), (320, 200), (330, 200),
+            (340, 200), (340, 210), (340, 220), (340, 240), (340, 260),
+            (340, 280), (340, 300), (340, 280), (340, 260), (340, 240)],
+            tStart: 4.0, commit: false)
         var liveFrame = makeFrameState(page: darkPage, bridge: fixture.bridge,
                                        isDarkAppearance: true, toolSettings: hlSettings)
         liveFrame.benchmarkFrameId = 0
@@ -394,6 +435,13 @@ final class PDFRendererRegressionTests: XCTestCase {
         let committedDarkPaper = readPixel(committedTex, x: 130, y: 200)
         let committedIvory = readPixel(committedTex, x: 220, y: 200)
 
+        // A corner and a retraced stem must have the same opacity as the straight run.
+        for (x, y) in [(336, 204), (340, 260)] {
+            let live = readPixel(liveTex, x: x, y: y)
+            let committed = readPixel(committedTex, x: x, y: y)
+            XCTAssertLessThanOrEqual(live.maxChannelDelta(from: liveDarkPaper), 5)
+            XCTAssertLessThanOrEqual(committed.maxChannelDelta(from: committedDarkPaper), 5)
+        }
         XCTAssertLessThanOrEqual(liveDarkPaper.maxChannelDelta(from: committedDarkPaper), 3)
         XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: committedIvory), 3)
         XCTAssertLessThanOrEqual(liveIvory.maxChannelDelta(from: ivoryBaseline), 3)
@@ -918,6 +966,7 @@ final class PDFRendererRegressionTests: XCTestCase {
 
         var eraser = ToolSettings()
         eraser.activeTool = .eraser
+        eraser.eraserMode = .stroke
         eraser.activeStrokeWidthMM = 2
         bridge.setBrush(eraser.toCBrushConfig(for: .purePaper))
         let target = makeOffscreenTexture(device: device, width: 612, height: 792)

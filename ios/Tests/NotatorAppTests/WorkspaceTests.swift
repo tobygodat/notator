@@ -24,11 +24,11 @@ final class WorkspaceTests: XCTestCase {
             let size = CGSize(width: width, height: 1024)
             let dock = FloatingPenDock(store: store, containerSize: size)
             let fitted = UIHostingController(rootView: dock).sizeThatFits(in: size)
-            let insets = dock.edgePadding
-            XCTAssertLessThanOrEqual(fitted.width + insets.leading + insets.trailing, width, "Editor width \(width)")
+            XCTAssertEqual(fitted.width, dock.placement.size.width, accuracy: 0.01)
+            XCTAssertLessThanOrEqual(fitted.width, width, "Editor width \(width)")
             XCTAssertGreaterThanOrEqual(fitted.width, (width >= 520 ? 11 : 7) * 44)
             XCTAssertEqual(fitted.height, 58)
-            let topBar = FloatingTopBar(store: store, availableWidth: width, onToggleSidebar: {})
+            let topBar = FloatingTopBar(store: store, availableWidth: width, reservesSidebarToggle: true)
             XCTAssertLessThanOrEqual(UIHostingController(rootView: topBar).sizeThatFits(in: size).width, width)
             if width == 834 { XCTAssertEqual(fitted.width, 570) }
         }
@@ -46,11 +46,41 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertLessThanOrEqual(fitted.height, available)
             XCTAssertGreaterThanOrEqual(max(fitted.width, fitted.height), 7 * 44)
             XCTAssertEqual(dock.edge, height >= 600 ? .right : .bottom)
-            XCTAssertEqual(dock.edgePadding.bottom, strip + NotatorTokens.Layout.chromeInset)
-            XCTAssertLessThanOrEqual(fitted.height + dock.edgePadding.top + dock.edgePadding.bottom, height)
+            XCTAssertEqual(dock.placement.bottom, strip + NotatorTokens.Layout.chromeInset)
+            XCTAssertLessThanOrEqual(fitted.height + dock.placement.top + dock.placement.bottom, height)
             XCTAssertEqual(fitted.width == 58, height >= 600)
             XCTAssertEqual(store.dockEdge, .right, "A transient resize must preserve the preferred edge")
             XCTAssertEqual(store.toolSettings.selectedHighlighterIndex, 4)
+        }
+    }
+
+    func testDockPreviewsAndDropsUseTheSameSafeArea() {
+        let size = CGSize(width: 1024, height: 768)
+        let dock = DockPlacement(container: size, strip: 180, preferred: .floating,
+                                 fraction: CGPoint(x: 0.35, y: 0.64), shortcuts: 2)
+        XCTAssertEqual(dock.destination(at: CGPoint(x: 512, y: 10)), .top)
+        XCTAssertEqual(dock.destination(at: CGPoint(x: 4, y: 300)), .left)
+        XCTAssertEqual(dock.destination(at: CGPoint(x: 1022, y: 300)), .right)
+        XCTAssertEqual(dock.destination(at: CGPoint(x: 512, y: 570)), .bottom)
+        XCTAssertEqual(dock.destination(at: dock.center), .floating)
+        XCTAssertEqual(dock.fraction(for: dock.center).x, 0.35, accuracy: 0.001)
+        XCTAssertEqual(dock.fraction(for: dock.center).y, 0.64, accuracy: 0.001)
+        let grab = CGPoint(x: dock.frame.minX + 40, y: dock.center.y)
+        let finger = CGPoint(x: grab.x + 30, y: grab.y - 35)
+        let drag = dock.drag(from: grab, to: finger)
+        XCTAssertEqual(drag.landing.edge, .floating)
+        XCTAssertEqual(drag.center.x, dock.center.x + 30, accuracy: 0.001)
+        XCTAssertEqual(drag.center.y, dock.center.y - 35, accuracy: 0.001)
+        let side = dock.drag(from: grab, to: CGPoint(x: 12, y: 240))
+        XCTAssertEqual(side.landing.edge, .left)
+        XCTAssertGreaterThanOrEqual(side.center.x, side.landing.size.width / 2)
+        XCTAssertLessThanOrEqual(side.center.y + side.landing.size.height / 2, size.height - 180)
+        for edge in DockEdge.allCases {
+            let small = DockPlacement(container: CGSize(width: 390, height: 480), strip: 176,
+                                      preferred: edge, fraction: CGPoint(x: 1, y: 1), shortcuts: 30)
+            XCTAssertTrue(small.edge.isHorizontal)
+            XCTAssertLessThanOrEqual(small.center.x + small.size.width / 2, 390)
+            XCTAssertLessThanOrEqual(small.center.y + small.size.height / 2, 480 - 176)
         }
     }
 
@@ -68,10 +98,14 @@ final class WorkspaceTests: XCTestCase {
         let bridge = NotatorBridge(databaseURL: database)
         defer { bridge.close() }
         let store = NotatorStore(bridge: bridge, defaults: defaults)
-        store.dockEdge = .left
+        store.dockEdge = .floating
+        store.floatingDock = CGPoint(x: 0.27, y: 0.62)
         store.toolSettings.cleanInk = false
         store.toolSettings.penCustomInkRGBA8 = 0xAA5511FF
         store.saveCurrentAsPenPreset(at: 0)
+        store.toolSettings.addPen(named: "Lecture")
+        let lecture = store.toolSettings.penPresets.count - 1
+        store.toolSettings.penPresets[lecture].onToolbar = true
         store.selectTool(.pencil)
         store.addPageToActiveNotebook()
 
@@ -84,7 +118,8 @@ final class WorkspaceTests: XCTestCase {
         let reopenedBridge = NotatorBridge(databaseURL: database)
         defer { reopenedBridge.close() }
         let reopened = NotatorStore(bridge: reopenedBridge, defaults: defaults)
-        XCTAssertEqual(reopened.dockEdge, .left)
+        XCTAssertEqual(reopened.dockEdge, .floating)
+        XCTAssertEqual(reopened.floatingDock, store.floatingDock)
         XCTAssertEqual(reopened.toolSettings, store.toolSettings)
         let restored = try XCTUnwrap(reopened.activePage)
         XCTAssertEqual(restored.id, page.id)

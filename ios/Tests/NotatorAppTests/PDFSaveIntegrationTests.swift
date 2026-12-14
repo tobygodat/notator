@@ -5,6 +5,27 @@ import XCTest
 
 final class PDFSaveIntegrationTests: XCTestCase {
     @MainActor
+    func testExistingNotePreservesMixedTemplatesWhenRecoloringAllPages() throws {
+        let id = UUID().uuidString
+        let database = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let bridge = NotatorBridge(databaseURL: database)
+        defer {
+            bridge.close()
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: database)
+        }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        let notebook = try XCTUnwrap(store.activeNotebook)
+        store.addPageToActiveNotebook(template: .grid)
+        store.updateActivePageAppearance(template: .blank)
+        store.updateActivePageAppearance(surface: .sepia, allPages: true)
+        let reopened = try XCTUnwrap(bridge.getNotebookDetail(id: notebook.id))
+        XCTAssertEqual(reopened.pages.map(\.paperSurface), [.sepia, .sepia])
+        XCTAssertEqual(reopened.pages.map(\.template), [.dotted, .blank])
+    }
+
+    @MainActor
     func testExportImmediatelyAfterEditingImportedPages() throws {
         let id = UUID().uuidString
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
@@ -57,12 +78,29 @@ final class PDFSaveIntegrationTests: XCTestCase {
             store.scheduleDebouncedPageSave()
         }
 
+        // A scroll can expose the previous page before the ink engine switches.
+        store.updateVisiblePageIndexDuringScroll(index: 0)
+        store.updateActivePageAppearance(template: .dotted)
+        XCTAssertTrue(store.commitActivePageOpenIfNeeded())
+        XCTAssertTrue(store.bridge.canUndo(), "Paper changes must retain page one’s undo history")
+        store.selectPage(at: 1)
+        store.updateActivePageAppearance(surface: .warmCharcoalDark)
+        store.updateActivePageAppearance(template: .grid, allPages: true)
+        XCTAssertEqual(store.activeNotebook?.pages.map(\.paperSurface), [.purePaper, .warmCharcoalDark])
+        XCTAssertEqual(store.activeNotebook?.pages.map(\.template), [.grid, .grid])
+        XCTAssertTrue(store.bridge.canUndo())
+
         let exported = try XCTUnwrap(store.exportNotebookPDF())
         defer { try? FileManager.default.removeItem(at: exported) }
         let pdf = try XCTUnwrap(CGPDFDocument(exported as CFURL))
         XCTAssertEqual(pdf.numberOfPages, 2)
         let reader = NotatorBridge(databaseURL: database)
         defer { reader.close() }
+        let reopened = try XCTUnwrap(reader.getNotebookDetail(id: notebook.id))
+        XCTAssertEqual(reopened.pages.map(\.paperSurface), [.purePaper, .warmCharcoalDark])
+        XCTAssertEqual(reopened.pages.map(\.template), [.grid, .grid])
+        XCTAssertEqual(reopened.pages.map(\.pdfAssetId), [asset, asset])
+        XCTAssertEqual(reopened.pages.map(\.pdfPageIndex), [0, 1])
         for (index, sourcePage) in notebook.pages.enumerated() {
             XCTAssertTrue(reader.openPage(id: sourcePage.id))
             XCTAssertEqual(reader.pageStrokeCount(), 1)
@@ -73,12 +111,17 @@ final class PDFSaveIntegrationTests: XCTestCase {
             ))
             bitmap.drawPDFPage(page)
             let pixels = try XCTUnwrap(bitmap.data).assumingMemoryBound(to: UInt8.self)
-            XCTAssertLessThan(pixels[120 * 240 + 20], 60, "Original PDF mark")
-            XCTAssertLessThan(pixels[120 * 240 + 120], 160, "Exported ink")
-            if index == 1 {
-                XCTAssertGreaterThan(pixels[120 * 240 + 120], 52, "Overlapping vector segments must retain graphite opacity")
+            let dark = index == 1
+            let mark = pixels[120 * 240 + 20]
+            let ink = pixels[120 * 240 + 120]
+            let paper = (75...95).map { Int(pixels[$0 * 240 + 120]) }
+            XCTAssertTrue(dark ? mark > 230 : mark < 60, "Original PDF mark: \(mark)")
+            XCTAssertTrue(dark ? ink > 160 : ink < 160, "Exported ink: \(ink)")
+            XCTAssertTrue(dark ? paper[0] < 60 : paper[0] > 230, "Paper: \(paper)")
+            XCTAssertGreaterThan(try XCTUnwrap(paper.max()) - XCTUnwrap(paper.min()), 3, "Grid: \(paper)")
+            if dark {
+                XCTAssertLessThan(ink, 220, "Overlapping segments must retain graphite opacity on charcoal")
             }
-            XCTAssertGreaterThan(pixels[80 * 240 + 120], 235, "Untouched paper")
         }
     }
 }

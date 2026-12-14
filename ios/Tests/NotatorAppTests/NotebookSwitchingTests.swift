@@ -29,6 +29,29 @@ final class NotebookSwitchingTests: XCTestCase {
     }
 
     @MainActor
+    func testNewNoteStylesFollowSuccessfulCreationsAndSurviveRelaunch() async throws {
+        try await withWorkspace { store, defaults in
+            XCTAssertEqual(store.newNoteStyles.presets.map(\.template), [.dotted, .ruledStandard, .blank])
+            let grid = NewNotePreset(surface: .sepia, template: .grid)
+            let wide = NewNotePreset(surface: .sepia, template: .grid, sizePreset: .a4, orientation: .landscape)
+            let pure = NewNotePreset(surface: .purePaper, template: .grid)
+            let cornell = NewNotePreset(template: .cornell)
+            for preset in [grid, wide, pure, wide, cornell] {
+                _ = try XCTUnwrap(store.createNotebook(preset: preset))
+                let page = try XCTUnwrap(store.activePage)
+                XCTAssertEqual(page.paperSurface, preset.surface)
+                XCTAssertEqual(page.template, preset.template)
+                XCTAssertEqual(page.widthPoints, preset.widthPoints, accuracy: 0.01)
+                XCTAssertEqual(page.heightPoints, preset.heightPoints, accuracy: 0.01)
+            }
+            XCTAssertEqual(store.newNoteStyles.presets, [cornell, wide, pure])
+            _ = try XCTUnwrap(store.createNotebook(title: "Outside the selector"))
+            let reopened = NotatorStore(bridge: store.bridge, defaults: defaults)
+            XCTAssertEqual(reopened.newNoteStyles.presets, [cornell, wide, pure])
+        }
+    }
+
+    @MainActor
     func testRecentNotesFollowOpenOrderOutsideLibraryFilterAndSurviveRelaunch() async throws {
         try await withWorkspace { store, defaults in
             let first = try XCTUnwrap(store.activeNotebook?.id)
@@ -75,7 +98,7 @@ final class NotebookSwitchingTests: XCTestCase {
         try await withWorkspace { store, _ in
             _ = try XCTUnwrap(store.createNotebook(title: "Introduction to matrix methods and linear transformations"))
             for width: CGFloat in [320, 390, 520, 834] {
-                let bar = FloatingTopBar(store: store, availableWidth: width, onToggleSidebar: {})
+                let bar = FloatingTopBar(store: store, availableWidth: width, reservesSidebarToggle: true)
                 let size = UIHostingController(rootView: bar).sizeThatFits(in: CGSize(width: width, height: 200))
                 XCTAssertLessThanOrEqual(size.width, width, "Title bar at \(width)")
                 XCTAssertEqual(size.height, NotatorTokens.Layout.topPillHeight + NotatorTokens.Layout.chromeInset)

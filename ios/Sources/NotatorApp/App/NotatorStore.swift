@@ -148,6 +148,11 @@ public final class NotatorStore {
     }
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
     private(set) var previousTool: ToolKind = .eraser
+    @ObservationIgnored var penDockFrame: CGRect = .null
+    private static let floatingKey = "notator.floatingDock"
+    var floatingDock = CGPoint(x: 0.5, y: 0.5) {
+        didSet { defaults.set([Double(floatingDock.x), Double(floatingDock.y)], forKey: Self.floatingKey) }
+    }
     public var dockEdge: DockEdge = .bottom {
         didSet { defaults.set(dockEdge.rawValue, forKey: Self.dockKey) }
     }
@@ -160,9 +165,7 @@ public final class NotatorStore {
     public var canvasRevision: Int = 0
     public var thumbnailRevision: Int = 0
 
-    // Default quick-create preset + root-anchored New Note setup popover state
-    public var defaultNewNotePreset: NewNotePreset = NewNotePreset()
-    public var isNewNoteSetupPresented: Bool = false
+    private(set) var newNoteStyles = NewNoteStyles()
 
     // Lasso selection UI
     public var lassoSelectedCount: UInt32 = 0
@@ -258,10 +261,15 @@ public final class NotatorStore {
         self.defaults = defaults
         self.bridge = bridge
         self.renderer = MetalInkRenderer()
+        newNoteStyles = NewNoteStyles(defaults: defaults)
         if let data = defaults.data(forKey: Self.toolsKey),
            let settings = try? PropertyListDecoder().decode(ToolSettings.self, from: data) {
             toolSettings = settings
             previousTool = settings.activeTool == .eraser ? settings.previousDrawingTool : .eraser
+        }
+        if let point = defaults.array(forKey: Self.floatingKey) as? [Double], point.count == 2,
+           point.allSatisfy({ (0...1).contains($0) }) {
+            floatingDock = CGPoint(x: point[0], y: point[1])
         }
         if let value = defaults.string(forKey: Self.dockKey), let edge = DockEdge(rawValue: value) {
             dockEdge = edge
@@ -544,14 +552,16 @@ public final class NotatorStore {
         title: String = "Untitled Note",
         folderId: String? = nil
     ) -> String? {
-        createNotebook(
+        guard let id = createNotebook(
             title: title,
             folderId: folderId,
             surface: preset.surface,
             template: preset.template,
             widthPt: preset.widthPoints,
             heightPt: preset.heightPoints
-        )
+        ) else { return nil }
+        newNoteStyles.record(preset, defaults: defaults)
+        return id
     }
 
     public func openNotebook(id: String) {
@@ -795,7 +805,7 @@ public final class NotatorStore {
         let lastPage = nb.pages.last
         let resolvedSurface: NotatorTokens.PaperSurface
         let resolvedTemplate: NotatorTokens.PaperTemplate
-        if let lastPage, !lastPage.hasPDFBackground {
+        if let lastPage, !lastPage.isOriginalPDF {
             resolvedSurface = lastPage.paperSurface
             resolvedTemplate = lastPage.template
         } else {
@@ -840,18 +850,9 @@ public final class NotatorStore {
     ) {
         guard let nb = activeNotebook else { return }
         let fallbackPage = activePage ?? nb.pages.last
-        let defaultSurface: NotatorTokens.PaperSurface = if let fallbackPage, !fallbackPage.hasPDFBackground {
-            fallbackPage.paperSurface
-        } else {
-            .warmAlabaster
-        }
-        let defaultTemplate: NotatorTokens.PaperTemplate = if let fallbackPage, !fallbackPage.hasPDFBackground {
-            fallbackPage.template
-        } else {
-            .dotted
-        }
-        let resolvedSurface = surface ?? defaultSurface
-        let resolvedTemplate = template ?? defaultTemplate
+        let paper = fallbackPage?.isOriginalPDF == true ? nil : fallbackPage
+        let resolvedSurface = surface ?? paper?.paperSurface ?? .warmAlabaster
+        let resolvedTemplate = template ?? paper?.template ?? .dotted
         let resolvedWidth = widthPt ?? fallbackPage?.widthPoints ?? 612
         let resolvedHeight = heightPt ?? fallbackPage?.heightPoints ?? 792
         guard bridge.addPage(
@@ -878,21 +879,30 @@ public final class NotatorStore {
 
     public func updateActivePageAppearance(
         surface: NotatorTokens.PaperSurface? = nil,
-        template: NotatorTokens.PaperTemplate? = nil
+        template: NotatorTokens.PaperTemplate? = nil,
+        allPages: Bool = false
     ) {
-        guard var nb = activeNotebook, nb.pages.indices.contains(activePageIndex) else { return }
-        let current = nb.pages[activePageIndex]
-        let newSurface = surface ?? current.paperSurface
-        let newTemplate = template ?? current.template
-        guard bridge.setPageAppearance(id: current.id, surface: newSurface, template: newTemplate) else { return }
+        guard var nb = activeNotebook, let current = activePage,
+              commitActivePageOpenIfNeeded(for: current.id) else { return }
+        let saved = allPages
+            ? bridge.setNotebookAppearance(id: nb.id, surface: surface, template: template)
+            : bridge.setPageAppearance(
+                id: current.id, surface: surface ?? current.paperSurface, template: template ?? current.template
+            )
+        guard saved else {
+            showWhisper("Couldn’t save paper changes. Try again.")
+            return
+        }
 
-        nb.pages[activePageIndex].paperSurface = newSurface
-        nb.pages[activePageIndex].template = newTemplate
+        for index in nb.pages.indices where allPages || index == activePageIndex {
+            if let surface { nb.pages[index].paperSurface = surface }
+            if let template { nb.pages[index].template = template }
+        }
         activeNotebook = nb
         syncBrush()
-        canvasView?.invalidateAllTiles(pageId: current.id)
+        if let page = activePage { canvasView?.updateDocument(pages: nb.pages, activePage: page) }
         writingStripView?.requestRedraw()
-        markThumbnailsDirty(pageId: current.id)
+        markThumbnailsDirty(pageId: allPages ? nil : current.id)
         reloadLibrary()
     }
 
@@ -1337,7 +1347,7 @@ public final class NotatorStore {
     }
 
     public func applyPenPreset(at index: Int) {
-        guard toolSettings.penPresets.indices.contains(index) else { return }
+        guard !isUsingTemporaryEraser, toolSettings.penPresets.indices.contains(index) else { return }
         if toolSettings.activeTool == .lasso {
             bridge.lassoClear()
             lassoSelectedCount = 0
@@ -1355,11 +1365,7 @@ public final class NotatorStore {
     }
 
     public func syncBrush() {
-        let surface: NotatorTokens.PaperSurface = if let page = activePage {
-            page.hasPDFBackground ? .purePaper : page.paperSurface
-        } else {
-            .warmAlabaster
-        }
+        let surface = activePage?.paperSurface ?? .warmAlabaster
         bridge.setBrush(toolSettings.toCBrushConfig(for: surface))
     }
 

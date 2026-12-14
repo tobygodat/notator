@@ -23,6 +23,16 @@ extension NotatorInkVertex {
     }
 }
 
+extension EraserMode {
+    var coreTool: NotatorToolKind {
+        switch self {
+        case .stroke: NOTATOR_TOOL_ERASER_STROKE
+        case .standard, .precision: NOTATOR_TOOL_ERASER_PRECISION
+        case .layer: NOTATOR_TOOL_ERASER_LAYER
+        }
+    }
+}
+
 /// Owns the C `NotatorEngine*` pointer lifetime cleanly without needing isolated `deinit`.
 private final class EngineHandle {
     let raw: OpaquePointer
@@ -339,6 +349,25 @@ public final class NotatorBridge {
     func extendRightMargin(pageId: String, to points: Float) -> Bool {
         guard let engine else { return false }
         return pageId.withCString { notator_page_extend_right_margin(engine, $0, points) }
+    }
+
+    func setNotebookAppearance(
+        id: String,
+        surface: NotatorTokens.PaperSurface?,
+        template: NotatorTokens.PaperTemplate?
+    ) -> Bool {
+        guard let engine else { return false }
+        var color = NotatorPaperSurface(rawValue: UInt32(surface?.rawValue ?? 0))
+        var pattern = NotatorPaperTemplate(rawValue: UInt32(template?.rawValue ?? 0))
+        return id.withCString { notebook in
+            withUnsafePointer(to: &color) { colorPtr in
+                withUnsafePointer(to: &pattern) { patternPtr in
+                    notator_notebook_set_appearance(
+                        engine, notebook, surface == nil ? nil : colorPtr, template == nil ? nil : patternPtr
+                    )
+                }
+            }
+        }
     }
 
     @discardableResult

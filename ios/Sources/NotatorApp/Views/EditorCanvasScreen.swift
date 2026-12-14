@@ -47,7 +47,7 @@ private struct IsolatedInkCanvasHost: View {
 /// and native PDF share sheet.
 struct EditorCanvasScreen: View {
     @Bindable var store: NotatorStore
-    var onToggleSidebar: () -> Void
+    let reservesSidebarToggle: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shareSheetURL: IdentifiableURL? = nil
@@ -177,7 +177,7 @@ struct EditorCanvasScreen: View {
                     FloatingTopBar(
                         store: store,
                         availableWidth: geo.size.width,
-                        onToggleSidebar: onToggleSidebar
+                        reservesSidebarToggle: reservesSidebarToggle
                     )
                     Spacer()
                 }
@@ -188,16 +188,16 @@ struct EditorCanvasScreen: View {
                 .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
 
                 // 4. Single Persistent Draggable Edge-Snapping Floating Pen Dock (58pt)
-                ZStack(alignment: dock.edge.alignment) {
-                    Color.clear.allowsHitTesting(false)
-                    dock.padding(dock.edgePadding)
-                }
-                .opacity(chromeOpacity)
-                .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
-                .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
-                .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
-                .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
-                .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
+                MovablePenDock(store: store, dock: dock)
+                    .onChange(of: dock.placement.frame, initial: true) { _, frame in
+                        store.penDockFrame = frame
+                    }
+                    .opacity(chromeOpacity)
+                    .allowsHitTesting(!store.focusMode && !store.isChromeAutoFaded)
+                    .accessibilityHidden(store.focusMode || store.isChromeAutoFaded)
+                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.isChromeAutoFaded)
+                    .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.focusMode)
+                    .animation(NotatorTokens.Motion.standard(reduceMotion: reduceMotion), value: store.isWritingStripVisible)
 
                 // 4b. Optional Magnified Handwriting Strip (anchored bottom; keeps full page visible above)
                 if store.isWritingStripVisible, store.activePage != nil {
@@ -409,7 +409,7 @@ struct EditorCanvasScreen: View {
                 AnchoredPopoverOverlay(
                     store: store,
                     anchors: anchors,
-                    dockEdge: dock.edge,
+                    dockEdge: dock.placement.popoverEdge,
                     containerSize: geo.size,
                     onExportPDF: { triggerPDFExport() },
                     onImportPDFPages: { isPDFAppendImporterPresented = true }
@@ -862,7 +862,7 @@ private struct AnchoredPopoverOverlay: View {
         let dockHalfExtra = (NotatorTokens.Layout.penDockHeight - NotatorTokens.Layout.minTouchTarget) * 0.5
 
         switch dockEdge {
-        case .bottom:
+        case .bottom, .floating:
             let desiredLeadingX = triggerRect.midX - w * 0.5
             let leadingX = min(max(desiredLeadingX, margin), maxLeadingX)
             let dockTopY = triggerRect.minY - dockHalfExtra
@@ -946,7 +946,7 @@ private struct AnchoredPopoverOverlay: View {
             )
         }
         switch dockEdge {
-        case .bottom:
+        case .bottom, .floating:
             return CGRect(
                 x: size.width * 0.5 - target * 0.5,
                 y: size.height - inset - NotatorTokens.Layout.penDockHeight + dockHalfExtra,
@@ -956,7 +956,7 @@ private struct AnchoredPopoverOverlay: View {
         case .top:
             return CGRect(
                 x: size.width * 0.5 - target * 0.5,
-                y: NotatorTokens.Layout.topPillHeight + inset * 2 + dockHalfExtra,
+                y: DockPlacement.topInset(width: size.width) + dockHalfExtra,
                 width: target,
                 height: target
             )

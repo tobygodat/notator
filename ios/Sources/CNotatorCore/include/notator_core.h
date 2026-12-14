@@ -40,7 +40,8 @@ typedef enum NotatorToolKind {
     NOTATOR_TOOL_ERASER_STROKE    = 5,
     NOTATOR_TOOL_ERASER_PRECISION = 6,
     NOTATOR_TOOL_LASSO            = 7,
-    NOTATOR_TOOL_BRUSH_PEN        = 8
+    NOTATOR_TOOL_BRUSH_PEN        = 8,
+    NOTATOR_TOOL_ERASER_LAYER     = 9
 } NotatorToolKind;
 
 typedef enum NotatorPaperSurface {
@@ -263,6 +264,13 @@ bool  notator_page_set_pdf_background(
 );
 bool  notator_page_delete(NotatorEngine *engine, const char *page_id);
 bool  notator_page_extend_right_margin(NotatorEngine *engine, const char *page_id, float margin_pt);
+/* NULL preserves that setting on each page. */
+bool  notator_notebook_set_appearance(
+    NotatorEngine              *engine,
+    const char                 *notebook_id,
+    const NotatorPaperSurface  *surface,
+    const NotatorPaperTemplate *template_kind
+);
 bool  notator_page_set_appearance(
     NotatorEngine       *engine,
     const char          *page_id,

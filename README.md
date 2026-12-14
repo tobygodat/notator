@@ -58,6 +58,12 @@ On Linux, Metal shaders compile at first launch via `MTLDevice.makeLibrary(sourc
 - **iPad Simulator**: Build and launch from macOS (or a linked Mac over Tailscale) because Linux does not ship an iPadOS simulator.
 - **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install, or upload to TestFlight via `xtool` without UDID registration.
 
+## Change paper in a note or PDF
+
+Tap the page counter to open **Pages & Paper**. Choose **This Page** or **All Pages**, then tap a paper color or template. Each choice saves immediately. Selecting **Grid** keeps each page’s current color. Selecting **Pure** and **Blank** restores the original PDF appearance.
+
+**Charcoal** inverts PDF content, including images. The original file stays unchanged. PDF exports include the selected paper and your handwriting.
+
 ## Measure canvas performance
 
 From an open note, choose **More Options → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.
@@ -68,10 +74,19 @@ Use the physical Pencil latency recorder with a real Pencil for contact-to-prese
 
 ## TestFlight
 
-On macOS, install XcodeGen (`brew install xcodegen`) and add the Apple Distribution identity and the App Store provisioning profile for `com.tobygodat.notator` to Xcode. Run the release script with the next available build number:
+Ship one build to **all existing internal and external groups**. On macOS, install XcodeGen and Node.js 22 or newer. Add the Apple Distribution identity and provisioning profile for `com.tobygodat.notator` to Xcode. Set `DEVELOPMENT_TEAM` or `PROVISIONING_PROFILE_SPECIFIER` to override the signing defaults.
+
+The distribution command reads the App Store Connect team key from macOS Keychain. Set `ASC_KEYCHAIN_SERVICE` or run `git config --local notator.ascKeychainService SERVICE_NAME` once. The service uses generic password accounts `key-id`, `issuer-id` and `p8` (base64-encoded private key file). Keep the credentials in Keychain.
+
+1. Package the approved source with the next available build number. Upload the printed IPA using Transporter or `xcrun altool` and wait for processing.
+2. Run `ship` with the exact version, build number and testing notes. It adds missing group assignments, preserves older builds and submits a new build for TestFlight review. Rerunning it skips existing assignments and submissions.
+3. Confirm with the read-only `verify` command. Pending review, a missing group assignment or a current tester outside every group returns a nonzero exit code. Recheck after approval. Report tester availability separately from installation.
 
 ```bash
-./scripts/build-testflight.sh 2
+./scripts/build-testflight.sh 23
+# After uploading the signed IPA and waiting for processing
+node scripts/testflight.mjs ship 0.1.0 23 "Try writing on a PDF and pinching to zoom."
+node scripts/testflight.mjs verify 0.1.0 23
 ```
 
-The script prints the path to the signed IPA under `ios/build/testflight/`. Set `DEVELOPMENT_TEAM` or `PROVISIONING_PROFILE_SPECIFIER` to use different signing settings. Upload the IPA to the Notator by Toby app record using Transporter or `xcrun altool`, then add the processed build to the Toby internal testing group in App Store Connect.
+Run `node --test scripts/testflight.test.mjs` for offline distribution checks.

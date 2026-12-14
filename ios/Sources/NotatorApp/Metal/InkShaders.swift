@@ -27,7 +27,20 @@ struct PaperUniforms {
     var spacing: Float
     var templateKind: UInt32
     var pixelsPerPoint: Float
-    var _pad: Float = 0
+    var paperIsDark: UInt32
+
+    init(page: PageSummary, rect: CGRect, pixelsPerPoint: Float) {
+        fillColor = page.paperSurface.fillRGBA
+        ruleColor = page.paperSurface.ruleRGBA
+        marginColor = page.paperSurface.marginRGBA
+        tileOriginPage = SIMD2(Float(rect.minX), Float(rect.minY))
+        tileSizePage = SIMD2(Float(rect.width), Float(rect.height))
+        pageSize = SIMD2(page.canvasWidthPoints, page.heightPoints)
+        spacing = page.template.spacingPoints
+        templateKind = UInt32(page.template.rawValue)
+        self.pixelsPerPoint = pixelsPerPoint
+        paperIsDark = page.paperSurface.isDark ? 1 : 0
+    }
 }
 
 /// Uniforms for tile compositing blit.
@@ -112,14 +125,14 @@ final class InkShaderLibrary {
 
     let device: MTLDevice
     let paperPipeline: MTLRenderPipelineState
+    let pdfPaperPipeline: MTLRenderPipelineState
     let paperShadowPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
-    let highlighterPipeline: MTLRenderPipelineState
-    let highlighterMultiplyPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let opaqueTileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
+    let screenHighlighterPipeline: MTLRenderPipelineState
     let pdfHighlighterBlitPipeline: MTLRenderPipelineState
     let lassoLinePipeline: MTLRenderPipelineState
     let lassoHandlePipeline: MTLRenderPipelineState
@@ -159,6 +172,14 @@ final class InkShaderLibrary {
         paperDesc.binaryArchives = archives
         self.paperPipeline = try device.makeRenderPipelineState(descriptor: paperDesc)
 
+        let pdfPaperDesc = MTLRenderPipelineDescriptor()
+        pdfPaperDesc.label = "Notator.PDFPaper"
+        pdfPaperDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        pdfPaperDesc.fragmentFunction = library.makeFunction(name: "pdf_paper_frag")
+        pdfPaperDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pdfPaperDesc.binaryArchives = archives
+        self.pdfPaperPipeline = try device.makeRenderPipelineState(descriptor: pdfPaperDesc)
+
         // 1b. Tactile Paper Sheet Drop Shadow & 1px Hairline Border pipeline
         let shadowDesc = MTLRenderPipelineDescriptor()
         shadowDesc.label = "Notator.PaperShadow"
@@ -192,42 +213,7 @@ final class InkShaderLibrary {
         inkDesc.binaryArchives = archives
         self.inkPipeline = try device.makeRenderPipelineState(descriptor: inkDesc)
 
-        // 3a. Live active highlighter preview pipeline for Dark paper (translucent wash)
-        let hlDesc = MTLRenderPipelineDescriptor()
-        hlDesc.label = "Notator.Highlighter"
-        hlDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
-        hlDesc.fragmentFunction = library.makeFunction(name: "highlighter_frag")
-        hlDesc.vertexDescriptor = inkVertexDescriptor
-        hlDesc.colorAttachments[0].pixelFormat = pixelFormat
-        hlDesc.colorAttachments[0].isBlendingEnabled = true
-        hlDesc.colorAttachments[0].rgbBlendOperation = .add
-        hlDesc.colorAttachments[0].alphaBlendOperation = .add
-        hlDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        hlDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        hlDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        hlDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        hlDesc.binaryArchives = archives
-        self.highlighterPipeline = try device.makeRenderPipelineState(descriptor: hlDesc)
-
-        // 3a-light. Live active highlighter preview pipeline for Light paper & PDFs (hardware Multiply:
-        //           keeps black ink & PDF text 100% crisp while drawing, zero visual jump on lift!)
-        let hlMulDesc = MTLRenderPipelineDescriptor()
-        hlMulDesc.label = "Notator.HighlighterMultiply"
-        hlMulDesc.vertexFunction = library.makeFunction(name: "ink_stroke_vert")
-        hlMulDesc.fragmentFunction = library.makeFunction(name: "highlighter_multiply_frag")
-        hlMulDesc.vertexDescriptor = inkVertexDescriptor
-        hlMulDesc.colorAttachments[0].pixelFormat = pixelFormat
-        hlMulDesc.colorAttachments[0].isBlendingEnabled = true
-        hlMulDesc.colorAttachments[0].rgbBlendOperation = .add
-        hlMulDesc.colorAttachments[0].alphaBlendOperation = .add
-        hlMulDesc.colorAttachments[0].sourceRGBBlendFactor = .destinationColor
-        hlMulDesc.colorAttachments[0].destinationRGBBlendFactor = .zero
-        hlMulDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
-        hlMulDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
-        hlMulDesc.binaryArchives = archives
-        self.highlighterMultiplyPipeline = try device.makeRenderPipelineState(descriptor: hlMulDesc)
-
-        // 3b. Tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
+        // 3. Live and tile highlighter accumulation pipeline (premultiplied max-blend into cleared scratch
         //     texture so overlapping highlighter passes never self-darken before compositing on paper)
         let hlAccumDesc = MTLRenderPipelineDescriptor()
         hlAccumDesc.label = "Notator.HighlighterAccum"
@@ -282,6 +268,20 @@ final class InkShaderLibrary {
         premulBlitDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         premulBlitDesc.binaryArchives = archives
         self.premulBlitPipeline = try device.makeRenderPipelineState(descriptor: premulBlitDesc)
+
+        // Screen premultiplied highlights so white text on charcoal stays white.
+        let screenDesc = MTLRenderPipelineDescriptor()
+        screenDesc.label = "Notator.ScreenHighlighter"
+        screenDesc.vertexFunction = library.makeFunction(name: "tile_blit_vert")
+        screenDesc.fragmentFunction = library.makeFunction(name: "tile_blit_frag")
+        screenDesc.colorAttachments[0].pixelFormat = pixelFormat
+        screenDesc.colorAttachments[0].isBlendingEnabled = true
+        screenDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        screenDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceColor
+        screenDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+        screenDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        screenDesc.binaryArchives = archives
+        self.screenHighlighterPipeline = try device.makeRenderPipelineState(descriptor: screenDesc)
 
         // 4c. PDF Highlighter Multiply Blit pipeline (keeps black PDF text crisp underneath highlights)
         let pdfHlBlitDesc = MTLRenderPipelineDescriptor()
@@ -359,8 +359,8 @@ final class InkShaderLibrary {
         // Persist pipeline binaries to Library/Caches/notator_shaders_v6.metallib on physical devices.
         if let archive {
             for desc in [
-                paperDesc, shadowDesc, inkDesc, hlDesc, hlMulDesc, hlAccumDesc,
-                blitDesc, premulBlitDesc, pdfHlBlitDesc,
+                paperDesc, pdfPaperDesc, shadowDesc, inkDesc, hlAccumDesc,
+                blitDesc, premulBlitDesc, screenDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
@@ -473,7 +473,7 @@ final class InkShaderLibrary {
         float spacing;
         uint templateKind;
         float pixelsPerPoint;
-        float _pad;
+        uint paperIsDark;
     };
 
     struct TileBlitUniforms {
@@ -667,14 +667,7 @@ final class InkShaderLibrary {
         return out;
     }
 
-    fragment float4 paper_template_frag(QuadOut in [[stage_in]],
-                                        constant PaperUniforms& u [[buffer(0)]]) {
-        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
-        float4 color = u.fillColor;
-
-        // Subtle organic paper warmth
-        float microTooth = (paperTooth(pagePos * 0.5) - 0.5) * 0.012;
-        color.rgb = clamp(color.rgb + microTooth, 0.0, 1.0);
+    inline float4 paper_pattern(float2 pagePos, float4 color, constant PaperUniforms& u) {
 
         // 0=Blank, 1=Dotted(5mm), 2=RuledNarrow(6.5mm), 3=RuledStandard(8mm), 4=Grid(5mm), 5=Cornell
         if (u.templateKind == 0u || u.spacing <= 0.1) {
@@ -741,6 +734,27 @@ final class InkShaderLibrary {
         }
 
         return color;
+    }
+
+    fragment float4 paper_template_frag(QuadOut in [[stage_in]],
+                                        constant PaperUniforms& u [[buffer(0)]]) {
+        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
+        float4 color = u.fillColor;
+        float microTooth = (paperTooth(pagePos * 0.5) - 0.5) * 0.012;
+        color.rgb = clamp(color.rgb + microTooth, 0.0, 1.0);
+        return paper_pattern(pagePos, color, u);
+    }
+
+    fragment float4 pdf_paper_frag(QuadOut in [[stage_in]],
+                                   texture2d<float> tex [[texture(0)]],
+                                   sampler samp [[sampler(0)]],
+                                   constant PaperUniforms& u [[buffer(1)]]) {
+        float2 pagePos = u.tileOriginPage + in.uv * u.tileSizePage;
+        float3 paper = paper_pattern(pagePos, u.fillColor, u).rgb;
+        float3 pdf = tex.sample(samp, in.uv).rgb;
+        // Multiply on light paper. Screen the inverted PDF on charcoal.
+        float3 result = u.paperIsDark != 0u ? 1.0 - pdf * (1.0 - paper) : pdf * paper;
+        return float4(result, 1.0);
     }
 
     // -------------------------------------------------------------------------
@@ -850,37 +864,6 @@ final class InkShaderLibrary {
     // -------------------------------------------------------------------------
     // 3. Highlighter Behind-Ink Pass Shader
     // -------------------------------------------------------------------------
-
-    fragment float4 highlighter_frag(InkVertOut in [[stage_in]],
-                                     constant InkPassUniforms& u [[buffer(1)]]) {
-        float radial = length(in.uv);
-        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
-        float grad = length(float2(dfdx(sd), dfdy(sd)));
-        float aa = max(grad * 0.60, 0.002);
-        float coverage = smoothstep(-aa, aa, sd);
-        if (coverage <= 0.002) {
-            discard_fragment();
-        }
-        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
-        float targetAlpha = baseColor.a * coverage * u.opacityScale;
-        return float4(baseColor.rgb, clamp(targetAlpha, 0.0, 0.65));
-    }
-
-    fragment float4 highlighter_multiply_frag(InkVertOut in [[stage_in]],
-                                              constant InkPassUniforms& u [[buffer(1)]]) {
-        float radial = length(in.uv);
-        float sd = in.edgeDist - radial * (in.edgeDist + 0.75);
-        float grad = length(float2(dfdx(sd), dfdy(sd)));
-        float aa = max(grad * 0.60, 0.002);
-        float coverage = smoothstep(-aa, aa, sd);
-        if (coverage <= 0.002) {
-            discard_fragment();
-        }
-        float4 baseColor = (u.overrideColor.a > 0.001) ? u.overrideColor : in.color;
-        float targetAlpha = clamp(baseColor.a * coverage * u.opacityScale, 0.0, 0.65);
-        float3 mulTint = mix(float3(1.0), baseColor.rgb, targetAlpha);
-        return float4(mulTint, 1.0);
-    }
 
     fragment float4 highlighter_accum_frag(InkVertOut in [[stage_in]],
                                            constant InkPassUniforms& u [[buffer(1)]]) {

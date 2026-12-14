@@ -120,11 +120,11 @@ public enum NotatorTokens {
                 : .spring(duration: 0.28, bounce: 0.0)
         }
 
-        /// Dock flick/reposition with velocity handoff.
+        /// Damped settle after a direct toolbar drag.
         public static func dockSnap(reduceMotion: Bool) -> Animation {
             reduceMotion
                 ? .easeOut(duration: 0.16)
-                : .spring(duration: 0.30, bounce: 0.18)
+                : .spring(duration: 0.22, bounce: 0)
         }
 
         /// Pencil Pro squeeze mini-palette emergence.
@@ -430,7 +430,6 @@ public enum PopoverAnchorID: Hashable, Sendable {
     case sizeSlot(Int)
     case pagePill
     case overflowMenu
-    case newNoteButton
 }
 
 public struct PopoverAnchorPreferenceKey: PreferenceKey {

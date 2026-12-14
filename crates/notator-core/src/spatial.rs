@@ -247,18 +247,57 @@ impl EraserSweep {
         point_segment_dist_sq(p.x, p.y, self.start.0, self.start.1, self.end.0, self.end.1) <= r * r
     }
 
+    /// Reverse the roles of ink and tip to find when this sweep touches each ink segment.
+    pub fn contact_intervals(self, points: &[StrokePoint], radius: f32, mut emit: impl FnMut(f32, f32)) {
+        if self.start == self.end {
+            if self.hits(points, radius) {
+                emit(0.0, 1.0);
+            }
+            return;
+        }
+        let mut interval: Option<(f32, f32)> = None;
+        for pair in points.windows(points.len().clamp(1, 2)) {
+            let a = pair[0];
+            let b = pair[pair.len() - 1];
+            let segment = Self { start: (a.x, a.y), end: (b.x, b.y) };
+            let Some((lo, hi)) = segment.cut_interval(self.start, self.end, radius) else {
+                continue;
+            };
+            if let Some((start, end)) = interval {
+                if lo <= end && hi >= start {
+                    interval = Some((start.min(lo), end.max(hi)));
+                    continue;
+                }
+                emit(start, end);
+            }
+            interval = Some((lo, hi));
+        }
+        if let Some((start, end)) = interval {
+            emit(start, end);
+        }
+    }
+
+    pub fn section(self, start: f32, end: f32) -> Self {
+        let at = |t| (
+            self.start.0 + (self.end.0 - self.start.0) * t,
+            self.start.1 + (self.end.1 - self.start.1) * t,
+        );
+        Self { start: at(start), end: at(end) }
+    }
+
     /// In the ink segment's coordinate frame the ink runs along y=0. The extrema of
     /// the two cap chords and two side intersections bound a single convex interval.
-    fn cut_interval(self, a: StrokePoint, b: StrokePoint, radius: f32) -> Option<(f32, f32)> {
-        let dx = f64::from(b.x) - f64::from(a.x);
-        let dy = f64::from(b.y) - f64::from(a.y);
+    fn cut_interval(self, a: (f32, f32), b: (f32, f32), radius: f32) -> Option<(f32, f32)> {
+        let dx = f64::from(b.0) - f64::from(a.0);
+        let dy = f64::from(b.1) - f64::from(a.1);
         let length = dx.hypot(dy);
         if length == 0.0 {
-            return self.contains(&a, radius).then_some((0.0, 1.0));
+            return (point_segment_dist_sq(a.0, a.1, self.start.0, self.start.1, self.end.0, self.end.1)
+                <= radius * radius).then_some((0.0, 1.0));
         }
         let project = |(x, y): (f32, f32)| {
-            let x = f64::from(x) - f64::from(a.x);
-            let y = f64::from(y) - f64::from(a.y);
+            let x = f64::from(x) - f64::from(a.0);
+            let y = f64::from(y) - f64::from(a.1);
             ((x * dx + y * dy) / length, (y * dx - x * dy) / length)
         };
         let (x0, y0) = project(self.start);
@@ -298,7 +337,9 @@ impl EraserSweep {
         let mut current = Vec::new();
         let mut next = 0;
         for (i, pair) in points.windows(2).enumerate() {
-            let Some((enter, exit)) = self.cut_interval(pair[0], pair[1], radius) else {
+            let a = (pair[0].x, pair[0].y);
+            let b = (pair[1].x, pair[1].y);
+            let Some((enter, exit)) = self.cut_interval(a, b, radius) else {
                 continue;
             };
             current.extend_from_slice(&points[next..=i]);
