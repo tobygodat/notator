@@ -45,7 +45,7 @@ final class EditingTests: XCTestCase {
         override func preciseLocation(in view: UIView?) -> CGPoint { point }
     }
 
-    func testScribbleSparesNearbyLetters() throws {
+    func testScribbleErasesSingleCrossingAndSparesNearbyLetters() throws {
         try withPage { store, canvas, _, _ in
             let page = try XCTUnwrap(store.activePage)
             let pencil = Contact()
@@ -57,13 +57,13 @@ final class EditingTests: XCTestCase {
                 try XCTUnwrap(store.bridge.exportPageStrokes(pageId: page.id))
                     .strokes.map { Int($0.points[0].x.rounded()) }
             }
-            for x: CGFloat in [116, 130, 142, 156] {
+            for x: CGFloat in [116, 130, 142, 156, 168] {
                 move(x, 160)
                 canvas.touchesBegan([pencil], with: nil)
                 move(x, 184)
                 canvas.touchesEnded([pencil], with: nil)
             }
-            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+            XCTAssertEqual(try stems(), [116, 130, 142, 156, 168])
 
             move(120, 167)
             canvas.touchesBegan([pencil], with: nil)
@@ -74,15 +74,75 @@ final class EditingTests: XCTestCase {
                     canvas.touchesMoved([pencil], with: nil)
                 }
             }
+            let initial = store.bridge.snapshotScribbleHighlightVertices()
+            XCTAssertFalse(initial.isEmpty)
+            XCTAssertTrue(initial.allSatisfy { $0.x > 120 && $0.x < 152 })
+            // Only the final outward pass reaches the stem at 156.
+            for x: CGFloat in [156, 160, 164] {
+                move(x, 177)
+                canvas.touchesMoved([pencil], with: nil)
+            }
             let highlight = store.bridge.snapshotScribbleHighlightVertices()
-            XCTAssertFalse(highlight.isEmpty)
-            XCTAssertTrue(highlight.allSatisfy { $0.x > 120 && $0.x < 152 })
+            XCTAssertTrue(highlight.contains { $0.x > 152 })
+            XCTAssertTrue(highlight.allSatisfy { $0.x > 120 && $0.x < 164 })
             canvas.touchesEnded([pencil], with: nil)
-            XCTAssertEqual(try stems(), [116, 156])
+            XCTAssertEqual(try stems(), [116, 168])
             store.performUndo()
-            XCTAssertEqual(try stems(), [116, 130, 142, 156])
+            XCTAssertEqual(try stems(), [116, 130, 142, 156, 168])
             store.performRedo()
-            XCTAssertEqual(try stems(), [116, 156])
+            XCTAssertEqual(try stems(), [116, 168])
+        }
+    }
+
+    func testScribbleSurvivesPauseAndLiftOnBothSurfaces() throws {
+        try withPage { store, canvas, _, _ in
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            store.attachWritingStripView(strip)
+            strip.frame = CGRect(x: 0, y: 0, width: 720, height: 180)
+            strip.layoutIfNeeded()
+            defer { strip.tearDown() }
+            for surface in [canvas as UIView, strip] {
+                let pencil = Contact()
+                let center = CGPoint(x: surface.bounds.midX, y: surface.bounds.midY)
+                for offset: CGFloat in [0, 130, 200] {
+                    pencil.point = CGPoint(x: center.x + offset, y: center.y - 30)
+                    surface.touchesBegan([pencil], with: nil)
+                    pencil.time += 0.1
+                    pencil.point.y += 60
+                    surface.touchesEnded([pencil], with: nil)
+                    pencil.time += 0.1
+                }
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 3)
+
+                pencil.time = 1
+                pencil.point = CGPoint(x: center.x - 60, y: center.y)
+                surface.touchesBegan([pencil], with: nil)
+                for pass in 0..<6 {
+                    for _ in 0..<12 {
+                        pencil.time += 0.005
+                        pencil.point.x += pass.isMultiple(of: 2) ? 10 : -10
+                        surface.touchesMoved([pencil], with: nil)
+                    }
+                }
+                let first = store.bridge.snapshotScribbleHighlightVertices().count
+                XCTAssertGreaterThan(first, 0)
+                pencil.time += 1
+                surface.touchesMoved([pencil], with: nil)
+                XCTAssertEqual(store.bridge.snapshotScribbleHighlightVertices().count, first)
+                pencil.time += 0.3
+                pencil.point.x = center.x + 160
+                surface.touchesMoved([pencil], with: nil)
+                XCTAssertGreaterThan(store.bridge.snapshotScribbleHighlightVertices().count, first)
+                pencil.time += 0.1
+                pencil.point.x = center.x + 230
+                surface.touchesEnded([pencil], with: nil)
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 0)
+                XCTAssertTrue(store.bridge.snapshotScribbleHighlightVertices().isEmpty)
+                store.performUndo()
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 3)
+                store.performRedo()
+                XCTAssertEqual(store.bridge.pageStrokeCount(), 0)
+            }
         }
     }
 
