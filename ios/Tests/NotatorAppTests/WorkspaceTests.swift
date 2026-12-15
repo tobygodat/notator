@@ -4,6 +4,76 @@ import XCTest
 @testable import NotatorApp
 
 final class WorkspaceTests: XCTestCase {
+    #if NOTATOR_PEN_PREVIEW
+    @MainActor
+    func testHostedWorkspaceKeepsAnEmptyLibraryAcrossActivation() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let center = NotificationCenter()
+        let lifecycle = WorkspaceScenePhase(scene: scene, center: center)
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("test.sqlite3"))
+        defer { bridge.close() }
+        let store = NotatorStore(bridge: bridge, defaults: defaults)
+        let root = HostedWorkspace(lifecycle: lifecycle, store: store)
+        let host = UIHostingController(rootView: root)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        store.deleteNotebook(id: try XCTUnwrap(store.activeNotebook?.id))
+        for name in [UIScene.willDeactivateNotification, UIScene.didActivateNotification] {
+            center.post(name: name, object: scene)
+            host.view.layoutIfNeeded()
+            XCTAssertTrue(host.rootView.store === store)
+            XCTAssertTrue(bridge.listNotebooks().isEmpty)
+        }
+    }
+
+    @MainActor
+    func testHostedWorkspaceUsesOnlyItsOwnScenePhase() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let center = NotificationCenter()
+        let lifecycle = WorkspaceScenePhase(scene: scene, center: center)
+        center.post(name: UIScene.didActivateNotification, object: scene)
+        XCTAssertEqual(lifecycle.phase, .active)
+        center.post(name: UIScene.willDeactivateNotification, object: scene)
+        XCTAssertEqual(lifecycle.phase, .inactive)
+        center.post(name: UIScene.didEnterBackgroundNotification, object: scene)
+        XCTAssertEqual(lifecycle.phase, .background)
+        center.post(name: UIScene.didActivateNotification, object: NSObject())
+        XCTAssertEqual(lifecycle.phase, .background)
+        center.post(name: UIScene.didActivateNotification, object: scene)
+        XCTAssertEqual(lifecycle.phase, .active)
+    }
+    #endif
+
+    @MainActor
+    func testQuickColorsMatchTheToolAndRecoverFromMissingSlots() {
+        var settings = ToolSettings()
+        settings.quickInkIndices = [-1]
+        settings.penCustomInkRGBA8 = 0xAA5511FF
+        settings.selectedQuickColorSlot = 0
+        XCTAssertEqual(settings.quickColor(slot: 0, on: .purePaper).name, "Custom Ink")
+        settings.penCustomInkRGBA8 = nil
+        XCTAssertEqual(settings.quickColor(slot: 0, on: .purePaper).name, NotatorTokens.inkSwatches[0].name)
+        XCTAssertEqual(settings.quickColor(slot: 2, on: .purePaper).name, NotatorTokens.inkSwatches[settings.selectedInkSwatchIndex].name)
+
+        settings.activeTool = .highlighter
+        settings.selectedHighlighterIndex = 4
+        for slot in 0..<3 {
+            XCTAssertEqual(settings.quickColor(slot: slot, on: .warmAlabaster).name, NotatorTokens.highlighterSwatches[slot].name)
+        }
+        XCTAssertEqual(settings.quickColor(slot: 0, on: .purePaper, currentOnly: true).name, NotatorTokens.highlighterSwatches[4].name)
+    }
+
     @MainActor
     func testPenDockFitsSplitViewAndLeavesRoomForTheWritingStrip() throws {
         let id = UUID().uuidString
@@ -22,6 +92,17 @@ final class WorkspaceTests: XCTestCase {
         store.renameNotebook(id: try XCTUnwrap(store.activeNotebook?.id), newTitle: "Differential equations and their applications")
         for width: CGFloat in [320, 390, 520, 834] {
             let size = CGSize(width: width, height: 1024)
+            for nib in [CGPoint.zero, CGPoint(x: width, y: size.height)] {
+                let placement = SqueezePlacement(anchor: nib)
+                let inset = NotatorTokens.Layout.chromeInset
+                let safe = CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset)
+                let palette = PencilSqueezePalette(store: store)
+                let measured = UIHostingController(rootView: palette).sizeThatFits(in: safe.size)
+                let frame = CGRect(origin: placement.origin(for: measured, in: safe), size: measured)
+                XCTAssertTrue(safe.contains(frame))
+                XCTAssertFalse(frame.contains(nib))
+                XCTAssertEqual(measured.height, width < 450 ? 98 : 52)
+            }
             let dock = FloatingPenDock(store: store, containerSize: size)
             let fitted = UIHostingController(rootView: dock).sizeThatFits(in: size)
             XCTAssertEqual(fitted.width, dock.placement.size.width, accuracy: 0.01)
@@ -186,6 +267,7 @@ final class WorkspaceTests: XCTestCase {
         view.layoutIfNeeded()
         defer { view.removeFromSuperview() }
 
+        store.setInputLoopMode(.metalDisplayLink)
         XCTAssertEqual(view.metalLayer.maximumDrawableCount, 2)
         store.setInputLoopMode(.uiUpdateLinkLowLatency)
         view.requestRedraw()

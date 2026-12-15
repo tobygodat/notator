@@ -105,6 +105,7 @@ struct PenGallery: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .menuOrder(.fixed)
             .accessibilityLabel("Edit \(pen.name)")
         }
     }

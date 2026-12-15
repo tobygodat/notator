@@ -6,12 +6,41 @@ import XCTest
 
 @MainActor
 final class PencilLatencySwitchAndRecordTests: XCTestCase {
+    func testLaunchOverrideSavedChoiceAndPlatformFallback() {
+        func mode(_ saved: String?, override: CanvasInputLoopMode? = nil,
+                  pad: Bool = true, supported: Bool = true) -> CanvasInputLoopMode {
+            .startupMode(override: override, saved: saved, isPad: pad, supportsUIUpdateLink: supported)
+        }
+        XCTAssertEqual(mode("unknown"), .uiUpdateLinkLowLatency)
+        XCTAssertEqual(mode(nil, pad: false), .metalDisplayLink)
+        XCTAssertEqual(mode(nil, supported: false), .metalDisplayLink)
+        XCTAssertEqual(mode("metal_display_link"), .metalDisplayLink)
+        XCTAssertEqual(mode("ui_update_link_low_latency", pad: false), .uiUpdateLinkLowLatency)
+        XCTAssertEqual(mode("metal_display_link", override: .uiUpdateLinkLowLatency), .uiUpdateLinkLowLatency)
+        XCTAssertEqual(mode("ui_update_link_low_latency", override: .metalDisplayLink), .metalDisplayLink)
+        XCTAssertEqual(mode("ui_update_link_low_latency", override: .uiUpdateLinkLowLatency, supported: false), .metalDisplayLink)
+    }
+
+    func testFreshIPadUsesUIUpdateLinkWithoutPersistingAnExplicitChoice() throws {
+        guard #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .pad else {
+            throw XCTSkip("Requires iPadOS 18 or later")
+        }
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        XCTAssertEqual(fixture.store.inputLoopMode, .uiUpdateLinkLowLatency)
+        XCTAssertNil(fixture.defaults.string(forKey: "notator.diagnostics.inputLoopMode"))
+        let canvas = MetalInkCanvasUIView(store: fixture.store, page: try XCTUnwrap(fixture.store.activePage))
+        defer { canvas.tearDownInputLoops() }
+        XCTAssertEqual(canvas.inputLoopMode, .uiUpdateLinkLowLatency)
+        XCTAssertEqual(canvas.metalLayer.maximumDrawableCount, 3)
+    }
+
     func testSwitchAndRecordStartsOnlyOnNewlyAttachedCanvasWithFreshFrameLoopLabel() async throws {
         guard #available(iOS 18.0, *) else {
             throw XCTSkip("UIUpdateLink input loop mode requires iOS 18+")
         }
 
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(savedMode: .metalDisplayLink)
         defer { fixture.cleanup() }
         let store = fixture.store
 
@@ -29,7 +58,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
         XCTAssertEqual(originalCanvas.inputLoopMode, .metalDisplayLink)
         let originalLabel = originalCanvas.activeFrameLoopLabel
 
-        // Trigger Switch & Record from Default -> UIUpdateLink.
+        // Trigger Switch & Record from Metal -> UIUpdateLink.
         store.switchInputLoopModeAndStartPencilLatencyRecording(to: .uiUpdateLinkLowLatency)
 
         // Synchronously before SwiftUI swaps the representable, recording must NOT start on the outgoing canvas.
@@ -72,7 +101,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
         XCTAssertEqual(report.activeFrameLoopLabel, switchedCanvas.activeFrameLoopLabel)
         XCTAssertNotEqual(report.activeFrameLoopLabel, originalLabel)
 
-        // Switch & Record back to Default -> must wait for a third canvas and bind to it cleanly.
+        // Switch & Record back to Metal -> must wait for a third canvas and bind to it cleanly.
         store.switchInputLoopModeAndStartPencilLatencyRecording(to: .metalDisplayLink)
         XCTAssertNil(store.latestPencilLatencyReport)
         XCTAssertTrue(store.hasPendingPencilLatencyStart)
@@ -83,7 +112,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
             guard let current = store.canvasView else { return false }
             return current !== switchedCanvas && store.isPencilLatencyRecording
         }
-        XCTAssertTrue(switchedBack, "Expected recording to start once the switched-back Default canvas attached")
+        XCTAssertTrue(switchedBack, "Expected recording to start once the switched-back Metal canvas attached")
 
         let thirdCanvas = try XCTUnwrap(store.canvasView)
         XCTAssertTrue(thirdCanvas !== switchedCanvas)
@@ -101,7 +130,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
             throw XCTSkip("UIUpdateLink input loop mode requires iOS 18+")
         }
 
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(savedMode: .metalDisplayLink)
         defer { fixture.cleanup() }
         let store = fixture.store
         let page = try XCTUnwrap(store.activePage)
@@ -150,15 +179,15 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
         XCTAssertFalse(store.isPencilLatencyRecording)
         XCTAssertNil(store.pencilLatencyRecorderCanvasView)
 
-        let freshDefaultCanvas = MetalInkCanvasUIView(store: store, page: page)
-        freshDefaultCanvas.isSwappedOnInputModeChange = true
-        store.attachCanvasView(freshDefaultCanvas)
+        let freshMetalCanvas = MetalInkCanvasUIView(store: store, page: page)
+        freshMetalCanvas.isSwappedOnInputModeChange = true
+        store.attachCanvasView(freshMetalCanvas)
 
         XCTAssertFalse(store.hasPendingPencilLatencyStart)
         XCTAssertTrue(store.isPencilLatencyRecording)
-        XCTAssertTrue(store.pencilLatencyRecorderCanvasView === freshDefaultCanvas)
+        XCTAssertTrue(store.pencilLatencyRecorderCanvasView === freshMetalCanvas)
         XCTAssertEqual(store.activePencilLatencyRecorder?.requestedInputMode, .metalDisplayLink)
-        XCTAssertEqual(store.activePencilLatencyRecorder?.activeFrameLoopLabel, freshDefaultCanvas.activeFrameLoopLabel)
+        XCTAssertEqual(store.activePencilLatencyRecorder?.activeFrameLoopLabel, freshMetalCanvas.activeFrameLoopLabel)
 
         store.cancelPencilLatencyRecording()
     }
@@ -168,7 +197,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
             throw XCTSkip("UIUpdateLink input loop mode requires iOS 18+")
         }
 
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(savedMode: .metalDisplayLink)
         defer { fixture.cleanup() }
         let store = fixture.store
         let page = try XCTUnwrap(store.activePage)
@@ -232,7 +261,7 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
     }
 
     func testSameModeFlowsAndNonSwappedCanvasStartImmediately() throws {
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(savedMode: .metalDisplayLink)
         defer { fixture.cleanup() }
         let store = fixture.store
         let page = try XCTUnwrap(store.activePage)
@@ -310,12 +339,15 @@ final class PencilLatencySwitchAndRecordTests: XCTestCase {
         }
     }
 
-    private func makeFixture() throws -> StoreFixture {
+    private func makeFixture(savedMode: CanvasInputLoopMode? = nil) throws -> StoreFixture {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let bridge = NotatorBridge(databaseURL: directory.appendingPathComponent("notator.sqlite3"))
+        if let savedMode {
+            defaults.set(savedMode.rawValue, forKey: "notator.diagnostics.inputLoopMode")
+        }
         let store = NotatorStore(bridge: bridge, defaults: defaults)
         return StoreFixture(
             suite: suite,

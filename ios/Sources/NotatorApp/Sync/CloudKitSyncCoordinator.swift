@@ -94,8 +94,15 @@ public final class CloudKitSyncCoordinator {
         let pdfFiles: [StagedPDFFile]
     }
 
-    public init(pdfStore: PDFDocumentStore = .shared) {
+    private let canAccessRemoteBatches: Bool
+
+    public convenience init(pdfStore: PDFDocumentStore = .shared) {
+        self.init(pdfStore: pdfStore, replayTestBatches: true)
+    }
+
+    init(pdfStore: PDFDocumentStore = .shared, replayTestBatches: Bool) {
         self.pdfStore = pdfStore
+        canAccessRemoteBatches = Self.systemSyncEnabled || (Self.isTesting && replayTestBatches)
     }
 
     public func attach(
@@ -106,9 +113,14 @@ public final class CloudKitSyncCoordinator {
         self.primaryBridge = bridge
         self.attachedDatabaseURL = bridge.databaseURL
         self.libraryCoordinator = libraryCoordinator
+        // A locally signed build cannot verify the owner of another build's staged changes.
+        guard canAccessRemoteBatches else {
+            status = .disabled
+            return
+        }
         self.hasStagedBatchesHint = !listStagedBatchDirectories().isEmpty
 
-        if Self.shouldDisableCloudKitInCurrentEnvironment() {
+        if !Self.systemSyncEnabled {
             status = .disabled
             // In non-CloudKit / test environments, replay staged batches only if ownership matches.
             if accountFingerprintProvider == nil || verifyAccountOwnership(for: bridge) {
@@ -197,7 +209,7 @@ public final class CloudKitSyncCoordinator {
         self.libraryCoordinator = libraryCoordinator
         // Discard any pre-restore staged batches that belonged to the replaced DB.
         clearStagingDirectory()
-        guard !Self.shouldDisableCloudKitInCurrentEnvironment() else {
+        guard Self.systemSyncEnabled else {
             status = .disabled
             return
         }
@@ -314,15 +326,14 @@ public final class CloudKitSyncCoordinator {
         return true
     }
 
-    private static func shouldDisableCloudKitInCurrentEnvironment() -> Bool {
-        let env = ProcessInfo.processInfo.environment
-        if env["XCTestConfigurationFilePath"] != nil {
-            return true
-        }
-        if ProcessInfo.processInfo.arguments.contains("--disable-cloudkit") {
-            return true
-        }
-        return false
+    private static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    static var systemSyncEnabled: Bool {
+        #if NOTATOR_LOCAL_ONLY
+        false
+        #else
+        !isTesting && !ProcessInfo.processInfo.arguments.contains("--disable-cloudkit")
+        #endif
     }
 
     private func resolveCurrentAccountFingerprint() -> String? {
@@ -403,7 +414,7 @@ public final class CloudKitSyncCoordinator {
     }
 
     private func evaluateAccountAndStartIfEntitled() {
-        guard !Self.shouldDisableCloudKitInCurrentEnvironment() else {
+        guard Self.systemSyncEnabled else {
             status = .disabled
             return
         }
@@ -510,10 +521,11 @@ public final class CloudKitSyncCoordinator {
 
     /// Applies any durably staged remote CloudKit batches once all windows are idle.
     public func flushBufferedRemoteChangesIfIdle() {
+        guard canAccessRemoteBatches else { return }
         guard status != .accountMismatch else { return }
         guard !hasActiveStrokeInAnyWindow() else { return }
         guard let bridge = activePrimaryBridge() else { return }
-        if !Self.shouldDisableCloudKitInCurrentEnvironment() || accountFingerprintProvider != nil {
+        if Self.systemSyncEnabled || accountFingerprintProvider != nil {
             guard verifyAccountOwnership(for: bridge) else { return }
         }
 

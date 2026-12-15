@@ -6,13 +6,29 @@ struct LibrarySidebarView: View {
     var onNoteCreated: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.colorSchemeContrast) private var contrast
     @Namespace private var sidebarNamespace
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
     @State private var isBackupImporterPresented: Bool = false
     @State private var pendingRestoreBackupURL: URL? = nil
     @State private var exportedBackupShareItem: IdentifiableURL? = nil
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
+    @FocusState private var searchFieldFocused: Bool
     @FocusState private var folderFieldFocused: Bool
+
+    private var defaultBorderColor: Color {
+        contrast == .increased ? NotatorTokens.borderHairlineHighContrast : NotatorTokens.borderHairline
+    }
+
+    private var defaultBorderWidth: CGFloat {
+        contrast == .increased ? 1.5 : NotatorTokens.Layout.hairlineWidth
+    }
+
+    private var emphasizeSelection: Bool {
+        contrast == .increased || differentiateWithoutColor
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -41,41 +57,53 @@ struct LibrarySidebarView: View {
             .padding(.top, NotatorTokens.Layout.chromeInset)
             .padding(.bottom, 12)
 
-            // Search Pill (42pt height, 21pt corner radius)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(NotatorTokens.inkMuted)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(searchFieldFocused ? NotatorTokens.accentPrimary : NotatorTokens.inkMuted)
+                    .contentShape(Rectangle())
+                    .onTapGesture { searchFieldFocused = true }
+                    .accessibilityHidden(true)
                 TextField("Search notes", text: $store.searchQuery)
                     .font(NotatorTokens.Typography.menuRow)
                     .foregroundStyle(NotatorTokens.inkPrimary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: store.searchQuery) { _, _ in
-                        store.applyCurrentFilter()
+                    .focused($searchFieldFocused)
+                    .submitLabel(.search)
+                    .onSubmit { submitSearch() }
+                    .onChange(of: store.searchQuery) { oldValue, newValue in
+                        handleSearchQueryChange(from: oldValue, to: newValue)
                     }
                 if !store.searchQuery.isEmpty {
                     Button {
                         store.searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 16))
+                            .font(.callout)
                             .foregroundStyle(NotatorTokens.inkMuted)
-                            .frame(width: 32, height: 32)
+                            .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(NotatorPressButtonStyle())
+                    .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(height: 42)
+            .padding(.leading, 14)
+            .padding(.trailing, store.searchQuery.isEmpty ? 14 : 2)
+            .frame(height: NotatorTokens.Layout.minTouchTarget)
             .background(
-                RoundedRectangle(cornerRadius: 21, style: .continuous)
+                Capsule()
                     .fill(NotatorTokens.surfaceControl)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 21, style: .continuous)
-                    .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
+                Capsule()
+                    .strokeBorder(
+                        searchFieldFocused ? NotatorTokens.accentPrimary : defaultBorderColor,
+                        lineWidth: searchFieldFocused ? 1.5 : defaultBorderWidth
+                    )
             )
+            .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: searchFieldFocused)
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
 
@@ -112,12 +140,21 @@ struct LibrarySidebarView: View {
                                 .foregroundStyle(NotatorTokens.inkMuted)
                             Spacer()
                             Button {
-                                isCreatingFolder = true
-                                newFolderName = ""
-                                folderFieldFocused = true
+                                withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+                                    if isCreatingFolder {
+                                        if newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            cancelNewFolder()
+                                        } else {
+                                            folderFieldFocused = true
+                                        }
+                                    } else {
+                                        newFolderName = ""
+                                        isCreatingFolder = true
+                                    }
+                                }
                             } label: {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(.subheadline.weight(.medium))
                                     .foregroundStyle(NotatorTokens.inkSecondary)
                                     .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
                                     .contentShape(Rectangle())
@@ -128,25 +165,58 @@ struct LibrarySidebarView: View {
                         .padding(.leading, 10)
 
                         if isCreatingFolder {
+                            let isFolderDraftEmpty = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             HStack(spacing: 8) {
                                 Image(systemName: "folder")
+                                    .font(.callout.weight(.medium))
                                     .foregroundStyle(NotatorTokens.accentPrimary)
+                                    .accessibilityHidden(true)
                                 TextField("Folder name", text: $newFolderName)
                                     .font(NotatorTokens.Typography.sidebarSection)
                                     .focused($folderFieldFocused)
                                     .submitLabel(.done)
+                                    .onAppear { folderFieldFocused = true }
                                     .onSubmit { commitNewFolder() }
-                                Button("Add") { commitNewFolder() }
-                                    .font(NotatorTokens.Typography.menuRow)
-                                    .foregroundStyle(NotatorTokens.accentText)
-                                    .buttonStyle(NotatorPressButtonStyle())
+                                    .onKeyPress(.escape) {
+                                        cancelNewFolder()
+                                        return .handled
+                                    }
+                                    .onChange(of: folderFieldFocused) { _, focused in
+                                        if !focused && isCreatingFolder && newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            cancelNewFolder()
+                                        }
+                                    }
+                                Button {
+                                    if isFolderDraftEmpty {
+                                        cancelNewFolder()
+                                    } else {
+                                        commitNewFolder()
+                                    }
+                                } label: {
+                                    Text(isFolderDraftEmpty ? "Cancel" : "Add")
+                                        .font(NotatorTokens.Typography.menuRow)
+                                        .foregroundStyle(isFolderDraftEmpty ? NotatorTokens.inkSecondary : NotatorTokens.accentText)
+                                        .padding(.horizontal, 8)
+                                        .frame(minWidth: NotatorTokens.Layout.minTouchTarget, minHeight: NotatorTokens.Layout.minTouchTarget)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NotatorPressButtonStyle())
                             }
-                            .padding(.horizontal, 12)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 4)
                             .frame(height: 46)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(NotatorTokens.surfaceControl)
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        folderFieldFocused ? NotatorTokens.accentPrimary : defaultBorderColor,
+                                        lineWidth: folderFieldFocused ? 1.5 : defaultBorderWidth
+                                    )
+                            )
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.96, anchor: .top).combined(with: .opacity))
                         }
 
                         ForEach(store.folders) { folder in
@@ -179,21 +249,33 @@ struct LibrarySidebarView: View {
                                 ForEach(store.tags) { tag in
                                     let selected = store.sidebarSelection == .tag(tag.id)
                                     Button {
-                                        store.activeFilter = selected ? .allNotes : .tag(tag.id)
-                                        onSelectLibraryView()
+                                        selectFilter(selected ? .allNotes : .tag(tag.id))
                                     } label: {
                                         Text("#\(tag.name)")
                                             .font(NotatorTokens.Typography.sectionLabel)
                                             .foregroundStyle(selected ? NotatorTokens.accentText : NotatorTokens.inkSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
+                                            .frame(minWidth: NotatorTokens.Layout.minTouchTarget, minHeight: 36)
                                             .background(
                                                 Capsule()
                                                     .fill(selected ? NotatorTokens.accentSubtle : NotatorTokens.surfaceControl)
                                             )
+                                            .overlay {
+                                                if selected && emphasizeSelection {
+                                                    Capsule()
+                                                        .strokeBorder(
+                                                            NotatorTokens.accentPrimary,
+                                                            lineWidth: contrast == .increased ? 1.5 : 1
+                                                        )
+                                                }
+                                            }
+                                            .frame(minHeight: NotatorTokens.Layout.minTouchTarget)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(NotatorPressButtonStyle())
-                                    .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: selected)
                                     .accessibilityAddTraits(selected ? .isSelected : [])
                                 }
                             }
@@ -201,9 +283,11 @@ struct LibrarySidebarView: View {
                         }
                     }
                 }
+                .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.sidebarSelection)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 20)
             }
+            .scrollDismissesKeyboard(.interactively)
 
             // Quiet footer row: optional iCloud sync status + Import PDF + Library Backup menu
             VStack(spacing: 0) {
@@ -214,9 +298,10 @@ struct LibrarySidebarView: View {
                 if let syncLabel = store.coordinator.cloudSync.status.sidebarLabel {
                     HStack(spacing: 8) {
                         Image(systemName: store.coordinator.cloudSync.status.systemImage)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(syncStatusTint)
                             .frame(width: 20)
+                            .accessibilityHidden(true)
 
                         Text(syncLabel)
                             .font(NotatorTokens.Typography.sectionLabel)
@@ -249,7 +334,7 @@ struct LibrarySidebarView: View {
                         }
                     } label: {
                         Image(systemName: "externaldrive")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.callout.weight(.medium))
                             .foregroundStyle(NotatorTokens.inkSecondary)
                             .frame(
                                 width: NotatorTokens.Layout.minTouchTarget,
@@ -257,6 +342,7 @@ struct LibrarySidebarView: View {
                             )
                             .contentShape(Rectangle())
                     }
+                    .menuOrder(.fixed)
                     .accessibilityLabel("Library Backup")
                 }
                 .padding(.horizontal, 10)
@@ -264,6 +350,13 @@ struct LibrarySidebarView: View {
             }
         }
         .background(NotatorTokens.surfaceSidebar.ignoresSafeArea())
+        .onDisappear {
+            // Closing the drawer during a debounce must still show the typed results.
+            if searchDebounceTask != nil {
+                cancelPendingSearch()
+                if store.activeNotebook == nil { store.applyCurrentFilter() }
+            }
+        }
         .fileImporter(
             isPresented: $isBackupImporterPresented,
             allowedContentTypes: [.data],
@@ -331,14 +424,14 @@ struct LibrarySidebarView: View {
     private func sidebarRow(title: String, symbol: String, count: Int, filter: LibraryFilter) -> some View {
         let isSelected = store.sidebarSelection == filter
         return Button {
-            store.activeFilter = filter
-            onSelectLibraryView()
+            selectFilter(filter)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(isSelected ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
                     .frame(width: 24)
+                    .accessibilityHidden(true)
 
                 Text(title)
                     .font(NotatorTokens.Typography.sidebarSection)
@@ -357,6 +450,15 @@ struct LibrarySidebarView: View {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(NotatorTokens.accentSubtle)
+                        .overlay {
+                            if emphasizeSelection {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        NotatorTokens.accentPrimary,
+                                        lineWidth: contrast == .increased ? 1.5 : 1
+                                    )
+                            }
+                        }
                         .modifier(OptionalMatchedGeometry(
                             id: "activeSidebarRow",
                             namespace: sidebarNamespace,
@@ -367,8 +469,50 @@ struct LibrarySidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorRowPressStyle(cornerRadius: 12))
-        .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: isSelected)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func cancelPendingSearch() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+    }
+
+    private func selectFilter(_ filter: LibraryFilter) {
+        cancelPendingSearch()
+        searchFieldFocused = false
+        store.activeFilter = filter
+        onSelectLibraryView()
+    }
+
+    private func handleSearchQueryChange(from oldValue: String, to newValue: String) {
+        let oldTrimmed = oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newTrimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard oldTrimmed != newTrimmed else { return }
+
+        cancelPendingSearch()
+
+        // Skip filtering while the canvas covers the library; returning to the library applies `searchQuery`.
+        guard store.activeNotebook == nil else { return }
+        if newTrimmed.isEmpty {
+            store.applyCurrentFilter()
+            return
+        }
+        searchDebounceTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            searchDebounceTask = nil
+            if store.activeNotebook == nil { store.applyCurrentFilter() }
+        }
+    }
+
+    private func submitSearch() {
+        cancelPendingSearch()
+        searchFieldFocused = false
+        onSelectLibraryView()
     }
 
     private var syncStatusTint: Color {
@@ -384,14 +528,20 @@ struct LibrarySidebarView: View {
         }
     }
 
+    private func cancelNewFolder() {
+        withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
+            isCreatingFolder = false
+        }
+        folderFieldFocused = false
+        newFolderName = ""
+    }
+
     private func commitNewFolder() {
         let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             store.createFolder(name: trimmed)
         }
-        isCreatingFolder = false
-        folderFieldFocused = false
-        newFolderName = ""
+        cancelNewFolder()
     }
 }
 
@@ -400,14 +550,19 @@ struct LibrarySidebarView: View {
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
+    private func itemSize(for subview: LayoutSubview, maxWidth: CGFloat) -> CGSize {
+        let fitted = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+        return CGSize(width: min(fitted.width, maxWidth), height: fitted.height)
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 240
+        let maxWidth = max(proposal.width ?? 240, 0)
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = itemSize(for: subview, maxWidth: maxWidth)
             if x + size.width > maxWidth && x > 0 {
                 x = 0
                 y += rowHeight + spacing
@@ -420,12 +575,13 @@ struct FlowLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = max(bounds.width, 0)
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = itemSize(for: subview, maxWidth: maxWidth)
             if x + size.width > bounds.maxX && x > bounds.minX {
                 x = bounds.minX
                 y += rowHeight + spacing

@@ -143,3 +143,40 @@ enum PalmRejection {
         panning && !pinching && elapsed < 0.18 && distance < 44
     }
 }
+
+@MainActor
+final class HoldToSnapTimer {
+    private let timer = DispatchSource.makeTimerSource(queue: .main)
+    private var deadline: DispatchTime?
+    var onHold: (() -> Void)?
+
+    init() {
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.checkDeadline() }
+        }
+        timer.activate()
+    }
+
+    // Moves only advance the deadline. Keep one wakeup pending for the entire stroke.
+    func restart() {
+        let next = DispatchTime.now() + .milliseconds(350)
+        if deadline == nil { timer.schedule(deadline: next) }
+        deadline = next
+    }
+
+    func cancel() {
+        guard deadline != nil else { return }
+        deadline = nil
+        timer.schedule(deadline: .distantFuture)
+    }
+
+    private func checkDeadline() {
+        guard let deadline else { return }
+        guard DispatchTime.now() >= deadline else {
+            timer.schedule(deadline: deadline)
+            return
+        }
+        self.deadline = nil
+        onHold?()
+    }
+}

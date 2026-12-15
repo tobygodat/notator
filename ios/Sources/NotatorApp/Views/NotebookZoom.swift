@@ -60,8 +60,12 @@ final class NotebookZoom {
     func closeToLibrary(store: NotatorStore, reduceMotion: Bool) {
         opening = nil
         cancelReturn()
-        guard !reduceMotion, let id = store.activeNotebook?.id,
-              let canvas = store.canvasView, let window = canvas.window else {
+        // Sidebar filters also land here while the library is already visible.
+        guard let id = store.activeNotebook?.id else {
+            store.applyCurrentFilter()
+            return
+        }
+        guard !reduceMotion, let canvas = store.canvasView, let window = canvas.window else {
             store.closeActiveNotebookToLibrary()
             return
         }
@@ -85,7 +89,7 @@ final class NotebookZoom {
         }
     }
 
-    func landIfNeeded(_ id: String, frame: CGRect) {
+    func landIfNeeded(_ id: String, frame: CGRect, radius: CGFloat) {
         guard id == returnID, let page = returningPage,
               let window = page.window, window.bounds.intersects(frame),
               let transform = Self.transform(page: page.frame, thumbnail: frame, in: page.frame) else { return }
@@ -95,9 +99,13 @@ final class NotebookZoom {
             duration: NotatorTokens.Motion.notebookClose,
             timingParameters: UICubicTimingParameters(controlPoint1: a, controlPoint2: b)
         )
+        page.clipsToBounds = true
+        page.layer.cornerCurve = .continuous
         animator.addAnimations {
+            page.layer.cornerRadius = radius / max(abs(transform.a), 0.001)
             page.transform = transform
         }
+        animator.addAnimations({ page.alpha = 0 }, delayFactor: 0.70)
         animator.addCompletion { _ in page.removeFromSuperview() }
         animator.startAnimation()
     }

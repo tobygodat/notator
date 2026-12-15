@@ -1,48 +1,30 @@
 import SwiftUI
 import UIKit
 
-/// Start readable even while the first canvas frame is being drawn.
-struct WorkspaceTitleReveal: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appeared = false
-
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(appeared || reduceMotion ? 1 : 0.97, anchor: .leading)
-            .opacity(appeared ? 1 : 0.6)
-            .onAppear {
-                withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                    appeared = true
-                }
-            }
-    }
-}
-
 // MARK: - Tactile Pointer-Down Button Styles
 
-/// Immediate pointer-down compression (`scale(0.96)` in 110ms ease-out) with snappy spring release.
 public struct NotatorPressButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var scale: CGFloat
 
-    public init(scale: CGFloat = 0.96) {
+    public init(scale: CGFloat = 0.97) {
         self.scale = scale
     }
 
     public func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? scale : 1.0))
-            .opacity(configuration.isPressed ? 0.86 : 1.0)
-            .animation(
-                configuration.isPressed
-                    ? NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion)
-                    : NotatorTokens.Motion.pressUp(reduceMotion: reduceMotion),
-                value: configuration.isPressed
-            )
+        let feedback = configuration.isPressed
+            ? NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion)
+            : NotatorTokens.Motion.pressUp(reduceMotion: reduceMotion)
+        return configuration.label
+            .animation(feedback) { label in
+                label
+                    .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
+                    .opacity(configuration.isPressed ? (reduceMotion ? 0.76 : 0.88) : 1)
+            }
     }
 }
 
-/// Full-width row press highlight wash with subtle `scale(0.985)` compression.
+/// Keep the row label and trailing value stationary under the finger.
 public struct NotatorRowPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var isDestructive: Bool
@@ -54,32 +36,24 @@ public struct NotatorRowPressStyle: ButtonStyle {
     }
 
     public func makeBody(configuration: Configuration) -> some View {
-        let washColor: Color = if configuration.isPressed {
-            isDestructive
-                ? NotatorTokens.semanticDestructive.opacity(0.12)
-                : NotatorTokens.surfaceControl
-        } else {
-            .clear
-        }
-
-        configuration.label
-            .background(
+        let tint = isDestructive ? NotatorTokens.semanticDestructive : NotatorTokens.inkPrimary
+        return configuration.label
+            .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(washColor)
-            )
-            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.985 : 1.0))
-            .animation(
-                configuration.isPressed
-                    ? NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion)
-                    : NotatorTokens.Motion.pressUp(reduceMotion: reduceMotion),
-                value: configuration.isPressed
-            )
+                    .fill(tint.opacity(isDestructive ? 0.12 : 0.075))
+                    .opacity(configuration.isPressed ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .animation(configuration.isPressed
+                        ? NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion)
+                        : NotatorTokens.Motion.pressUp(reduceMotion: reduceMotion),
+                        value: configuration.isPressed)
+            }
     }
 }
 
 // MARK: - Claude-Style Liquid Segmented Control
 
-/// Custom 42pt warm pill segmented control with `@Namespace` `matchedGeometryEffect` sliding thumb.
+/// Custom 44pt warm pill segmented control with `@Namespace` `matchedGeometryEffect` sliding thumb.
 public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
     let options: [Option]
     @Binding var selection: Option
@@ -114,7 +88,7 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
                         .minimumScaleFactor(0.82)
                         .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 36)
+                        .frame(height: 44)
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -129,6 +103,7 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
                                         namespace: segmentNamespace,
                                         enabled: !reduceMotion
                                     ))
+                                    .padding(.vertical, 3)
                             }
                         }
                         .contentShape(Rectangle())
@@ -137,8 +112,8 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(3)
-        .frame(height: 42)
+        .padding(.horizontal, 3)
+        .frame(height: 44)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(NotatorTokens.surfaceControl)
@@ -153,10 +128,15 @@ public struct NotatorSegmentedControl<Option: Hashable & Identifiable>: View {
 public struct NotatorFluidSlider: View {
     @Binding var value: Float
     let range: ClosedRange<Float>
+    var marker: Color?
+    var paper: Color?
     var onEditingEnded: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDragging: Bool = false
+    /// Resets when the system cancels the touch, such as when a popover scrolls instead.
+    @GestureState private var isDragging = false
+    /// Distance from the thumb center to the finger. Nil between drags.
+    @State private var grabOffset: CGFloat?
     @State private var hitBoundary: Int = 0 // -1 min, +1 max, 0 middle
 
     private let thumbDiameter: CGFloat = 22
@@ -165,16 +145,32 @@ public struct NotatorFluidSlider: View {
     public init(
         value: Binding<Float>,
         in range: ClosedRange<Float>,
+        marker: Color? = nil,
+        paper: Color? = nil,
         onEditingEnded: (() -> Void)? = nil
     ) {
         self._value = value
         self.range = range
+        self.marker = marker
+        self.paper = paper
         self.onEditingEnded = onEditingEnded
     }
 
     private var fraction: CGFloat {
         let span = max(range.upperBound - range.lowerBound, 0.0001)
         return CGFloat(min(max((value - range.lowerBound) / span, 0), 1))
+    }
+
+    private func boundary(at fraction: CGFloat) -> Int {
+        fraction <= 0.001 ? -1 : (fraction >= 0.999 ? 1 : 0)
+    }
+
+    /// Runs once per drag, whether the touch lifted or was cancelled.
+    private func endDrag() {
+        guard grabOffset != nil else { return }
+        grabOffset = nil
+        hitBoundary = 0
+        onEditingEnded?()
     }
 
     public var body: some View {
@@ -184,19 +180,28 @@ public struct NotatorFluidSlider: View {
             let fillWidth = max(trackHeight, thumbCenterX)
 
             ZStack(alignment: .leading) {
-                // Rail
-                Capsule()
-                    .fill(NotatorTokens.surfaceControl)
-                    .frame(height: trackHeight)
+                if let marker, let paper {
+                    // Keep a ruled line under the ink to make small changes in opacity visible.
+                    Capsule()
+                        .fill(paper)
+                        .frame(height: 26)
+                        .overlay {
+                            Rectangle().fill(Color.gray.opacity(0.6)).frame(height: 1)
+                            Capsule().fill(marker.opacity(Double(value))).frame(height: 16)
+                        }
+                        .overlay(Capsule().strokeBorder(NotatorTokens.borderHairline))
+                } else {
+                    Capsule()
+                        .fill(NotatorTokens.surfaceControl)
+                        .frame(height: trackHeight)
+                    Capsule()
+                        .fill(NotatorTokens.accentPrimary)
+                        .frame(width: min(fillWidth, geo.size.width), height: trackHeight)
+                }
 
-                // Filled Terracotta Bar
-                Capsule()
-                    .fill(NotatorTokens.accentPrimary)
-                    .frame(width: min(fillWidth, geo.size.width), height: trackHeight)
-
-                // Tactile Thumb
+                // A pale thumb stays visible against the dark inactive track.
                 Circle()
-                    .fill(NotatorTokens.surfacePopover)
+                    .fill(Color.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .overlay(
                         Circle()
@@ -207,38 +212,47 @@ public struct NotatorFluidSlider: View {
                     )
                     .shadow(color: Color.black.opacity(isDragging ? 0.16 : 0.10), radius: isDragging ? 6 : 3, x: 0, y: 2)
                     .scaleEffect(reduceMotion ? 1.0 : (isDragging ? 1.08 : 1.0))
-                    .position(x: thumbCenterX, y: geo.size.height * 0.5)
                     .animation(NotatorTokens.Motion.pressDown(reduceMotion: reduceMotion), value: isDragging)
+                    // Animate the pressed look only, so the thumb's position stays with the finger.
+                    .geometryGroup()
+                    .position(x: thumbCenterX, y: geo.size.height * 0.5)
             }
             .frame(height: 44)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isDragging) { _, active, _ in active = true }
                     .onChanged { gesture in
-                        if !isDragging {
-                            isDragging = true
+                        let offset: CGFloat
+                        if let grabOffset {
+                            offset = grabOffset
+                        } else {
+                            // Grabbing the thumb keeps its value. Touching the rail jumps to the finger.
+                            let distance = gesture.startLocation.x - thumbCenterX
+                            offset = abs(distance) <= thumbDiameter ? distance : 0
+                            grabOffset = offset
+                            hitBoundary = boundary(at: fraction)
                         }
-                        let rawFrac = (gesture.location.x - thumbDiameter * 0.5) / usableWidth
+                        let rawFrac = (gesture.location.x - offset - thumbDiameter * 0.5) / usableWidth
                         let clamped = min(max(rawFrac, 0), 1)
                         let nextVal = range.lowerBound + Float(clamped) * (range.upperBound - range.lowerBound)
                         value = nextVal
 
-                        let nextBound: Int = clamped <= 0.001 ? -1 : (clamped >= 0.999 ? 1 : 0)
+                        let nextBound = boundary(at: clamped)
                         if nextBound != 0 && nextBound != hitBoundary {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.45)
                         }
                         hitBoundary = nextBound
                     }
-                    .onEnded { _ in
-                        isDragging = false
-                        hitBoundary = 0
-                        onEditingEnded?()
-                    }
+                    .onEnded { _ in endDrag() }
             )
+            .onChange(of: isDragging) { _, dragging in
+                if !dragging { endDrag() }
+            }
         }
         .frame(height: 44)
         .accessibilityElement()
-        .accessibilityValue(String(format: "%.0f%%", Double(fraction * 100)))
+        .accessibilityValue(String(format: "%.0f%%", marker == nil ? Double(fraction * 100) : Double(value * 100)))
         .accessibilityAdjustableAction { direction in
             let step = (range.upperBound - range.lowerBound) * 0.05
             switch direction {

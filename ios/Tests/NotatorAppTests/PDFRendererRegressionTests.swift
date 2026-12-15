@@ -23,6 +23,83 @@ final class PDFRendererRegressionTests: XCTestCase {
         }
     }
 
+    #if NOTATOR_PEN_PREVIEW
+    func testPenPreviewRejectsStaleInputAndDetachesWithPendingWork() throws {
+        let fixture = try makeFixture(device: requireMetalDevice())
+        defer { fixture.cleanup() }
+        let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 512, height: 512))
+        let preview = try XCTUnwrap(PenTipPreview(canvas: canvas, renderer: fixture.renderer))
+        let point = CGPoint(x: 100, y: 100)
+        let layer = try XCTUnwrap(canvas.layer.sublayers?.first as? CAMetalLayer)
+        preview.begin(at: point, timestamp: 1)
+        XCTAssertTrue(layer.isHidden)
+        let camera = CanvasCamera(offset: .zero, zoom: 1)
+        preview.prepare(camera: camera, page: fixture.page0, origin: .zero, recorder: nil)
+        for (time, arrival) in [(1.01, 1.017), (1.009, 1.019), (1.03, 1.02)] {
+            preview.draw(
+                at: point, contact: .init(point: [100, 100], time: time, force: 0.5),
+                arrival: arrival, camera: camera, page: fixture.page0,
+                origin: .zero, predict: true
+            )
+        }
+        XCTAssertEqual(preview.sampleTime, 1.01)
+        XCTAssertEqual(preview.arrivalTime, 1.017)
+        preview.finishDispatch()
+        preview.prepare(camera: camera, page: fixture.page0, origin: .zero, recorder: nil)
+        preview.end()
+        XCTAssertFalse(preview.isActive)
+        XCTAssertTrue(layer.isHidden)
+        XCTAssertEqual(preview.arrivalTime, 0)
+        preview.begin(at: point, timestamp: 2)
+        preview.prepare(camera: camera, page: fixture.page0, origin: .zero, recorder: nil)
+        preview.detach()
+        XCTAssertNil(layer.superlayer)
+        // Detach stops acquisition, giving a deterministic miss with no GPU contention.
+        preview.begin(at: point, timestamp: 3)
+        layer.isHidden = false
+        let recorder = PencilLatencyRecorder(requestedInputMode: .uiUpdateLinkLowLatency, activeFrameLoopLabel: "test")
+        preview.prepare(camera: camera, page: fixture.page0, origin: .zero, recorder: recorder)
+        XCTAssertTrue(layer.isHidden)
+        preview.end()
+    }
+    #endif
+
+    func testShadowBandsCoverEdgesOnceAndSkipOpaqueInterior() {
+        var shadow = PaperShadowUniforms(
+            viewportSize: [100, 100], pageOriginScreen: [10.25, 10.25], pageSizeScreen: [80, 80],
+            shadowColor: .zero, borderColor: .zero, shadowRadius: 22, shadowOffsetY: 4,
+            cornerRadius: 0, borderWidth: 1
+        )
+        func bands() -> [CGRect] {
+            var result: [CGRect] = []
+            shadow.forEachShadowBand(width: 200, height: 200) { band in
+                result.append(CGRect(x: band.x, y: band.y, width: band.width, height: band.height))
+            }
+            return result
+        }
+        let viewport = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let edges = bands()
+        XCTAssertEqual(edges.count, 4)
+        for (index, edge) in edges.enumerated() {
+            XCTAssertTrue(viewport.contains(edge))
+            XCTAssertFalse(edge.isEmpty)
+            XCTAssertFalse(edge.contains(CGPoint(x: 100, y: 100)))
+            for other in edges.prefix(index) {
+                XCTAssertFalse(other.intersects(edge))
+            }
+        }
+        for point in [CGPoint(x: 21, y: 100), CGPoint(x: 180, y: 100),
+                      CGPoint(x: 100, y: 21), CGPoint(x: 100, y: 180)] {
+            XCTAssertTrue(edges.contains { $0.contains(point) })
+        }
+        shadow.pageOriginScreen = [-50, -50]
+        shadow.pageSizeScreen = [200, 200]
+        XCTAssertTrue(bands().isEmpty)
+        shadow.pageOriginScreen = [10, 10]
+        shadow.pageSizeScreen = [5, 5]
+        XCTAssertEqual(bands(), [viewport])
+    }
+
     func testLongPageStackFindsVisibleRowsAndKeepsGapTiesOnPreviousPage() throws {
         let fixture = try makeFixture(device: requireMetalDevice())
         defer { fixture.cleanup() }
@@ -67,6 +144,198 @@ final class PDFRendererRegressionTests: XCTestCase {
         let target = makeOffscreenTexture(device: device, width: 612, height: 792)
         let recovered = renderer.renderOffscreen(into: target, state: frame)
         XCTAssertFalse(recovered.deferredForGPU)
+    }
+
+    func testPaperChangeRefreshesAllTilesWhenInterruptedBeforePresentation() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        paper.template = .blank
+        paper.paperSurface = .warmAlabaster
+        let target = makeOffscreenTexture(device: device, width: 1224, height: 1584)
+        var state = makeFrameState(page: paper, bridge: fixture.bridge)
+        state.contentScale = 2
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertGreaterThan(readPixel(target, x: 1190, y: 1550).r, 240)
+
+        // The first frame after a touch may have no reveal mask left to hide old tiles.
+        state.page.paperSurface = .warmCharcoalDark
+        renderer.tileCache.invalidatePage(paper.id, requiresImmediateRefresh: true)
+        let frame = renderer.renderOffscreen(into: target, state: state)
+        XCTAssertGreaterThan(frame.dirtyTileCount, 2)
+        XCTAssertFalse(frame.hasRemainingDirtyTiles)
+        for y in [30, 600, 1100, 1550] {
+            for x in [30, 600, 1190] {
+                XCTAssertLessThan(readPixel(target, x: x, y: y).r, 40)
+            }
+        }
+    }
+
+    func testPaperRevealPreservesRetinaHandwritingOutsideTheBloom() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        let bridge = fixture.bridge
+        var paper = fixture.page0
+        paper.pdfAssetId = nil
+        paper.pdfPageIndex = nil
+        paper.template = .ruledStandard
+        paper.paperSurface = .warmAlabaster
+        bridge.setBrush(ToolSettings().toCBrushConfig(for: paper.paperSurface))
+        for stroke in HandwritingReplay().strokes {
+            _ = bridge.strokeBegin(stroke.samples[0])
+            _ = bridge.strokeAppend(Array(stroke.samples.dropFirst()))
+            _ = bridge.strokeEnd()
+        }
+        let width = 1224, height = 1584
+        let target = makeOffscreenTexture(device: device, width: width, height: height)
+        var state = makeFrameState(page: paper, bridge: bridge)
+        state.contentScale = 2
+        renderer.renderOffscreen(into: target, state: state)
+        func fineDetail() -> [RGBA8] {
+            stride(from: 880, through: 1160, by: 2).map { readPixel(target, x: 320, y: $0) }
+        }
+        let original = fineDetail()
+        XCTAssertTrue(original.contains { $0.r < 100 })
+        let capture = try XCTUnwrap(renderer.capturePaper(in: state, pages: [paper.id],
+                                                        destination: .warmCharcoalDark, reduceMotion: false))
+        XCTAssertEqual(NotatorTokens.Motion.paperBloom, 0.84, accuracy: 0.001)
+        XCTAssertEqual(capture.progress(at: capture.started + NotatorTokens.Motion.paperBloom / 2), 0.5, accuracy: 0.01)
+        XCTAssertEqual(capture.previous.width, width)
+        XCTAssertEqual(capture.previous.height, height)
+        state.paperReveal = capture
+        state.page.paperSurface = .warmCharcoalDark
+        renderer.tileCache.invalidatePage(paper.id)
+        for frame in [0, 7, 30, Int(ceil(NotatorTokens.Motion.paperBloom * 60))] {
+            state.currentTime = capture.started + Double(frame) / 60
+            let metrics = renderer.renderOffscreen(into: target, state: state)
+            if frame > 0 { XCTAssertEqual(metrics.dirtyTileCount, 0) }
+            if frame == 7 {
+                let differences = zip(original, fineDetail()).map { $0.maxChannelDelta(from: $1) }
+                XCTAssertLessThanOrEqual(try XCTUnwrap(differences.max()), 1)
+            }
+            guard frame == 30 else { continue }
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ))
+            target.getBytes(try XCTUnwrap(context.data), bytesPerRow: width * 4,
+                            from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            let proof = XCTAttachment(image: UIImage(cgImage: try XCTUnwrap(context.makeImage())))
+            proof.name = "Paper-\(frame)"
+            proof.lifetime = .keepAlways
+            add(proof)
+        }
+    }
+
+    func testPaperRevealMovesAsOneSheetAndRetargetsWithoutFlashing() async throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        let target = makeOffscreenTexture(device: device, width: 640, height: 800)
+        var page = fixture.page0
+        _ = try await loadBaseTexture(page: page, renderer: renderer)
+        var state = makeFrameState(page: page, viewSize: CGSize(width: 640, height: 800), bridge: fixture.bridge)
+        renderer.renderOffscreen(into: target, state: state)
+        let oldDesk = readPixel(target, x: 630, y: 420)
+        func red(_ y: Int) -> UInt8 { readPixel(target, x: 370, y: y).r }
+        XCTAssertGreaterThan(red(120), 248)
+        let first = try XCTUnwrap(renderer.capturePaper(in: state, pages: [page.id],
+                                                        destination: .warmCharcoalDark, reduceMotion: false))
+        page.paperSurface = .warmCharcoalDark
+        state.page = page
+        state.paperReveal = first
+        renderer.tileCache.invalidatePage(page.id)
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertGreaterThan(red(120), 248)
+        state.currentTime += NotatorTokens.Motion.paperBloom / 2
+        let mid = renderer.renderOffscreen(into: target, state: state)
+        XCTAssertEqual(mid.dirtyTileCount, 0)
+        XCTAssertLessThan(red(120), 40)
+        XCTAssertGreaterThan(readPixel(target, x: 160, y: 125).r, 245, "PDF text must invert with its paper")
+        XCTAssertGreaterThan(red(690), 248)
+        XCTAssertEqual(readPixel(target, x: 630, y: 420), oldDesk)
+        // A second choice must preserve the whole composite, including the feathered edge.
+        let points = stride(from: 1, to: 792, by: 9).flatMap { y in
+            stride(from: 1, to: 612, by: 9).map { x in (x, y) }
+        }
+        let front = points.map { readPixel(target, x: $0.0, y: $0.1) }
+        XCTAssertGreaterThan(front.filter { $0.r < 80 }.count, points.count / 5)
+        XCTAssertGreaterThan(front.filter { $0.r > 210 }.count, points.count / 5)
+
+        let next = try XCTUnwrap(renderer.capturePaper(in: state, pages: [page.id],
+                                                       destination: .sepia, reduceMotion: false))
+        state.paperReveal = next
+        state.page.paperSurface = .sepia
+        renderer.tileCache.invalidatePage(page.id)
+        renderer.renderOffscreen(into: target, state: state)
+        let delta = zip(points, front).map { point, pixel in
+            readPixel(target, x: point.0, y: point.1).maxChannelDelta(from: pixel)
+        }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(delta.max()), 2)
+        state.currentTime += NotatorTokens.Motion.paperBloom
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertEqual(Int(red(120)), 242, accuracy: 2)
+        XCTAssertEqual(red(120), red(690))
+
+        state.paperReveal = try XCTUnwrap(renderer.capturePaper(in: state, pages: [page.id],
+                                                               destination: .warmCharcoalDark, reduceMotion: true))
+        state.page.paperSurface = .warmCharcoalDark
+        state.currentTime += 0.07
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertEqual(Int(red(120)), 136, accuracy: 3)
+        XCTAssertEqual(red(120), red(690))
+    }
+
+    func testPaperBloomCrossesVisibleStackOnceAndLeavesGutterUntouched() throws {
+        let device = try requireMetalDevice()
+        let fixture = try makeFixture(device: device)
+        defer { fixture.cleanup() }
+        let renderer = fixture.renderer
+        let target = makeOffscreenTexture(device: device, width: 612, height: 840)
+        var pages = [fixture.page0, PageSummary(id: "next", notebookId: fixture.notebookId, pageIndex: 1)]
+        for i in pages.indices {
+            pages[i].pdfAssetId = nil
+            pages[i].pdfPageIndex = nil
+            pages[i].template = .blank
+            pages[i].paperSurface = .warmAlabaster
+        }
+        func layouts() -> [PageLayoutFrame] {
+            pages.indices.map { i in
+                PageLayoutFrame(page: pages[i], docFrame: CGRect(x: 0, y: i * 816, width: 612, height: 792), index: i)
+            }
+        }
+        var state = makeFrameState(page: pages[0], camera: CanvasCamera(offset: CGPoint(x: 0, y: -384)),
+                                   viewSize: CGSize(width: 612, height: 840), bridge: fixture.bridge)
+        state.pageLayouts = layouts()
+        renderer.renderOffscreen(into: target, state: state)
+        func pixel(_ y: Int) -> RGBA8 { readPixel(target, x: 282, y: y) }
+        let gutter = pixel(420)
+        let capture = try XCTUnwrap(renderer.capturePaper(in: state, pages: Set(pages.map(\.id)),
+                                                        destination: .warmCharcoalDark, reduceMotion: false))
+        for i in pages.indices {
+            pages[i].paperSurface = .warmCharcoalDark
+            renderer.tileCache.invalidatePage(pages[i].id, requiresImmediateRefresh: true)
+        }
+        state.page = pages[0]
+        state.pageLayouts = layouts()
+        state.paperReveal = capture
+        state.currentTime = capture.started + NotatorTokens.Motion.paperBloom * 0.22
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertLessThan(pixel(225).r, 40)
+        XCTAssertGreaterThan(pixel(540).r, 240, "The lower page must not spawn a second bloom")
+        XCTAssertEqual(pixel(420), gutter)
+        state.currentTime = capture.started + NotatorTokens.Motion.paperBloom * 0.65
+        renderer.renderOffscreen(into: target, state: state)
+        XCTAssertLessThan(pixel(540).r, 40)
+        XCTAssertEqual(pixel(420), gutter)
     }
 
     // MARK: - Cold vs Warm Edit PDF Rasterization & Blend Tests
@@ -1093,13 +1362,19 @@ final class PDFRendererRegressionTests: XCTestCase {
         var prediction = makeSample(x: 272, y: 240, t: 1.34)
         prediction.is_predicted = 1
         XCTAssertGreaterThan(bridge.strokeSetPredicted([prediction]).predicted_vertex_count, 0)
-        _ = fixture.renderer.renderOffscreen(into: target, state: frame)
+        frame.isWriting = true
+        let first = fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertGreaterThan(first.annotationQueries, 0)
         let live = tone(120..<230)
         XCTAssertGreaterThan(live, 40)
         XCTAssertLessThan(live, 195)
         let seam = tone(257..<263)
         XCTAssertEqual(seam, live, accuracy: 26)
+        let repeated = fixture.renderer.renderOffscreen(into: target, state: frame)
+        XCTAssertEqual(repeated.annotationQueries, 0, "Live graphite should reuse empty committed ink layers")
+        XCTAssertEqual(tone(120..<230), live, accuracy: 1)
         let commit = bridge.strokeEnd()
+        frame.isWriting = false
         frame.fastStampPageId = page.id
         frame.fastStampDirtyRect = commit.dirty_rect.cgRect
         _ = fixture.renderer.renderOffscreen(into: target, state: frame)

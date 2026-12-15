@@ -40,7 +40,8 @@ struct MovablePenDock: View {
     }
 
     private var reposition: some Gesture {
-        DragGesture(minimumDistance: 5, coordinateSpace: .named("NotatorChrome"))
+        // Contacts inside the slop stay taps or eraser holds, even when a quick tap slides.
+        DragGesture(minimumDistance: EraserDockTarget.contactSlop, coordinateSpace: .named("NotatorChrome"))
             .updating($drag) { value, state, transaction in
                 guard !store.isUsingTemporaryEraser else { return }
                 transaction.animation = nil
@@ -87,6 +88,7 @@ struct FloatingPenDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Namespace private var dockNamespace
+    @State private var isEraserPressed = false
 
     private var isHorizontal: Bool { edge.isHorizontal }
     private var currentSurface: NotatorTokens.PaperSurface {
@@ -176,6 +178,7 @@ struct FloatingPenDock: View {
                     .foregroundStyle(NotatorTokens.inkSecondary)
                     .frame(width: 44, height: 44)
             }
+            .menuOrder(.fixed)
             .accessibilityLabel("More pinned pens")
         }
     }
@@ -207,6 +210,7 @@ struct FloatingPenDock: View {
         let isActive = store.toolSettings.activeTool == tool
         let cancelSpace = tool == .lasso && store.spaceInsertionPageID != nil
         let showRulerDot = isActive && store.toolSettings.isRulerVisible && (tool == .pen || tool == .pencil || tool == .highlighter)
+        let isPressed = tool == .eraser && isEraserPressed
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
                 store.selectTool(tool)
@@ -229,9 +233,13 @@ struct FloatingPenDock: View {
                             enabled: !reduceMotion
                         ))
                 }
-                Image(systemName: cancelSpace ? "xmark" : tool.symbolName)
-                    .font(.system(size: 19, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
+                if cancelSpace {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(NotatorTokens.accentText)
+                } else {
+                    ToolGlyph(tool: tool, selected: isActive, eraserContact: isPressed)
+                }
 
                 if showRulerDot {
                     Circle()
@@ -243,10 +251,10 @@ struct FloatingPenDock: View {
             .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(NotatorPressButtonStyle())
+        .buttonStyle(InstrumentPressStyle())
         .overlay {
             if tool == .eraser {
-                EraserDockTarget(store: store, reduceMotion: reduceMotion)
+                EraserDockTarget(store: store, reduceMotion: reduceMotion) { isEraserPressed = $0 }
                     .accessibilityHidden(true)
             }
         }
@@ -260,24 +268,7 @@ struct FloatingPenDock: View {
     private func quickColorDot(slot: Int) -> some View {
         let settings = colorSettings
         let isSelected = !showsPresets || (settings.selectedQuickColorSlot == slot && settings.activeTool != .eraser)
-        let dotColor: Color
-        let name: String
-
-        if settings.activeTool == .highlighter {
-            let index = showsPresets ? slot : settings.selectedHighlighterIndex
-            let swatch = NotatorTokens.highlighterSwatches[min(max(index, 0), NotatorTokens.highlighterSwatches.count - 1)]
-            dotColor = swatch.color(for: currentSurface)
-            name = swatch.name
-        } else if let rgba = settings.customInkRGBA8, !showsPresets || settings.selectedQuickColorSlot == slot {
-            dotColor = Color.fromPackedRGBA8(rgba)
-            name = "Custom Ink"
-        } else {
-            let indices = settings.quickInkIndices
-            let index = showsPresets && indices.indices.contains(slot) ? indices[slot] : settings.selectedInkSwatchIndex
-            let swatch = NotatorTokens.inkSwatches[min(max(index, 0), NotatorTokens.inkSwatches.count - 1)]
-            dotColor = swatch.color(for: currentSurface)
-            name = swatch.name
-        }
+        let (dotColor, name) = settings.quickColor(slot: slot, on: currentSurface, currentOnly: !showsPresets)
 
         return Button {
             withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
@@ -366,15 +357,20 @@ struct FloatingPenDock: View {
 // Keep the hold local to the 44 pt dock target. UIKit can distinguish a finger
 // from Pencil and reject palm-sized contacts before starting the hold timer.
 struct EraserDockTarget: UIViewRepresentable {
+    static let contactSlop: CGFloat = 12
+
     let store: NotatorStore
     let reduceMotion: Bool
+    var onPress: (Bool) -> Void = { _ in }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    func makeUIView(context: Context) -> PressView {
+        let view = PressView()
+        view.onPress = onPress
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap))
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:)))
+        hold.cancelsTouchesInView = false
         hold.minimumPressDuration = 0.28
-        hold.allowableMovement = 12
+        hold.allowableMovement = Self.contactSlop
         hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tap.delegate = context.coordinator
         hold.delegate = context.coordinator
@@ -386,12 +382,32 @@ struct EraserDockTarget: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(store: store, reduceMotion: reduceMotion) }
 
-    func updateUIView(_ view: UIView, context: Context) {
+    func updateUIView(_ view: PressView, context: Context) {
+        view.onPress = onPress
         context.coordinator.reduceMotion = reduceMotion
     }
 
-    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+    static func dismantleUIView(_ view: PressView, coordinator: Coordinator) {
         coordinator.store.endTemporaryEraser()
+    }
+
+    final class PressView: UIView {
+        var onPress: (Bool) -> Void = { _ in }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesBegan(touches, with: event)
+            onPress(true)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            onPress(false)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            onPress(false)
+        }
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {

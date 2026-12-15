@@ -70,25 +70,25 @@ public enum NotatorTokens {
         public static let tagPill = Font.system(.footnote, design: .default)
     }
 
-    // MARK: - Perceptual Springs & Accessibility Motion (<260ms Snappy UI)
+    // MARK: - Motion and accessibility
 
     public enum Motion {
+        // A deliberate full-page color change never holds up drawing or navigation.
+        static let paperBloom: TimeInterval = 0.84
+        static let paperDissolve: TimeInterval = 0.14
+
         static let notebookOpen = 0.24
         static let notebookClose = 0.20
         static let notebookCurve = (CGPoint(x: 0.32, y: 0.72), CGPoint(x: 0, y: 1))
 
-        /// Popover emergence & cross-morph glide (critically damped, zero overshoot).
+        /// Each card emerges from its trigger.
         public static func popoverIn(reduceMotion: Bool) -> Animation {
-            reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(duration: 0.20, bounce: 0.0)
+            feedback(reduceMotion ? 0.14 : 0.20)
         }
 
         /// Popover dismissal — snappier than entry.
         public static func popoverOut(reduceMotion: Bool) -> Animation {
-            reduceMotion
-                ? .easeOut(duration: 0.11)
-                : .easeOut(duration: 0.14)
+            feedback(reduceMotion ? 0.11 : 0.14)
         }
 
         /// General chrome transitions (focus mode, sidebar split toggle).
@@ -105,16 +105,16 @@ public enum NotatorTokens {
                 : .spring(duration: 0.18, bounce: 0.0)
         }
 
-        /// Immediate pointer-down compression.
-        public static func pressDown(reduceMotion: Bool) -> Animation {
-            .easeOut(duration: 0.11)
+        private static func feedback(_ duration: TimeInterval) -> Animation {
+            .timingCurve(0.23, 1, 0.32, 1, duration: duration)
         }
 
-        /// Pointer-up release spring.
+        public static func pressDown(reduceMotion: Bool) -> Animation {
+            feedback(reduceMotion ? 0.12 : 0.10)
+        }
+
         public static func pressUp(reduceMotion: Bool) -> Animation {
-            reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(duration: 0.20, bounce: 0.0)
+            feedback(reduceMotion ? 0.14 : 0.16)
         }
 
         /// Portrait interactive drawer settle.
@@ -465,6 +465,7 @@ public struct FloatingPillModifier: ViewModifier {
                 // High-opacity warm Claude surface avoids live CABackdropLayer Gaussian blur passes
                 // over the 120Hz CAMetalLayer while preserving refined depth and contrast.
                 shape.fill(reduceTransparency ? NotatorTokens.surfaceSidebar : NotatorTokens.surfacePill)
+                    .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -475,7 +476,6 @@ public struct FloatingPillModifier: ViewModifier {
                         lineWidth: contrast == .increased ? 1.5 : NotatorTokens.Layout.hairlineWidth
                     )
             }
-            .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
     }
 }
 
@@ -492,6 +492,7 @@ public struct SolidPopoverSurfaceModifier: ViewModifier {
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(NotatorTokens.surfacePopover)
+                    .shadow(color: Color.black.opacity(0.14), radius: 18, x: 0, y: 8)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -502,7 +503,6 @@ public struct SolidPopoverSurfaceModifier: ViewModifier {
                         lineWidth: contrast == .increased ? 1.5 : NotatorTokens.Layout.hairlineWidth
                     )
             }
-            .shadow(color: Color.black.opacity(0.14), radius: 18, x: 0, y: 8)
     }
 }
 

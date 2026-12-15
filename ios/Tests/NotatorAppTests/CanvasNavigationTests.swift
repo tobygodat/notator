@@ -189,6 +189,40 @@ final class CanvasNavigationTests: XCTestCase {
         }
     }
 
+    func testChangingSelectionWithSharedPagesStillAppliesLaterLayoutEdits() throws {
+        try withNotebook { store in
+            store.addPageToActiveNotebook()
+            let view = try canvas(store)
+            var pages = try XCTUnwrap(store.activeNotebook).pages
+            view.updateDocument(pages: pages, activePage: pages[0])
+            view.updateDocument(pages: pages, activePage: pages[1])
+            XCTAssertEqual(view.currentPage, pages[1])
+
+            pages[0].rightMarginPoints += 80
+            view.updateDocument(pages: pages, activePage: pages[1])
+            XCTAssertEqual(view.pageLayouts[0].docFrame.width, CGFloat(pages[0].canvasWidthPoints))
+            XCTAssertEqual(view.currentPage, pages[1])
+        }
+    }
+
+    func testHoldToSnapUsesLastMoveAndCancelsOnLift() async throws {
+        let timer = HoldToSnapTimer()
+        var fires: [DispatchTime] = []
+        timer.onHold = { fires.append(.now()) }
+        timer.restart()
+        try await Task.sleep(for: .milliseconds(150))
+        let lastMove = DispatchTime.now()
+        timer.restart()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(fires.count, 1)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(fires.first), lastMove + .milliseconds(350))
+
+        timer.restart()
+        timer.cancel()
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(fires.count, 1)
+    }
+
     func testDeferredViewportChangesSurviveInputAndDocumentRefresh() throws {
         for refresh in [false, true] {
             try withNotebook { store in
@@ -351,12 +385,48 @@ final class CanvasNavigationTests: XCTestCase {
         }
     }
 
+    func testStoppingPageJumpKeepsSelectionOnVisiblePage() throws {
+        try XCTSkipIf(UIAccessibility.isReduceMotionEnabled, "Page jumps are immediate with Reduce Motion")
+        try withNotebook { store in
+            store.addPageToActiveNotebook()
+            store.selectPage(at: 0)
+            let view = try canvas(store)
+            view.scrollToPage(at: 0, animated: false)
+            let visible = view.currentPage
+            let start = view.camera.offset
+            store.selectPage(at: 1)
+            XCTAssertTrue(view.isCameraPhysicsActive)
+            XCTAssertEqual(store.activePageIndex, 1)
+
+            let finger = Finger()
+            finger.point = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            view.touchesBegan([finger], with: nil)
+            view.touchesEnded([finger], with: nil)
+
+            XCTAssertFalse(view.isCameraPhysicsActive)
+            XCTAssertEqual(view.camera.offset, start)
+            XCTAssertEqual(view.currentPage, visible)
+            XCTAssertEqual(store.activePage, visible)
+        }
+    }
+
     func testTapDuringZoomBounceRestartsRecoveryOnLift() throws {
         try withNotebook { store in
             let view = try canvas(store)
-            let window = UIWindow(frame: view.frame)
-            window.addSubview(view)
-            defer { view.removeFromSuperview() }
+            // A view-bound UIUpdateLink receives ticks only in a visible scene.
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            let host = UIViewController()
+            window.rootViewController = host
+            host.view.addSubview(view)
+            window.isHidden = false
+            defer {
+                view.removeFromSuperview()
+                window.isHidden = true
+            }
+            window.layoutIfNeeded()
+            host.view.layoutIfNeeded()
+            view.layoutIfNeeded()
             let initialZoom = view.camera.zoom
             let pinch = Pinch()
             let action = NSSelectorFromString("handlePinch:")

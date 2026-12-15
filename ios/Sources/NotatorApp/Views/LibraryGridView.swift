@@ -10,6 +10,8 @@ struct LibraryGridView: View {
     var onOpenNotebook: (String, CGRect) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.colorSchemeContrast) private var contrast
     @Namespace private var layoutModeNamespace
     @State private var renamingNotebook: NotebookItem? = nil
     @State private var renameDraft: String = ""
@@ -17,6 +19,24 @@ struct LibraryGridView: View {
     @State private var newTagDraft: String = ""
     @State private var deletingNotebook: NotebookItem? = nil
     @State private var shareSheetURL: IdentifiableURL? = nil
+
+    private var cardBorderColor: Color {
+        contrast == .increased ? NotatorTokens.borderHairlineHighContrast : NotatorTokens.borderHairline
+    }
+
+    private var cardBorderWidth: CGFloat {
+        contrast == .increased ? 1.5 : NotatorTokens.Layout.hairlineWidth
+    }
+
+    nonisolated static func gridColumnCount(for width: CGFloat) -> Int {
+        if width >= 1020 {
+            4
+        } else if width >= 700 {
+            3
+        } else {
+            2
+        }
+    }
 
     private var headerTitle: String {
         switch store.activeFilter {
@@ -34,55 +54,56 @@ struct LibraryGridView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    if reservesSidebarToggle {
-                        Color.clear.frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
-                    }
-
-                    Text(headerTitle)
-                        .font(NotatorTokens.Typography.libraryHeader)
-                        .tracking(-0.3)
-                        .foregroundStyle(NotatorTokens.inkPrimary)
-                        .lineLimit(1)
-                        .modifier(WorkspaceTitleReveal())
-                        .id(store.activeFilter)
-
-                    Spacer()
-
-                    // Grid / List liquid segmented pill
-                    HStack(spacing: 2) {
-                        layoutToggleButton(mode: .grid, symbol: "square.grid.2x2")
-                        layoutToggleButton(mode: .list, symbol: "list.bullet")
-                    }
-                    .padding(4)
-                    .frame(height: NotatorTokens.Layout.topPillHeight)
-                    .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if reservesSidebarToggle {
+                    Color.clear.frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
                 }
-                .padding(.horizontal, NotatorTokens.Layout.chromeInset)
-                .padding(.top, NotatorTokens.Layout.chromeInset)
-                .padding(.bottom, 16)
 
-                if store.notebooks.isEmpty {
-                    emptyLibraryState
-                } else {
-                    ScrollViewReader { proxy in
-                        Group {
-                            if store.layoutMode == .grid {
-                                gridBody(width: geo.size.width)
-                            } else {
-                                listBody
+                Text(headerTitle)
+                    .font(NotatorTokens.Typography.libraryHeader)
+                    .tracking(-0.3)
+                    .foregroundStyle(NotatorTokens.inkPrimary)
+                    .lineLimit(1)
+                    .id(store.activeFilter)
+
+                Spacer()
+
+                // Grid / List liquid segmented pill
+                HStack(spacing: 0) {
+                    layoutToggleButton(mode: .grid, symbol: "square.grid.2x2")
+                    layoutToggleButton(mode: .list, symbol: "list.bullet")
+                }
+                .animation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion), value: store.layoutMode)
+                .padding(.horizontal, 2)
+                .frame(height: NotatorTokens.Layout.topPillHeight)
+                .floatingPillSurface(cornerRadius: NotatorTokens.Layout.topPillRadius)
+            }
+            .padding(.horizontal, NotatorTokens.Layout.chromeInset)
+            .padding(.top, NotatorTokens.Layout.chromeInset)
+            .padding(.bottom, 16)
+
+            if store.notebooks.isEmpty {
+                emptyLibraryState
+            } else {
+                ScrollViewReader { proxy in
+                    Group {
+                        if store.layoutMode == .grid {
+                            GeometryReader { geometry in
+                                gridBody(columnCount: Self.gridColumnCount(for: geometry.size.width))
                             }
+                        } else {
+                            listBody
                         }
-                        .onAppear {
-                            if let id = store.notebookZoom.returnID { proxy.scrollTo(id) }
-                        }
+                    }
+                    .onAppear {
+                        if let id = store.notebookZoom.returnID { proxy.scrollTo(id) }
                     }
                 }
             }
-            .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(NotatorTokens.surfaceDesk.ignoresSafeArea())
         .alert("Rename Note", isPresented: Binding(
             get: { renamingNotebook != nil },
             set: { if !$0 { renamingNotebook = nil } }
@@ -134,26 +155,37 @@ struct LibraryGridView: View {
 
     private func layoutToggleButton(mode: LibraryLayoutMode, symbol: String) -> some View {
         let active = store.layoutMode == mode
+        let emphasizeSelection = contrast == .increased || differentiateWithoutColor
         return Button {
-            withAnimation(NotatorTokens.Motion.micro(reduceMotion: reduceMotion)) {
-                store.layoutMode = mode
-            }
+            guard !active else { return }
+            store.layoutMode = mode
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(active ? NotatorTokens.accentPrimary : NotatorTokens.inkSecondary)
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .background {
                     if active {
                         Capsule()
                             .fill(NotatorTokens.accentSubtle)
+                            .overlay {
+                                if emphasizeSelection {
+                                    Capsule()
+                                        .strokeBorder(
+                                            NotatorTokens.accentPrimary,
+                                            lineWidth: contrast == .increased ? 1.5 : 1
+                                        )
+                                }
+                            }
                             .modifier(OptionalMatchedGeometry(
                                 id: "layoutModePill",
                                 namespace: layoutModeNamespace,
                                 enabled: !reduceMotion
                             ))
+                            .padding(2)
                     }
                 }
+                .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(NotatorPressButtonStyle())
@@ -163,14 +195,7 @@ struct LibraryGridView: View {
 
     // MARK: - Grid Layout (3-4 cols landscape / 2-3 portrait, 16pt gutter)
 
-    private func gridBody(width: CGFloat) -> some View {
-        let columnCount: Int = if width >= 1020 {
-            4
-        } else if width >= 700 {
-            3
-        } else {
-            2
-        }
+    private func gridBody(columnCount: Int) -> some View {
         let columns = Array(
             repeating: GridItem(.flexible(), spacing: NotatorTokens.Layout.gridGutter),
             count: columnCount
@@ -186,11 +211,13 @@ struct LibraryGridView: View {
             .padding(.top, 4)
             .padding(.bottom, 32)
         }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func notebookGridCard(_ notebook: NotebookItem) -> some View {
         let aspect = CGFloat(notebook.firstPageWidthPt / max(notebook.firstPageHeightPt, 1))
-        return NotebookButton(id: notebook.id, zoom: store.notebookZoom, open: onOpenNotebook) { track in
+        let metadata = notebook.metadataSummary
+        return NotebookButton(id: notebook.id, radius: NotatorTokens.Layout.cardRadius, zoom: store.notebookZoom, open: onOpenNotebook) { track in
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topTrailing) {
                     PageVectorThumbnailView(
@@ -204,17 +231,18 @@ struct LibraryGridView: View {
                     .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous)
-                            .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
+                            .strokeBorder(cardBorderColor, lineWidth: cardBorderWidth)
                     )
                     .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 3)
 
                     if notebook.isPinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(NotatorTokens.accentPrimary)
                             .padding(7)
                             .background(Circle().fill(NotatorTokens.surfacePopover.opacity(0.95)))
                             .padding(8)
+                            .accessibilityHidden(true)
                     }
                 }
 
@@ -226,7 +254,7 @@ struct LibraryGridView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text(notebook.metadataSummary)
+                    Text(metadata)
                         .font(NotatorTokens.Typography.metadata)
                         .foregroundStyle(NotatorTokens.inkSecondary)
                         .lineLimit(1)
@@ -236,6 +264,7 @@ struct LibraryGridView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NotatorPressButtonStyle(scale: 0.98))
+        .accessibilityLabel(notebookAccessibilityLabel(for: notebook, metadata: metadata))
         .contextMenu { notebookContextMenu(notebook) }
     }
 
@@ -245,7 +274,8 @@ struct LibraryGridView: View {
         ScrollView {
             LazyVStack(spacing: 1) {
                 ForEach(store.notebooks) { notebook in
-                    NotebookButton(id: notebook.id, zoom: store.notebookZoom, open: onOpenNotebook) { track in
+                    let metadata = notebook.metadataSummary
+                    NotebookButton(id: notebook.id, radius: 5, zoom: store.notebookZoom, open: onOpenNotebook) { track in
                         HStack(spacing: 12) {
                             let thumbW: CGFloat = notebook.isFirstPageLandscape ? 46 : 36
                             let thumbH: CGFloat = notebook.isFirstPageLandscape ? 34 : 46
@@ -260,7 +290,7 @@ struct LibraryGridView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
+                                    .strokeBorder(cardBorderColor, lineWidth: cardBorderWidth)
                             )
                             .frame(width: 46, height: 46)
 
@@ -268,35 +298,48 @@ struct LibraryGridView: View {
                                 .font(NotatorTokens.Typography.cardTitle)
                                 .foregroundStyle(NotatorTokens.inkPrimary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
 
                             if notebook.isPinned {
                                 Image(systemName: "pin.fill")
                                     .font(.footnote)
                                     .foregroundStyle(NotatorTokens.accentPrimary)
+                                    .accessibilityHidden(true)
                             }
 
                             Spacer()
 
-                            Text(notebook.metadataSummary)
+                            Text(metadata)
                                 .font(NotatorTokens.Typography.metadata)
                                 .foregroundStyle(NotatorTokens.inkSecondary)
+                                .lineLimit(1)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(NotatorTokens.surfaceSidebar)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(NotatorRowPressStyle(cornerRadius: 0))
+                    .background(NotatorTokens.surfaceSidebar)
+                    .accessibilityLabel(notebookAccessibilityLabel(for: notebook, metadata: metadata))
                     .contextMenu { notebookContextMenu(notebook) }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: NotatorTokens.Layout.cardRadius, style: .continuous)
-                    .strokeBorder(NotatorTokens.borderHairline, lineWidth: 1)
+                    .strokeBorder(cardBorderColor, lineWidth: cardBorderWidth)
             )
             .padding(.horizontal, 20)
             .padding(.bottom, 24)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func notebookAccessibilityLabel(for notebook: NotebookItem, metadata: String) -> String {
+        if notebook.isPinned {
+            "\(notebook.title), Pinned, \(metadata)"
+        } else {
+            "\(notebook.title), \(metadata)"
         }
     }
 
@@ -337,20 +380,26 @@ struct LibraryGridView: View {
 
         Menu {
             Button {
-                store.moveNotebook(id: notebook.id, toFolderId: nil)
+                if notebook.folderId != nil {
+                    store.moveNotebook(id: notebook.id, toFolderId: nil)
+                }
             } label: {
-                Label("No Folder", systemImage: "tray")
+                Label("No Folder", systemImage: notebook.folderId == nil ? "checkmark" : "tray")
             }
             ForEach(store.folders) { folder in
+                let isCurrent = notebook.folderId == folder.id
                 Button {
-                    store.moveNotebook(id: notebook.id, toFolderId: folder.id)
+                    if !isCurrent {
+                        store.moveNotebook(id: notebook.id, toFolderId: folder.id)
+                    }
                 } label: {
-                    Label(folder.name, systemImage: "folder")
+                    Label(folder.name, systemImage: isCurrent ? "checkmark" : "folder")
                 }
             }
         } label: {
             Label("Move", systemImage: "folder")
         }
+        .menuOrder(.fixed)
 
         Menu {
             ForEach(store.tags) { tag in
@@ -371,6 +420,7 @@ struct LibraryGridView: View {
         } label: {
             Label("Tag", systemImage: "tag")
         }
+        .menuOrder(.fixed)
 
         Button {
             store.duplicateNotebook(id: notebook.id)
@@ -396,20 +446,29 @@ struct LibraryGridView: View {
     }
 }
 
+/// Stores each cell's latest global thumbnail frame without invalidating SwiftUI body on scroll.
+@MainActor
+private final class FrameBox {
+    var rect: CGRect = .zero
+
+    nonisolated init() {}
+}
+
 private struct NotebookButton<Label: View>: View {
     let id: String
+    let radius: CGFloat
     let zoom: NotebookZoom
     let open: (String, CGRect) -> Void
     @ViewBuilder var label: (@escaping (CGRect) -> Void) -> Label
-    @State private var frame = CGRect.zero
+    @State private var frameBox = FrameBox()
 
     var body: some View {
         Button {
-            open(id, frame)
+            open(id, frameBox.rect)
         } label: {
             label { rect in
-                frame = rect
-                zoom.landIfNeeded(id, frame: rect)
+                frameBox.rect = rect
+                zoom.landIfNeeded(id, frame: rect, radius: radius)
             }
         }
     }

@@ -1,3 +1,4 @@
+import simd
 import CNotatorCore
 import Darwin
 import Foundation
@@ -18,14 +19,14 @@ public enum CanvasInputLoopMode: String, Codable, Sendable, CaseIterable, Identi
 
     public var displayName: String {
         switch self {
-        case .metalDisplayLink: "CAMetalDisplayLink (Default)"
-        case .uiUpdateLinkLowLatency: "UIUpdateLink Low-Latency (A/B)"
+        case .metalDisplayLink: "CAMetalDisplayLink"
+        case .uiUpdateLinkLowLatency: "UIUpdateLink"
         }
     }
 
     public var shortName: String {
         switch self {
-        case .metalDisplayLink: "Default"
+        case .metalDisplayLink: "Metal"
         case .uiUpdateLinkLowLatency: "UIUpdateLink"
         }
     }
@@ -45,12 +46,20 @@ public enum CanvasInputLoopMode: String, Codable, Sendable, CaseIterable, Identi
         #endif
     }
 
+    static func startupMode(
+        override: Self?, saved: String?, isPad: Bool, supportsUIUpdateLink: Bool
+    ) -> Self {
+        guard supportsUIUpdateLink else { return .metalDisplayLink }
+        return override ?? saved.flatMap(Self.init(rawValue:)) ?? (isPad ? .uiUpdateLinkLowLatency : .metalDisplayLink)
+    }
+
     public static var launchOverride: CanvasInputLoopMode? {
         for arg in ProcessInfo.processInfo.arguments {
             if arg == "--input-mode=uiupdatelink" {
                 return .uiUpdateLinkLowLatency
             }
-            if arg == "--input-mode=default" {
+            // Existing A/B scripts use "default" to force the original Metal loop.
+            if arg == "--input-mode=default" || arg == "--input-mode=metal" {
                 return .metalDisplayLink
             }
         }
@@ -1420,6 +1429,11 @@ final class InkBenchmarkRunner {
 
 /// Pre-allocated per-frame accumulator for physical Apple Pencil touch timestamps between renders.
 struct PendingPencilTouchBatch {
+    // A subsequent canvas draw can still present this exact batch. A newer
+    // sample supersedes the match, even when it belongs to the same stroke.
+    var previewSlot: Int?
+    var latestDeliveryTime: CFTimeInterval = 0
+    var drawableWaitUs: Double = 0
     var hasInput: Bool = false
     var strokeSessionId: UInt64 = 0
     var earliestTouchTimestamp: CFTimeInterval = 0
@@ -1429,6 +1443,9 @@ struct PendingPencilTouchBatch {
     var sampleCount: Int = 0
 
     mutating func reset() {
+        previewSlot = nil
+        latestDeliveryTime = 0
+        drawableWaitUs = 0
         hasInput = false
         strokeSessionId = 0
         earliestTouchTimestamp = 0
@@ -1441,6 +1458,7 @@ struct PendingPencilTouchBatch {
     mutating func accumulate(
         earliestTimestamp: CFTimeInterval,
         latestTimestamp: CFTimeInterval,
+        deliveryTime: CFTimeInterval = 0,
         strokeSessionId: UInt64,
         isFirstContactAfterIdle: Bool,
         isFirstContactAfterSave: Bool,
@@ -1449,6 +1467,14 @@ struct PendingPencilTouchBatch {
         guard earliestTimestamp > 0 || latestTimestamp > 0 else { return }
         let e = earliestTimestamp > 0 ? earliestTimestamp : latestTimestamp
         let l = latestTimestamp > 0 ? latestTimestamp : earliestTimestamp
+        if previewSlot != nil {
+            if self.strokeSessionId == strokeSessionId && !isFirstContactAfterIdle && l <= latestTouchTimestamp { return }
+            reset()
+        }
+        // Keep arrival paired with the newest physical sample across a missed drawable.
+        if !hasInput || l > latestTouchTimestamp {
+            latestDeliveryTime = deliveryTime
+        }
         if !hasInput {
             self.hasInput = true
             self.strokeSessionId = strokeSessionId
@@ -1546,8 +1572,84 @@ public struct UIUpdateLinkPhaseDiagnostics: Codable, Sendable, Equatable {
     }
 }
 
+/// Each interval uses timestamps from the same frame. Missing GPU timing stays unmeasured.
+public struct PencilPipelineTiming: Codable, Sendable {
+    public let drawableWaitMs: BenchmarkPercentiles
+    public let submitToGPUStartMs: BenchmarkPercentiles
+    public let gpuDurationMs: BenchmarkPercentiles
+    public let gpuEndToPresentedMs: BenchmarkPercentiles
+    public let recoveredFirstContacts: Int
+    public let lowLatencyRequestedUpdates: Int
+    public let immediatePresentationRequestedUpdates: Int
+    public var touchToDeliveryMs: BenchmarkPercentiles?
+    public var deliveryToSubmitMs: BenchmarkPercentiles?
+    public var continuousUnderTarget: Int?
+    public var previewSubmissions: Int?
+    public var continuousUnder8_33Ms: Int?
+    public var previewComparison: PencilPreviewComparison?
+    #if NOTATOR_PEN_PREVIEW
+    public var previewDispatch: PenPreviewDispatch?
+    public var previewArrivals: PenPreviewArrivals?
+    public var previewRawGapPt: BenchmarkPercentiles?
+    public var previewTipErrorPt: BenchmarkPercentiles?
+    public var previewWorseByOverOnePt: Int?
+    #endif
+}
+
+/// Each entry refers to one physical batch, even when two layers display it.
+/// A later canvas frame with a different newest sample cannot rescue a missed tip.
+public struct PencilPreviewComparison: Codable, Sendable {
+    public private(set) var canvasAttempts = 0
+    public private(set) var bothPresented = 0
+    public private(set) var previewEarlier = 0
+    public private(set) var canvasEarlier = 0
+    public private(set) var canvasOnly = 0
+    public private(set) var previewOnly = 0
+    public private(set) var neitherPresented = 0
+    public private(set) var canvasUnder8_33Ms = 0
+
+    mutating func record(latest: Double, preview: Double, canvas: Double, attempted: Bool) {
+        if attempted { canvasAttempts += 1 }
+        guard latest.isFinite, latest > 0 else {
+            neitherPresented += 1
+            return
+        }
+        let hasCanvas = attempted && canvas.isFinite && canvas >= latest
+        let hasPreview = preview.isFinite && preview >= latest
+        if hasCanvas && canvas < latest + 0.00833 { canvasUnder8_33Ms += 1 }
+        switch (hasPreview, hasCanvas) {
+        case (true, true):
+            bothPresented += 1
+            if preview < canvas { previewEarlier += 1 }
+            if canvas < preview { canvasEarlier += 1 }
+        case (true, false): previewOnly += 1
+        case (false, true): canvasOnly += 1
+        case (false, false): neitherPresented += 1
+        }
+    }
+}
+
+struct PencilDeliveryTiming {
+    var toDeliveryMs: [Double] = []
+    var toSubmitMs: [Double] = []
+    private(set) var continuousUnderTarget = 0
+    private(set) var continuousUnder8_33Ms = 0
+
+    mutating func record(latest: Double, delivery: Double, submit: Double, presented: Double, continuous: Bool) {
+        guard latest > 0, latest.isFinite, presented.isFinite, presented >= latest else { return }
+        if continuous && presented < latest + 0.00833 { continuousUnder8_33Ms += 1 }
+        if continuous && presented < latest + 0.01667 {
+            continuousUnderTarget += 1
+        }
+        guard delivery >= latest, delivery <= submit, submit <= presented else { return }
+        toDeliveryMs.append((delivery - latest) * 1000)
+        toSubmitMs.append((submit - delivery) * 1000)
+    }
+}
+
 public struct PencilLatencyReport: Codable, Sendable, Identifiable {
     public var id: String { timestampISO }
+    public let appBuild: String?
     public let timestampISO: String
     public let deviceModel: String
     public let systemVersion: String
@@ -1600,6 +1702,7 @@ public struct PencilLatencyReport: Codable, Sendable, Identifiable {
     public let touchToRenderSubmitMs: BenchmarkPercentiles
     public let renderSubmitToPresentedMs: BenchmarkPercentiles
     public let activeFrameDtMs: BenchmarkPercentiles
+    public var pipeline: PencilPipelineTiming?
 
     public func encodedJSON(pretty: Bool = true) -> String {
         let encoder = JSONEncoder()
@@ -1611,41 +1714,111 @@ public struct PencilLatencyReport: Codable, Sendable, Identifiable {
     }
 }
 
-private struct RecordedPencilFrame {
+struct RecordedPencilFrame {
+    var usedPreview = false
+    #if NOTATOR_PEN_PREVIEW
+    var point = SIMD2<Float>.zero
+    var lead = SIMD2<Float>.zero
+    var zoom: Float = 0
+    #endif
+    var canvasSubmit: CFTimeInterval?
+    var deliveryTime: CFTimeInterval = 0
     var strokeSessionId: UInt64 = 0
     var earliestTouchTimestamp: CFTimeInterval = 0
     var latestTouchTimestamp: CFTimeInterval = 0
     var renderStartTime: CFTimeInterval = 0
     var renderSubmitTime: CFTimeInterval = 0
+    var drawableWaitUs: Double = 0
     var isFirstContactAfterIdle: Bool = false
     var isFirstContactAfterSave: Bool = false
     var usedLowLatencyPhase: Bool = false
     var immediatePresentationExpected: Bool = false
     var sampleCount: Int = 0
+
+    mutating func submit(at time: CFTimeInterval, waitUs: Double, isPreview: Bool) {
+        drawableWaitUs += waitUs
+        if isPreview {
+            usedPreview = true
+        } else {
+            canvasSubmit = time
+            if usedPreview { return }
+        }
+        renderSubmitTime = time
+    }
 }
 
-private final class BoundedPresentationCollector: @unchecked Sendable {
-    private let lock = NSLock()
+struct PencilFrameTiming {
+    var previewPresented: CFTimeInterval = -2
+    var gpuStart: CFTimeInterval = 0
+    var gpuEnd: CFTimeInterval = 0
     /// `-2.0` = handler never fired, `-1.0` = aborted before commit, `0.0` = skipped/sim, `> 0` = presentedTime.
-    private var presentedBySlot: [CFTimeInterval]
+    var presented: CFTimeInterval = -2
+
+    func intervals(submitted: CFTimeInterval) -> (queue: Double, gpu: Double, display: Double)? {
+        guard submitted > 0, gpuStart >= submitted, gpuEnd > gpuStart,
+              presented >= gpuEnd, presented.isFinite else { return nil }
+        return ((gpuStart - submitted) * 1000, (gpuEnd - gpuStart) * 1000, (presented - gpuEnd) * 1000)
+    }
+}
+
+/// A skipped first drawable can be replaced by later ink from the same stroke.
+/// Never transfer an unobserved contact to the next stroke or infer a missing callback.
+struct PencilFirstContact {
+    private var session: UInt64 = 0
+    private var start: CFTimeInterval = 0
+    private var afterSave = false
+    private(set) var recovered = 0
+
+    mutating func observe(
+        stroke: UInt64, first: Bool, postSave: Bool,
+        earliest: CFTimeInterval, presented: CFTimeInterval
+    ) -> (ms: Double, postSave: Bool)? {
+        if first || stroke != session || stroke == 0 {
+            session = stroke
+            start = first ? earliest : 0
+            afterSave = postSave
+        }
+        guard start > 0 else { return nil }
+        if presented == 0 || presented == -1 { return nil }
+        defer { start = 0 }
+        guard presented >= start, presented.isFinite else { return nil }
+        if !first { recovered += 1 }
+        return ((presented - start) * 1000, afterSave)
+    }
+}
+
+final class BoundedPresentationCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timings: [PencilFrameTiming]
 
     init(capacity: Int) {
-        presentedBySlot = Array(repeating: -2.0, count: capacity)
+        timings = Array(repeating: PencilFrameTiming(), count: capacity)
     }
 
-    func recordPresentedTime(_ ts: CFTimeInterval, slotId: Int) {
+    func recordPresentedTime(_ ts: CFTimeInterval, slotId: Int, preview: Bool = false) {
         lock.lock()
-        if slotId >= 0 && slotId < presentedBySlot.count {
-            presentedBySlot[slotId] = ts
+        if timings.indices.contains(slotId) {
+            if preview {
+                timings[slotId].previewPresented = ts
+            } else {
+                timings[slotId].presented = ts
+            }
         }
         lock.unlock()
     }
 
-    func snapshot(count: Int) -> [CFTimeInterval] {
+    func recordGPU(slotId: Int, start: CFTimeInterval, end: CFTimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        let n = min(count, presentedBySlot.count)
-        return Array(presentedBySlot.prefix(n))
+        guard timings.indices.contains(slotId) else { return }
+        timings[slotId].gpuStart = start
+        timings[slotId].gpuEnd = end
+    }
+
+    func snapshot(count: Int) -> [PencilFrameTiming] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(timings.prefix(count))
     }
 }
 
@@ -1654,15 +1827,21 @@ private final class BoundedPresentationCollector: @unchecked Sendable {
 @MainActor
 final class PencilLatencyRecorder {
     private static let logger = Logger(subsystem: "com.tobygodat.notator", category: "PencilLatency")
-    static let defaultCapacity = 2400
+    static let defaultCapacity = 4800
 
     let capacity: Int
     let requestedInputMode: CanvasInputLoopMode
     let activeFrameLoopLabel: String
 
     private let startMediaTime: CFTimeInterval
+    #if NOTATOR_PEN_PREVIEW
+    private var tipPath: TipPath
+    private var previewMisses = PenPreviewDispatch()
+    private var previewArrivals = PenPreviewArrivals()
+    #endif
     private var frames: [RecordedPencilFrame]
     private var capturedCount: Int = 0
+    private var previewSubmissions = 0
     private let presentationCollector: BoundedPresentationCollector
 
     private(set) var truncatedFramesOverCap: Int = 0
@@ -1679,6 +1858,9 @@ final class PencilLatencyRecorder {
         self.requestedInputMode = requestedInputMode
         self.activeFrameLoopLabel = activeFrameLoopLabel
         self.startMediaTime = CACurrentMediaTime()
+        #if NOTATOR_PEN_PREVIEW
+        self.tipPath = TipPath(capacity: self.capacity * 3)
+        #endif
         self.frames = Array(repeating: RecordedPencilFrame(), count: self.capacity)
         self.presentationCollector = BoundedPresentationCollector(capacity: self.capacity)
     }
@@ -1688,6 +1870,26 @@ final class PencilLatencyRecorder {
         return { frameId, presentedTime in
             collector.recordPresentedTime(presentedTime, slotId: frameId)
         }
+    }
+
+    var makePreviewCallback: @Sendable (Int, CFTimeInterval) -> Void {
+        let collector = presentationCollector
+        return { slot, time in
+            collector.recordPresentedTime(time, slotId: slot, preview: true)
+        }
+    }
+
+    var makeGPUCallback: @Sendable (Int, CFTimeInterval, CFTimeInterval) -> Void {
+        let collector = presentationCollector
+        return { slot, start, end in collector.recordGPU(slotId: slot, start: start, end: end) }
+    }
+
+    private var lowLatencyRequests = 0
+    private var immediateRequests = 0
+
+    func recordTimingRequests(lowLatency: Bool, immediate: Bool) {
+        if lowLatency { lowLatencyRequests += 1 }
+        if immediate { immediateRequests += 1 }
     }
 
     func recordExcludedNonPencilTouch() {
@@ -1750,11 +1952,13 @@ final class PencilLatencyRecorder {
         let slotId = capturedCount
         capturedCount += 1
         frames[slotId] = RecordedPencilFrame(
+            deliveryTime: batch.latestDeliveryTime,
             strokeSessionId: batch.strokeSessionId,
             earliestTouchTimestamp: batch.earliestTouchTimestamp,
             latestTouchTimestamp: batch.latestTouchTimestamp,
             renderStartTime: renderStartTime,
             renderSubmitTime: 0,
+            drawableWaitUs: batch.drawableWaitUs,
             isFirstContactAfterIdle: batch.isFirstContactAfterIdle,
             isFirstContactAfterSave: batch.isFirstContactAfterSave,
             usedLowLatencyPhase: usedLowLatencyPhase,
@@ -1764,16 +1968,48 @@ final class PencilLatencyRecorder {
         return slotId
     }
 
-    func recordFrameSubmitted(slotId: Int, submitTime: CFTimeInterval) {
+    func recordDrawableWait(slotId: Int, waitUs: Double) {
         guard slotId >= 0 && slotId < capturedCount else { return }
-        frames[slotId].renderSubmitTime = submitTime
+        frames[slotId].drawableWaitUs += waitUs
     }
+
+    func recordFrameSubmitted(
+        slotId: Int, submitTime: CFTimeInterval, drawableWaitUs: Double = 0, isPreview: Bool = false
+    ) {
+        guard slotId >= 0 && slotId < capturedCount else { return }
+        frames[slotId].submit(at: submitTime, waitUs: drawableWaitUs, isPreview: isPreview)
+        if isPreview { previewSubmissions += 1 }
+    }
+
+    #if NOTATOR_PEN_PREVIEW
+    func observePreviewContact(stroke: UInt64, time: Double, point: SIMD2<Float>) {
+        tipPath.add(stroke: stroke, time: time, point: point)
+    }
+
+    func recordPreviewArrival(_ time: Double, window: PenPreviewWindow, released: Bool) {
+        previewArrivals.observe(time, window: window, released: released)
+    }
+
+    func recordPreviewMiss(_ reason: PenPreviewMiss) {
+        previewMisses.miss(reason)
+    }
+
+    func recordPreviewDetails(
+        slot: Int,
+        point: SIMD2<Float>, lead: SIMD2<Float>, zoom: Float
+    ) {
+        guard slot >= 0, slot < capturedCount, frames[slot].usedPreview else { return }
+        frames[slot].point = point
+        frames[slot].lead = lead
+        frames[slot].zoom = zoom
+    }
+    #endif
 
     func finalize() -> PencilLatencyReport {
         let durationSec = max(CACurrentMediaTime() - startMediaTime, 0)
         let screenMaxFps = max(UIScreen.main.maximumFramesPerSecond, 1)
         let thermal = InkBenchmarkRunner.thermalStateName(ProcessInfo.processInfo.thermalState)
-        let presentedTimes = presentationCollector.snapshot(count: capturedCount)
+
 
         let formatter = ISO8601DateFormatter()
         let emptyPct = BenchmarkPercentiles(p50: 0, p95: 0, p99: 0, max: 0, mean: 0, count: 0)
@@ -1806,6 +2042,7 @@ final class PencilLatencyRecorder {
 
         #if targetEnvironment(simulator)
         let report = PencilLatencyReport(
+            appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
             timestampISO: formatter.string(from: Date()),
             deviceModel: InkBenchmarkRunner.hardwareModelIdentifier(),
             systemVersion: UIDevice.current.systemVersion,
@@ -1882,12 +2119,51 @@ final class PencilLatencyRecorder {
         submitToPresent.reserveCapacity(capturedCount)
         activeFrameDt.reserveCapacity(capturedCount)
 
+        let timings = presentationCollector.snapshot(count: capturedCount)
+        var drawableWait = [Double]()
+        var gpuQueue = [Double]()
+        var gpuDuration = [Double]()
+        var displayWait = [Double]()
+        var delivery = PencilDeliveryTiming()
+        var comparison = PencilPreviewComparison()
+        #if NOTATOR_PEN_PREVIEW
+        var dispatch = previewMisses
+        var rawGaps = [Double]()
+        var tipErrors = [Double]()
+        var worseByOne = 0
+        #endif
+        var contact = PencilFirstContact()
         var prevPresentedSessionId: UInt64 = 0
         var prevPresentedTime: CFTimeInterval = 0
 
         for i in 0..<capturedCount {
             let rec = frames[i]
-            let p = presentedTimes[i]
+            let timing = timings[i]
+            // Keep the .36 preview-first series comparable. Report canvas successes
+            // separately, without silently replacing a failed preview callback.
+            let p = rec.usedPreview ? timing.previewPresented : timing.presented
+            if rec.usedPreview {
+                #if NOTATOR_PEN_PREVIEW
+                dispatch.record(
+                    leadPoints: simd_length(rec.lead) * rec.zoom,
+                    latest: rec.latestTouchTimestamp, presented: p
+                )
+                #endif
+                comparison.record(
+                    latest: rec.latestTouchTimestamp, preview: p, canvas: timing.presented,
+                    attempted: rec.canvasSubmit != nil
+                )
+            }
+            if let submitted = rec.canvasSubmit, let stages = timing.intervals(submitted: submitted) {
+                gpuQueue.append(stages.queue)
+                gpuDuration.append(stages.gpu)
+                displayWait.append(stages.display)
+            }
+            let firstVisible = contact.observe(
+                stroke: rec.strokeSessionId, first: rec.isFirstContactAfterIdle,
+                postSave: rec.isFirstContactAfterSave, earliest: rec.earliestTouchTimestamp,
+                presented: p
+            )
             if p < -1.5 {
                 missingPresentations += 1
                 continue
@@ -1903,24 +2179,39 @@ final class PencilLatencyRecorder {
 
             let latestT = rec.latestTouchTimestamp
             let earliestT = rec.earliestTouchTimestamp
-            guard latestT > 0, earliestT > 0, p >= latestT, p >= earliestT else {
+            guard latestT > 0, earliestT > 0, p.isFinite, p >= latestT, p >= earliestT else {
                 invalidTimestamps += 1
                 continue
             }
 
+            #if NOTATOR_PEN_PREVIEW
+            if rec.usedPreview, rec.zoom > 0, let truth = tipPath.position(stroke: rec.strokeSessionId, at: p) {
+                let raw = Double(simd_distance(rec.point, truth) * rec.zoom)
+                let error = Double(simd_distance(rec.point + rec.lead, truth) * rec.zoom)
+                if raw.isFinite && error.isFinite {
+                    rawGaps.append(raw)
+                    tipErrors.append(error)
+                    if error > raw + 1 { worseByOne += 1 }
+                }
+            }
+            #endif
             presentedFrames += 1
             // Retain ALL intervals including >= 200ms stalls without filtering.
             let latestMs = (p - latestT) * 1000.0
             let oldestMs = (p - earliestT) * 1000.0
+            delivery.record(
+                latest: latestT, delivery: rec.deliveryTime, submit: rec.renderSubmitTime,
+                presented: p, continuous: !rec.isFirstContactAfterIdle
+            )
             allLatest.append(latestMs)
             allOldest.append(oldestMs)
 
-            if rec.isFirstContactAfterIdle {
-                firstContact.append(oldestMs)
-                if rec.isFirstContactAfterSave {
-                    firstContactAfterSave.append(oldestMs)
-                }
-            } else {
+            if let firstVisible {
+                firstContact.append(firstVisible.ms)
+                if firstVisible.postSave { firstContactAfterSave.append(firstVisible.ms) }
+            }
+            drawableWait.append(rec.drawableWaitUs / 1000)
+            if !rec.isFirstContactAfterIdle {
                 if rec.usedLowLatencyPhase {
                     lowLatencyLatest.append(latestMs)
                 } else {
@@ -1940,7 +2231,7 @@ final class PencilLatencyRecorder {
                 submitToPresent.append((p - rec.renderSubmitTime) * 1000.0)
             }
 
-            var frameStallMs = oldestMs
+            var frameStallMs = max(oldestMs, firstVisible?.ms ?? 0)
             if rec.strokeSessionId != 0 && rec.strokeSessionId == prevPresentedSessionId && p > prevPresentedTime {
                 let dtMs = (p - prevPresentedTime) * 1000.0
                 activeFrameDt.append(dtMs)
@@ -1960,7 +2251,7 @@ final class PencilLatencyRecorder {
         }
 
         let support: LatencyMeasurementSupport
-        let supportNote: String
+        var supportNote: String
         if capturedCount > 0 && presentedFrames == 0 && skippedPresentations == 0 && failedSubmissions == 0 && missingPresentations == capturedCount {
             support = .presentationCallbackUnavailable
             supportNote = "No Metal drawable presentation callbacks fired during the settle window."
@@ -1977,7 +2268,12 @@ final class PencilLatencyRecorder {
             }
         }
 
+        if previewSubmissions > 0 {
+            supportNote += " Includes first visible Pen segments. GPU intervals cover the standard canvas only."
+        }
+
         let report = PencilLatencyReport(
+            appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
             timestampISO: formatter.string(from: Date()),
             deviceModel: InkBenchmarkRunner.hardwareModelIdentifier(),
             systemVersion: UIDevice.current.systemVersion,
@@ -2019,8 +2315,39 @@ final class PencilLatencyRecorder {
             touchToRenderStartMs: InkBenchmarkRunner.percentiles(touchToStart),
             touchToRenderSubmitMs: InkBenchmarkRunner.percentiles(touchToSubmit),
             renderSubmitToPresentedMs: InkBenchmarkRunner.percentiles(submitToPresent),
-            activeFrameDtMs: InkBenchmarkRunner.percentiles(activeFrameDt)
+            activeFrameDtMs: InkBenchmarkRunner.percentiles(activeFrameDt),
+            pipeline: PencilPipelineTiming(
+                drawableWaitMs: InkBenchmarkRunner.percentiles(drawableWait),
+                submitToGPUStartMs: InkBenchmarkRunner.percentiles(gpuQueue),
+                gpuDurationMs: InkBenchmarkRunner.percentiles(gpuDuration),
+                gpuEndToPresentedMs: InkBenchmarkRunner.percentiles(displayWait),
+                recoveredFirstContacts: contact.recovered,
+                lowLatencyRequestedUpdates: lowLatencyRequests,
+                immediatePresentationRequestedUpdates: immediateRequests,
+                touchToDeliveryMs: InkBenchmarkRunner.percentiles(delivery.toDeliveryMs),
+                deliveryToSubmitMs: InkBenchmarkRunner.percentiles(delivery.toSubmitMs),
+                continuousUnderTarget: delivery.continuousUnderTarget,
+                previewSubmissions: previewSubmissions,
+                continuousUnder8_33Ms: delivery.continuousUnder8_33Ms,
+                previewComparison: previewSubmissions > 0 ? comparison : nil
+            )
         )
+        #if NOTATOR_PEN_PREVIEW
+        if previewSubmissions > 0 || dispatch.busySlots > 0 || dispatch.missingDrawableOrCommand > 0 ||
+            dispatch.outsideLayer > 0 || dispatch.hidden > 0 || previewArrivals.expired > 0 ||
+            previewArrivals.before4Ms > 0 || previewArrivals.from4To12Ms > 0 {
+            var measured = report
+            measured.pipeline?.previewDispatch = dispatch
+            measured.pipeline?.previewArrivals = previewArrivals
+            if !rawGaps.isEmpty {
+                measured.pipeline?.previewRawGapPt = InkBenchmarkRunner.percentiles(rawGaps)
+                measured.pipeline?.previewTipErrorPt = InkBenchmarkRunner.percentiles(tipErrors)
+                measured.pipeline?.previewWorseByOverOnePt = worseByOne
+            }
+            emitReport(measured)
+            return measured
+        }
+        #endif
         emitReport(report)
         return report
         #endif
@@ -2436,6 +2763,26 @@ struct PencilLatencyResultsSheet: View {
                             statRow("Touch -> render start", formatP50P95(report.touchToRenderStartMs))
                             statRow("Touch -> commit", formatP50P95(report.touchToRenderSubmitMs))
                             statRow("Commit -> presented", formatP50P95(report.renderSubmitToPresentedMs))
+                            if let pipeline = report.pipeline {
+                                if report.continuousHandwritingFrames > 0 {
+                                    if let hits = pipeline.continuousUnder8_33Ms {
+                                        statRow("Under 8.33 ms", "\(hits) / \(report.continuousHandwritingFrames) attempts")
+                                    }
+                                    if let hits = pipeline.continuousUnderTarget {
+                                        statRow("Under 16.67 ms", "\(hits) / \(report.continuousHandwritingFrames) attempts")
+                                    }
+                                }
+                                if let input = pipeline.touchToDeliveryMs, let work = pipeline.deliveryToSubmitMs, input.count > 0 {
+                                    statRow("Touch → canvas", formatP50P95(input))
+                                    statRow("Canvas → commit", formatP50P95(work))
+                                }
+                                statRow("Drawable wait", formatP50P95(pipeline.drawableWaitMs))
+                                if pipeline.gpuDurationMs.count > 0 {
+                                    statRow("Commit → GPU start", formatP50P95(pipeline.submitToGPUStartMs))
+                                    statRow("GPU work", formatP50P95(pipeline.gpuDurationMs))
+                                    statRow("GPU end → display", formatP50P95(pipeline.gpuEndToPresentedMs))
+                                }
+                            }
                             statRow("Intra-stroke frame dt", formatP50P95Max(report.activeFrameDtMs))
                             statRow(
                                 "Long stalls (>= 200 ms)",
@@ -2534,7 +2881,7 @@ struct PencilLatencyResultsSheet: View {
                     DisclosureGroup(isExpanded: $showRecipe) {
                         VStack(alignment: .leading, spacing: 8) {
                             recipeStep("1.", "Use a Release build on a physical ProMotion iPad with Apple Pencil at nominal thermal state (never Simulator).")
-                            recipeStep("2.", "Run A (Default CAMetalDisplayLink) and B (UIUpdateLink Low-Latency) in alternating pairs (A, B, A, B; 3–5 pairs).")
+                            recipeStep("2.", "Alternate between CAMetalDisplayLink and UIUpdateLink for 3–5 pairs of recordings.")
                             recipeStep("3.", "Each pass: pause ~1s idle, write 2 words (idle first contact), wait ~1s so autosave finishes, write 2 words (post-save first contact), then write continuous figure-8s/sentences for ~8s.")
                             recipeStep("4.", "Compare First Contact (idle & post-save), Continuous latest/oldest p50/p95/max, long stalls (>= 200 ms), and missing/skipped presentations via Copy JSON.")
                             recipeStep("5.", "Optional ground truth: film Pencil-on-glass tip-to-ink gap at 240 fps Slo-Mo to confirm visual lag tracks UITouch -> Presented.")

@@ -8,6 +8,33 @@ import UIKit
 import os
 import simd
 
+extension PaperShadowUniforms {
+    // The fragment shader discards the interior beyond the offset shadow's
+    // two-point inner edge. Keep the original quad for identical edge derivatives.
+    func forEachShadowBand(width: Int, height: Int, _ draw: (MTLScissorRect) -> Void) {
+        guard width > 0, height > 0 else { return }
+        let scale = SIMD2(Float(width), Float(height)) / viewportSize
+        let inset = SIMD2<Float>(repeating: abs(shadowOffsetY) + cornerRadius + 3)
+        let lower = (pageOriginScreen + inset) * scale
+        let upper = (pageOriginScreen + pageSizeScreen - inset) * scale
+        func clipped(_ pixel: Float, to limit: Int) -> Int {
+            Int(min(Float(limit), max(0, pixel)))
+        }
+        let left = clipped(ceil(lower.x) + 2, to: width)
+        let top = clipped(ceil(lower.y) + 2, to: height)
+        let right = clipped(floor(upper.x) - 2, to: width)
+        let bottom = clipped(floor(upper.y) - 2, to: height)
+        guard left < right, top < bottom else {
+            draw(MTLScissorRect(x: 0, y: 0, width: width, height: height))
+            return
+        }
+        if top > 0 { draw(MTLScissorRect(x: 0, y: 0, width: width, height: top)) }
+        if bottom < height { draw(MTLScissorRect(x: 0, y: bottom, width: width, height: height - bottom)) }
+        if left > 0 { draw(MTLScissorRect(x: 0, y: top, width: left, height: bottom - top)) }
+        if right < width { draw(MTLScissorRect(x: right, y: top, width: width - right, height: bottom - top)) }
+    }
+}
+
 /// Layout frame of a single page inside the continuous vertical multi-page document stack.
 struct PageLayoutFrame: Equatable, Sendable {
     let page: PageSummary
@@ -106,15 +133,18 @@ final class MetalInkRenderer {
         var tileRasterCpuUs: Double = 0
         var dirtyTileCount: Int = 0
         var annotationQueries = 0
+        var submitted = false
         var deferredForGPU = false
         var hasRemainingDirtyTiles: Bool = false
         var nextDrawableWaitUs: Double = 0
         var encodeSubmitUs: Double = 0
+        var submittedAt: CFTimeInterval = 0
         var frameId: Int = 0
     }
 
     /// Optional GPU completion and presentation callbacks for the 120Hz benchmark harness (nil during normal drawing).
     var onFrameGPUCompleted: (@Sendable (_ frameId: Int, _ gpuDurationMs: Double) -> Void)?
+    var onPencilGPUCompleted: (@Sendable (Int, CFTimeInterval, CFTimeInterval) -> Void)?
     var onFramePresented: (@Sendable (_ frameId: Int, _ presentedTime: CFTimeInterval) -> Void)?
 
     /// Per-frame bump allocator, retaining up to 1 MiB per slot (2 MiB for long live strokes).
@@ -286,6 +316,52 @@ final class MetalInkRenderer {
         }
     }
 
+    struct PaperReveal {
+        let previous: MTLTexture
+        let camera: CanvasCamera
+        let viewSize: CGSize
+        let pages: Set<String>
+        let started: CFTimeInterval
+        let reduceMotion: Bool
+        let destination: NotatorTokens.PaperSurface
+
+        func progress(at time: CFTimeInterval) -> Float {
+            let duration = reduceMotion ? NotatorTokens.Motion.paperDissolve : NotatorTokens.Motion.paperBloom
+            return Float(min(1, max(0, (time - started) / duration)))
+        }
+    }
+
+    /// Capture the previous composite on the same queue before replacing its tiles.
+    /// Match the drawable so fine rules and nib edges stay sharp outside the bloom.
+    func capturePaper(in state: FrameState, pages: Set<String>, destination: NotatorTokens.PaperSurface,
+                      reduceMotion: Bool) -> PaperReveal? {
+        let width = Int((state.viewSize.width * state.contentScale).rounded())
+        let height = Int((state.viewSize.height * state.contentScale).rounded())
+        guard !pages.isEmpty, width > 1, height > 1, width * height <= 6_500_000 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.storageMode = .private
+        desc.usage = [.renderTarget, .shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        var snapshot = state
+        snapshot.allowTilePrefetch = false
+        snapshot.allowPDFDetailUpgrade = false
+        snapshot.hoverState = PencilHoverState()
+        snapshot.straightedge = StraightedgeState()
+        snapshot.dissolvingVertices = []
+        if let prior = snapshot.paperReveal,
+           prior.camera != state.camera || prior.viewSize != state.viewSize ||
+           prior.previous.width != width || prior.previous.height != height ||
+           prior.progress(at: state.currentTime) >= 1 || (reduceMotion && !prior.reduceMotion) {
+            snapshot.paperReveal = nil
+        }
+        snapshot.isPaperCapture = true
+        guard renderOffscreen(into: texture, state: snapshot, waitUntilCompleted: false).submitted else { return nil }
+        return PaperReveal(previous: texture, camera: state.camera, viewSize: state.viewSize, pages: pages,
+                           started: state.currentTime, reduceMotion: reduceMotion, destination: destination)
+    }
+
     struct FrameState {
         var page: PageSummary
         var pageLayouts: [PageLayoutFrame]
@@ -301,6 +377,8 @@ final class MetalInkRenderer {
         var isDarkAppearance: Bool
         var toolSettings: ToolSettings
         var currentTime: CFTimeInterval
+        var paperReveal: PaperReveal?
+        var isPaperCapture = false
         var lockedTileZoom: CGFloat? = nil
         var isWriting = false
         var allowTilePrefetch: Bool = false
@@ -464,10 +542,15 @@ final class MetalInkRenderer {
         // During a zoom gesture one flattened tile covers both layers at the locked LOD.
         var layerActivePaper = state.lockedTileZoom == nil || activeIsHL
         visiblePageIdsScratch.removeAll(keepingCapacity: true)
+        var revealBounds = CGRect.null
         let start = layouts.firstPageEnding(atOrAfter: visibleDocRect.minY)
         for i in start..<layouts.endIndex {
             if layouts[i].docFrame.minY > visibleDocRect.maxY { break }
             if layouts[i].docFrame.intersects(visibleDocRect) {
+                // An all-pages change should cross the gutter once, with no second drop.
+                if state.paperReveal?.pages.contains(layouts[i].page.id) == true {
+                    revealBounds = revealBounds.union(visibleDocRect.intersection(layouts[i].docFrame))
+                }
                 if i < minVisibleIdx { minVisibleIdx = i }
                 if i > maxVisibleIdx { maxVisibleIdx = i }
                 if layouts[i].page.hasPDFBackground { visiblePageIdsScratch.insert(layouts[i].page.id) }
@@ -561,8 +644,10 @@ final class MetalInkRenderer {
         let maxDirtyRefreshesPerFrame = 2
 
         func canDeferRefresh(_ tile: CachedTile) -> Bool {
+            // Never expose a checkerboard of stale tiles behind the reveal.
             tile.hasRenderedContent && !tile.requiresImmediateRefresh &&
-                refreshDirtyCount >= maxDirtyRefreshesPerFrame
+                refreshDirtyCount >= maxDirtyRefreshesPerFrame &&
+                state.paperReveal?.pages.contains(tile.key.pageId) != true
         }
 
         // Fast-path O(1) single-stroke tile stamping: when a Pen/Pencil stroke commits
@@ -683,10 +768,10 @@ final class MetalInkRenderer {
                                 lodBucket: lodBucket,
                                 pass: usePDF ? 1 : 3
                             )
-                            if let existingHL = tileCache.existingTile(for: hlKey), !existingHL.isDirty {
+                            let existingHL = tileCache.existingTile(for: hlKey)
+                            if let existingHL, !existingHL.isDirty {
                                 visibleUnderlayTilesScratch.append(existingHL)
-                            } else if let existingHL = tileCache.existingTile(for: hlKey),
-                                      canDeferRefresh(existingHL) {
+                            } else if let existingHL, canDeferRefresh(existingHL) {
                                 hasRemainingDirtyTiles = true
                                 visibleUnderlayTilesScratch.append(existingHL)
                             } else if usePDF && tileCache.isEmptyAnnotation(hlKey) {
@@ -706,7 +791,7 @@ final class MetalInkRenderer {
                                     visibleUnderlayTilesScratch.append(tile)
                                 }
                             } else {
-                                let wasRendered = tileCache.existingTile(for: hlKey)?.hasRenderedContent ?? false
+                                let wasRendered = existingHL?.hasRenderedContent ?? false
                                 var hasHL = false
                                 metrics.annotationQueries += 1
                                 state.bridge.withPageRectVertices(
@@ -749,14 +834,14 @@ final class MetalInkRenderer {
                                 lodBucket: lodBucket,
                                 pass: 0
                             )
-                            if let existingInk = tileCache.existingTile(for: inkKey), !existingInk.isDirty {
+                            let existingInk = tileCache.existingTile(for: inkKey)
+                            if let existingInk, !existingInk.isDirty {
                                 visibleTilesScratch.append(existingInk)
-                            } else if let existingInk = tileCache.existingTile(for: inkKey),
-                                      !refreshedPaperUnderlay && canDeferRefresh(existingInk) {
+                            } else if let existingInk, !refreshedPaperUnderlay && canDeferRefresh(existingInk) {
                                 hasRemainingDirtyTiles = true
                                 visibleTilesScratch.append(existingInk)
-                            } else if !usePDF || !tileCache.isEmptyAnnotation(inkKey) {
-                                let wasRendered = tileCache.existingTile(for: inkKey)?.hasRenderedContent ?? false
+                            } else if !tileCache.isEmptyAnnotation(inkKey) {
+                                let wasRendered = existingInk?.hasRenderedContent ?? false
                                 var hasInk = false
                                 metrics.annotationQueries += 1
                                 state.bridge.withPageRectVertices(
@@ -765,7 +850,7 @@ final class MetalInkRenderer {
                                     pass: NOTATOR_PASS_INK
                                 ) { inkBuf in
                                     guard inkBuf.count >= 3 else {
-                                        if usePDF { tileCache.noteEmptyAnnotation(inkKey) }
+                                        tileCache.noteEmptyAnnotation(inkKey)
                                         return
                                     }
                                     // A paper tile reserves room for new pen stamps anywhere in the cell.
@@ -1030,7 +1115,10 @@ final class MetalInkRenderer {
                 )
                 encoder.setVertexBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
                 encoder.setFragmentBytes(&shadowU, length: MemoryLayout<PaperShadowUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                shadowU.forEachShadowBand(width: targetTexture.width, height: targetTexture.height) { band in
+                    encoder.setScissorRect(band)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                }
             }
         }
 
@@ -1179,6 +1267,19 @@ final class MetalInkRenderer {
                     blitQuad(texture: tile.texture, docRect: tileDocRect)
                 }
             }
+
+            if let reveal = state.paperReveal, !revealBounds.isNull, reveal.pages.contains(entry.layout.page.id) {
+                let origin = state.camera.pageToScreen(revealBounds.origin)
+                var sheet = SIMD4<Float>(Float(origin.x), Float(origin.y),
+                                         Float(revealBounds.width) * zoomF, Float(revealBounds.height) * zoomF)
+                var timing = SIMD4<Float>(reveal.progress(at: state.currentTime), reveal.reduceMotion ? 1 : 0,
+                                          reveal.destination.isDark ? 0 : 1, Float(scale))
+                encoder.setRenderPipelineState(shaders.paperRevealPipeline)
+                encoder.setFragmentBytes(&timing, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setFragmentBytes(&sheet, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.setFragmentTexture(reveal.previous, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
         }
 
         // Reset scissor to full viewport for live overlays
@@ -1284,17 +1385,19 @@ final class MetalInkRenderer {
         }
 
         // Layer 3D: Lasso outline / selected bounds marquee + scale/rotate handles
-        encodeLassoOverlay(
-            encoder: encoder,
-            viewProj: viewProj,
-            camera: state.camera,
-            pageOrigin: activePageOrigin,
-            viewSize: state.viewSize,
-            isDarkAppearance: state.isDarkAppearance,
-            bridge: state.bridge,
-            time: state.currentTime,
-            arena: &arena
-        )
+        if !state.isPaperCapture {
+            encodeLassoOverlay(
+                encoder: encoder,
+                viewProj: viewProj,
+                camera: state.camera,
+                pageOrigin: activePageOrigin,
+                viewSize: state.viewSize,
+                isDarkAppearance: state.isDarkAppearance,
+                bridge: state.bridge,
+                time: state.currentTime,
+                arena: &arena
+            )
+        }
 
         // Layer 3E: 120Hz Translucent Architectural Straightedge / Ruler
         if state.straightedge.isVisible {
@@ -1310,8 +1413,12 @@ final class MetalInkRenderer {
         let sem = inFlightSemaphore
         let frameId = state.benchmarkFrameId
         let gpuCallback = frameId >= 0 ? onFrameGPUCompleted : nil
+        let pencilCallback = frameId >= 0 ? onPencilGPUCompleted : nil
         commandBuffer.addCompletedHandler { cb in
             sem.signal()
+            if let pencilCallback, cb.status == .completed {
+                pencilCallback(frameId, cb.gpuStartTime, cb.gpuEndTime)
+            }
             if let gpuCallback {
                 let start = cb.gpuStartTime
                 let end = cb.gpuEndTime
@@ -1338,11 +1445,14 @@ final class MetalInkRenderer {
         }
 
         committed = true
+        metrics.submitted = true
         if let drawable {
             // Present immediately on the very next VSync instead of queueing drawables behind
             // `afterMinimumDuration`, eliminating the 3-frame CAMetalLayer FIFO stall.
             commandBuffer.present(drawable)
         }
+        // Timestamp the commit boundary before the GPU can start, not after renderer cleanup.
+        if pencilCallback != nil { metrics.submittedAt = CACurrentMediaTime() }
         commandBuffer.commit()
         if waitUntilCompleted {
             commandBuffer.waitUntilCompleted()
@@ -1985,7 +2095,7 @@ final class MetalInkRenderer {
 
     // MARK: - Orthographic Projections (Top-Left Page Origin -> Metal NDC)
 
-    private static func makeViewportProjection(
+    static func makeViewportProjection(
         camera: CanvasCamera,
         viewSize: CGSize,
         pageOrigin: CGPoint = .zero

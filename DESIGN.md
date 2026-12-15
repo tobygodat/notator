@@ -144,10 +144,11 @@ The workspace uses a native `NavigationSplitView` (`300pt` ideal sidebar width, 
 
 Height `48pt` (`24pt` corner radius), split into Left and Right high-opacity Claude capsules (`surface.pill` + `1px border.hairline`):
 
-- **Left capsule**: Sidebar toggle (`sidebar.left`) and active note title (tap to rename inline without a modal alert; max width `340pt`, compact `168pt`).
+- **Left capsule**: Sidebar toggle with a fill that follows drawer progress and active note title (tap to rename inline without a modal alert; max width `340pt`, compact `168pt`).
 - **Right capsule**: `Undo`, `Redo`, hairline divider, page counter (`3 / 12`, `minWidth: 64pt`, tabular `15pt`), hairline divider, and overflow button (`•••`).
-  - Tapping `3 / 12` opens the anchored `360pt` Page popover (`20pt` padding, `20pt` radius): `68×88pt` horizontal page thumbnail strip with `+` Add Page, `76×44pt` 4-swatch Paper Finish selector, and `44pt`-tall 3-column Template chips.
-  - Tapping `•••` opens the custom anchored `320pt` Overflow popover card (`48pt` rows, `15pt` labels, `.topTrailing` origin): Export PDF, Fit Width (with live zoom readout), inline Writing & Pencil switches that keep the menu open, Focus Mode, Page Info (morphs in-place with back chevron), Run 120Hz Benchmark, and two-tap inline Clear Page confirmation.
+  - Tapping `3 / 12` opens the anchored `360pt` Page popover (`20pt` padding, `20pt` radius): `64×88pt` horizontal page thumbnail strip with `+` Add Page, `44pt`-tall paper swatches with a contrasting checkmark, and `44pt`-tall 3-column Template chips.
+  - Tapping `•••` opens More Options (344 pt wide, 48 pt rows). Fit Page and Fit Width share one row beside the current zoom. Straightedge, Writing Strip and Focus Mode stay on the first panel. Writing & Pencil groups six preferences. Diagnostics holds input timing, recording, replay and benchmarks. Clear Page takes two taps.
+  - Changing paper color starts one drop near the upper middle of the visible paper. The color spreads outward over 840 ms. A fine, textured edge and a faint shadow keep similar light papers distinguishable. Rules, handwriting and PDF content stay aligned as they change. All Pages uses one bloom across visible pages and leaves the gaps untouched. A second choice picks up from the current frame. Pencil contact ends the effect immediately. Reduce Motion uses a 140 ms crossfade.
 - **Narrow adaptation (Portrait, Split View, Slide Over)**: Keep the Left capsule title at least `150pt` wide. Collapse Redo into a long-press on Undo and surface Pages & Redo inside the custom Overflow card when horizontal space is tight.
 
 ### Floating pen dock
@@ -156,16 +157,16 @@ The 58 pt dock starts at bottom center. Drag it to float within the editor or mo
 
 Single horizontal row (vertical when snapped to Left or Right):
 
-1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The active tool sits inside a sliding `42×42 pt` `accent.subtle` capsule with an `accent.primary` icon tint.
+1. **Tools (5 icons)**: `Pen`, `Pencil`, `Highlighter`, `Eraser`, `Lasso`. The dock and squeeze palette share five 24 pt drawings. The active tool sits in a sliding 42 pt circle. A press moves the drawing inside the fixed 44 pt target.
 2. **Pinned pens** from the Pen Gallery follow the five tools. The dock collapses quick colors and sizes to the current selections to make space. Excess pins share a menu when space permits. The gallery remains accessible from Pen.
 3. **Hairline divider**: `1px` vertical hairline, `22pt` tall (`border.subtle`).
 4. **3 quick color dots**: `24pt` circular fill inside a `44×44 pt` hit area with a sliding `32pt` `accent.primary` active ring.
 5. **3 quick stroke-size dots**: Scaled `5pt`, `8.5pt`, and `13pt` circles inside a `44×44 pt` hit area with a sliding `34pt` `accent.subtle` active circle (defaults: `0.4mm`, `0.8mm`, `1.5mm`).
 
-**Tap-active-for-popover & instant morph-switch pattern**:
+**Tool selection and settings**
 
-- Tapping an inactive tool, color dot, or size dot selects it on pointer-down (`scale(0.96)` in `110ms`) with zero delay.
-- Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. Switching between any two open popovers smoothly glides and morphs the single persistent card shell with zero close-then-reopen wait.
+- A press highlights the control immediately. Releasing selects it. Squeeze shortcuts always apply the choice and close the palette.
+- Tapping an already-active control opens a generous solid `surface.popover` (`300–360pt` wide, `20pt` corner radius) anchored directly to that trigger's exact `UnitPoint` origin. When triggers change, the outgoing card fades at its button while the next card opens at its own button.
 - Touching the canvas with Apple Pencil dismisses any open popover directly on `touchesBegan` without swallowing ink input (no blocking SwiftUI dismiss backdrop).
   - **Pen / Pencil / Highlighter / Eraser popover (`332pt`)**: Pen offers Ballpoint and Fountain, width, Personalize, Pen Gallery and Pen Feel. Save, rename, replace, pin or delete pens in the gallery. Existing Brush and Fineliner settings still render. Pencil owns Graphite and Highlighter has its own opacity and snap controls.
   - **Eraser modes** — Standard is the default at 4.5 mm. It rubs a tip-sized gap through all touched ink with 2, 4.5 and 9 mm presets. Precision makes the same cut with finer 0.2, 1 and 4.5 mm presets. Stroke removes entire strokes. Layer Eraser cuts only the top stroke under the tip and protects the ink revealed until lift. Highlighter Only limits the choice to highlights. Each mode remembers its own three sizes and selection.
@@ -180,7 +181,7 @@ Single horizontal row (vertical when snapped to Left or Right):
 | --- | --- |
 | 240Hz ink drawing | Zero-lag stroke under nib (`coalescedTouches` plus ephemeral `predictedTouches`). Palm is rejected unconditionally when Apple Pencil is active. |
 | Hover preview (up to 12mm) | 120Hz hairline cursor showing exact stroke diameter and ink hue. Fountain Pen, chisel Highlighter, and tilted Pencil render a live-rotating angled nib ellipse tracking altitude, azimuth, and Pencil Pro barrel roll. Precision Eraser shows a dashed circle; Stroke Eraser subtly highlights the hovered target stroke. |
-| Pencil Pro squeeze | Native haptic click plus a compact floating radial or pill palette anchored next to the nib (5 tools, 3 quick colors, Undo). Dismisses immediately when ink touches glass or on a second squeeze. |
+| Pencil Pro squeeze | Native haptic click plus a palette beside the nib with five tools, three quick colors for the active tool, and Undo. The 44 pt targets wrap into two rows in narrow windows. Dismisses immediately when ink touches glass or on a second squeeze. |
 | Double-tap (Pencil 2 and Pro) | Honors system `UIPencilInteraction.preferredTapAction` (default toggles active tool and Eraser) with an icon swap and subtle haptic. |
 | Barrel roll (Pencil Pro) | Rotates the Fountain Pen nib and the Highlighter hover cursor. The drawn marker stays perpendicular to travel to keep its width through turns. |
 | Scribble-to-Erase | Rapid back-and-forth scribble over existing ink highlights intersected strokes in a muted terracotta wash (`#D97757` at 35%). Once the highlight appears, keep moving the nib to add each stroke it crosses. Pauses preserve the selection until lift or cancellation. On lift, strokes dissolve over `140ms` ease-out with a soft haptic tap and commit as one atomic Undo step. The scribble stroke never enters history. Toggleable in the overflow menu. |
@@ -195,18 +196,18 @@ Single horizontal row (vertical when snapped to Left or Right):
 
 ## Motion
 
-All chrome motion follows Apple Fluid Interfaces springs and remains 100% interruptible mid-flight:
+Taps use an interruptible ease-out curve with control points (0.23, 1) and (0.32, 1). Direct manipulation follows the finger until release.
 
 | Transition | Perceptual Spring / Curve | Notes |
 | --- | --- | --- |
-| Popover open & morph glide | `.spring(duration: 0.20, bounce: 0.0)` | Scales from trigger `UnitPoint` (`0.94` + `6pt` nudge); inner content crossfades in `110ms` ease-out |
-| Popover dismiss | `.easeOut(duration: 0.14)` | Faster exit than entry; zero blocking backdrop |
+| Popover open | 200 ms ease-out | Scales from 0.975 around the trigger. Content changes at the same trigger crossfade over 110 ms. |
+| Popover dismiss | 140 ms ease-out | Canvas input stays available throughout. |
 | Active tool, swatch, segment, sidebar pill | `.spring(duration: 0.18, bounce: 0.0)` | Liquid `matchedGeometryEffect` slide |
-| Button press down / release | `.easeOut(duration: 0.11)` / `.spring(duration: 0.20, bounce: 0.0)` | Immediate `scale(0.96)` (`0.985` on menu rows) on pointer-down |
+| Button press down / release | 100 ms / 160 ms ease-out | Buttons scale to 0.97 by default. Menu and library rows tint in place. |
 | Portrait sidebar interactive drawer | `.spring(duration: 0.28, bounce: 0.0)` | 1:1 finger tracking + `rubberband` + `d = 0.998` projection |
-| Pencil Pro squeeze palette | `.spring(duration: 0.20, bounce: 0.06)` | `52pt` height pill anchored beside nib |
+| Pencil Pro squeeze palette | `.spring(duration: 0.20, bounce: 0.06)` | 52 pt pill beside the nib, wrapping to two rows in narrow windows |
 | Hold-to-Snap shape morph | `.spring(duration: 0.20, bounce: 0.0)` | Paired with light haptic tick |
-| Pen dock edge flick and snap | `.spring(duration: 0.30, bounce: 0.18)` | Preserves drag velocity with `d = 0.998` projection |
+| Pen dock edge flick and snap | `.spring(duration: 0.22, bounce: 0.0)` | Preserves drag velocity with `d = 0.998` projection |
 | Scribble-to-Erase dissolve | `140ms` ease-out opacity fade | Runs on pen lift |
 
 ### Accessibility overrides

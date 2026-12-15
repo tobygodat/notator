@@ -45,6 +45,59 @@ final class EditingTests: XCTestCase {
         override func preciseLocation(in view: UIView?) -> CGPoint { point }
     }
 
+    func testSqueezeChoicesApplyWithoutOpeningDockCards() throws {
+        try withPage { store, _, _, _ in
+            store.toggleSqueezePalette(at: .zero)
+            store.chooseSqueezeTool(.pen)
+            XCTAssertFalse(store.isSqueezePaletteVisible)
+            XCTAssertEqual(store.activePopover, .none)
+            let slot = store.toolSettings.selectedQuickColorSlot
+            store.toolSettings.customInkRGBA8 = 0xAAF0FFFF
+            store.selectQuickColorSlot(slot, opensPalette: false)
+            XCTAssertNil(store.toolSettings.customInkRGBA8)
+            XCTAssertEqual(store.toolSettings.selectedInkSwatchIndex, store.toolSettings.quickInkIndices[slot])
+            XCTAssertEqual(store.activePopover, .none)
+            store.selectQuickColorSlot(slot)
+            XCTAssertEqual(store.activePopover, .colorPalette(slotIndex: slot))
+        }
+    }
+
+    func testPaperRevealKeepsPencilInputImmediate() throws {
+        try withPage { store, canvas, _, _ in
+            let window = UIWindow(frame: canvas.bounds)
+            window.addSubview(canvas)
+            defer { canvas.removeFromSuperview() }
+            canvas.layoutIfNeeded()
+            store.updateActivePageAppearance(template: .grid)
+            XCTAssertNil(canvas.paperReveal)
+            let strip = WritingStripCanvasUIView(store: store, page: try XCTUnwrap(store.activePage))
+            strip.frame = CGRect(x: 0, y: 588, width: 1024, height: 180)
+            window.addSubview(strip)
+            store.attachWritingStripView(strip)
+            defer {
+                store.detachWritingStripView(strip)
+                strip.tearDown()
+                strip.removeFromSuperview()
+            }
+            strip.layoutIfNeeded()
+            store.updateActivePageAppearance(surface: .warmCharcoalDark)
+            XCTAssertNotNil(canvas.paperReveal)
+            XCTAssertEqual(strip.paperReveal?.started, canvas.paperReveal?.started)
+            XCTAssertEqual(strip.currentPage.paperSurface, .warmCharcoalDark)
+            XCTAssertEqual(store.activePage?.paperSurface, .warmCharcoalDark)
+            let pencil = Contact()
+            pencil.point = canvas.camera.pageToScreen(CGPoint(x: 160, y: 120))
+            pencil.time = 1
+            canvas.touchesBegan([pencil], with: nil)
+            XCTAssertNil(canvas.paperReveal)
+            XCTAssertNil(strip.paperReveal)
+            pencil.time += 0.02
+            pencil.point.x += 30
+            canvas.touchesEnded([pencil], with: nil)
+            XCTAssertEqual(store.bridge.pageStrokeCount(), 1)
+        }
+    }
+
     func testScribbleErasesSingleCrossingAndSparesNearbyLetters() throws {
         try withPage { store, canvas, _, _ in
             let page = try XCTUnwrap(store.activePage)
@@ -356,12 +409,25 @@ final class EditingTests: XCTestCase {
             }
             XCTAssertEqual(holds.count, 1)
             let hold = try XCTUnwrap(holds.first)
+            XCTAssertEqual(hold.allowableMovement, EraserDockTarget.contactSlop)
             XCTAssertEqual(hold.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.direct.rawValue)])
             let surface = try XCTUnwrap(hold.view)
             XCTAssertEqual(surface.bounds.size, CGSize(width: 44, height: 44))
             let center = surface.convert(CGPoint(x: 22, y: 22), to: host.view)
             XCTAssertTrue(host.view.hitTest(center, with: nil) === surface)
         }
+    }
+
+    func testEraserPressClearsOnLiftAndCancellation() {
+        let view = EraserDockTarget.PressView()
+        var states = [Bool]()
+        view.onPress = { states.append($0) }
+        let touch = Contact()
+        view.touchesBegan([touch], with: nil)
+        view.touchesEnded([touch], with: nil)
+        view.touchesBegan([touch], with: nil)
+        view.touchesCancelled([touch], with: nil)
+        XCTAssertEqual(states, [true, false, true, false])
     }
 
     func testBroadFingerTapSelectsEraserWithoutArmingTemporaryHold() throws {

@@ -24,16 +24,6 @@ public enum ToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .lasso: "Lasso"
         }
     }
-
-    public var symbolName: String {
-        switch self {
-        case .pen: "pencil.tip"
-        case .pencil: "pencil"
-        case .highlighter: "highlighter"
-        case .eraser: "eraser"
-        case .lasso: "lasso"
-        }
-    }
 }
 
 public enum PenTip: UInt8, CaseIterable, Identifiable, Codable, Sendable {
@@ -313,6 +303,28 @@ public struct ToolSettings: Equatable, Codable, Sendable {
 
     public init() {}
 
+    func quickInkIndex(at slot: Int) -> Int {
+        quickInkIndices.indices.contains(slot) ? quickInkIndices[slot] : selectedInkSwatchIndex
+    }
+
+    func quickColor(slot: Int, on surface: NotatorTokens.PaperSurface, currentOnly: Bool = false)
+        -> (color: Color, name: String)
+    {
+        if activeTool == .highlighter {
+            let index = currentOnly ? selectedHighlighterIndex : slot
+            let swatches = NotatorTokens.highlighterSwatches
+            let swatch = swatches[min(max(index, 0), swatches.count - 1)]
+            return (swatch.color(for: surface), swatch.name)
+        }
+        if let rgba = customInkRGBA8, currentOnly || selectedQuickColorSlot == slot {
+            return (.fromPackedRGBA8(rgba), "Custom Ink")
+        }
+        let index = currentOnly ? selectedInkSwatchIndex : quickInkIndex(at: slot)
+        let swatches = NotatorTokens.inkSwatches
+        let swatch = swatches[min(max(index, 0), swatches.count - 1)]
+        return (swatch.color(for: surface), swatch.name)
+    }
+
     /// Active tool's remembered quick color slot.
     public var selectedQuickColorSlot: Int {
         get {
@@ -576,6 +588,14 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         )
     }
 
+    var canHoldToSnap: Bool {
+        switch activeTool {
+        case .highlighter: highlighterStraightLineSnap && holdToSnapEnabled
+        case .pen, .pencil: holdToSnapEnabled
+        case .eraser, .lasso: false
+        }
+    }
+
     public func toCBrushConfig(for surface: NotatorTokens.PaperSurface) -> NotatorBrushConfig {
         let toolKind: NotatorToolKind = switch activeTool {
         case .pen:
@@ -602,12 +622,6 @@ public struct ToolSettings: Equatable, Codable, Sendable {
         default: 0.0
         }
 
-        let holdSnap: Bool = switch activeTool {
-        case .highlighter: highlighterStraightLineSnap && holdToSnapEnabled
-        case .pen, .pencil: holdToSnapEnabled
-        case .eraser, .lasso: false
-        }
-
         return NotatorBrushConfig(
             tool: toolKind,
             width_pt: activeStrokeWidthPoints,
@@ -619,7 +633,7 @@ public struct ToolSettings: Equatable, Codable, Sendable {
             pressure_sensitivity: activeTool == .pencil ? pencilSoftness : pressureDynamics,
             tilt_sensitivity: tiltSensitivity,
             scribble_to_erase_enabled: scribbleToEraseEnabled ? 1 : 0,
-            hold_to_snap_enabled: holdSnap ? 1 : 0,
+            hold_to_snap_enabled: canHoldToSnap ? 1 : 0,
             eraser_highlighter_only: eraserHighlighterOnly ? 1 : 0,
             _pad: 0
         )

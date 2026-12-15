@@ -99,6 +99,7 @@ final class WritingStripCanvasUIView: UIView {
     // Demand-driven display link (paused immediately when idle -> 0% GPU)
     private var displayLinkProxy: StripDisplayLinkProxy?
     private var needsRender: Bool = true
+    private(set) var paperReveal: MetalInkRenderer.PaperReveal?
     private var lastLayoutSize: CGSize = .zero
 
     // Smooth critically-damped glide for auto-advance and manual step/return
@@ -116,9 +117,8 @@ final class WritingStripCanvasUIView: UIView {
     private var activeStrokeMinPageX: CGFloat = .greatestFiniteMagnitude
     private var activeStrokeMaxPageX: CGFloat = -.greatestFiniteMagnitude
     private var lastStylusPagePoint: CGPoint = .zero
-    private var lastStylusMoveTime: CFTimeInterval = 0
     private var didSnapCurrentStroke: Bool = false
-    private var holdSnapWorkItem: DispatchWorkItem?
+    private let holdSnapTimer = HoldToSnapTimer()
     private var autoAdvanceWorkItem: DispatchWorkItem?
     private var coalescedScratch: [NotatorInputSample] = []
     private var prediction = PencilPrediction()
@@ -172,6 +172,7 @@ final class WritingStripCanvasUIView: UIView {
             savedOrigin: store.savedWritingStripOrigin(for: page.id)
         )
         super.init(frame: .zero)
+        holdSnapTimer.onHold = { [weak self] in self?.snapHeldStroke() }
 
         isMultipleTouchEnabled = true
         isOpaque = true
@@ -284,6 +285,7 @@ final class WritingStripCanvasUIView: UIView {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
+            paperReveal = nil
             hoverState = .init()
             cancelActiveStrokeIfNeeded()
             cancelTimers()
@@ -297,6 +299,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     func tearDown() {
+        paperReveal = nil
         hoverState = .init()
         cancelActiveStrokeIfNeeded()
         cancelTimers()
@@ -363,6 +366,7 @@ final class WritingStripCanvasUIView: UIView {
             page.heightPoints != currentPage.heightPoints
 
         if pageIdChanged {
+            paperReveal = nil
             cancelActiveStrokeIfNeeded()
             cancelTimers()
             stopGlide()
@@ -472,7 +476,7 @@ final class WritingStripCanvasUIView: UIView {
 
     func cancelActiveStrokeIfNeeded() {
         guard activeStylusTouch != nil else { return }
-        cancelHoldToSnapTimer()
+        holdSnapTimer.cancel()
         activeStylusTouch = nil
         eraserContact = nil
         _ = bridge.strokeSetPredicted([])
@@ -708,8 +712,19 @@ final class WritingStripCanvasUIView: UIView {
         }
     }
 
-    private func drawFrame(now: CFTimeInterval, preacquiredDrawable: CAMetalDrawable?) {
-        guard let renderer, bounds.width > 1, bounds.height > 1 else { return }
+    func finishPaperReveal() {
+        guard paperReveal != nil else { return }
+        paperReveal = nil
+        requestRedraw()
+    }
+
+    func beginPaperReveal(to surface: NotatorTokens.PaperSurface, at now: CFTimeInterval) {
+        guard let renderer, window != nil, !isUserInteracting, currentPage.paperSurface != surface else { return }
+        paperReveal = renderer.capturePaper(in: frameState(now: now), pages: [currentPage.id],
+                                            destination: surface, reduceMotion: UIAccessibility.isReduceMotionEnabled)
+    }
+
+    private func frameState(now: CFTimeInterval) -> MetalInkRenderer.FrameState {
         let isDark = traitCollection.userInterfaceStyle == .dark
         let deskHex: UInt32 = isDark ? 0x141413 : 0xF2F0E8
         let camera = stripState.camera(for: bounds.size)
@@ -724,7 +739,7 @@ final class WritingStripCanvasUIView: UIView {
             index: 0
         )
 
-        let state = MetalInkRenderer.FrameState(
+        return MetalInkRenderer.FrameState(
             page: currentPage,
             pageLayouts: [pageLayout],
             activePageIndex: 0,
@@ -739,6 +754,7 @@ final class WritingStripCanvasUIView: UIView {
             isDarkAppearance: isDark,
             toolSettings: toolSettings,
             currentTime: now,
+            paperReveal: paperReveal,
             lockedTileZoom: lockedTileZoom,
             isWriting: activeStylusTouch != nil,
             allowTilePrefetch: false,
@@ -746,12 +762,22 @@ final class WritingStripCanvasUIView: UIView {
             allowPDFDetailUpgrade: false,
             benchmarkFrameId: -1
         )
+    }
+
+    private func drawFrame(now: CFTimeInterval, preacquiredDrawable: CAMetalDrawable?) {
+        guard let renderer, bounds.width > 1, bounds.height > 1 else { return }
+        if let reveal = paperReveal,
+           reveal.camera != stripState.camera(for: bounds.size) || reveal.viewSize != bounds.size ||
+           isUserInteracting || reveal.progress(at: now) >= 1 ||
+           (!reveal.reduceMotion && UIAccessibility.isReduceMotionEnabled) {
+            paperReveal = nil
+        }
         let metrics = renderer.render(
             into: metalLayer,
             preacquiredDrawable: preacquiredDrawable,
-            state: state
+            state: frameState(now: now)
         )
-        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles { needsRender = true }
+        if metrics.deferredForGPU || metrics.hasRemainingDirtyTiles || paperReveal != nil { needsRender = true }
     }
 
     private func syncBrushToCore() {
@@ -928,6 +954,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        store?.finishPaperReveal()
         // Cancel a transient finger stroke if a second finger lands for multi-touch gestures.
         if let active = activeStylusTouch,
            active.type == .direct,
@@ -982,7 +1009,6 @@ final class WritingStripCanvasUIView: UIView {
         let cam = stripState.camera(for: bounds.size)
         let firstPagePt = cam.screenToPage(touch.preciseLocation(in: self))
         lastStylusPagePoint = firstPagePt
-        lastStylusMoveTime = CACurrentMediaTime()
 
         syncBrushToCore()
 
@@ -1059,7 +1085,6 @@ final class WritingStripCanvasUIView: UIView {
         let dist = hypot(pagePt.x - lastStylusPagePoint.x, pagePt.y - lastStylusPagePoint.y)
         if dist * cam.zoom > 3.5 {
             lastStylusPagePoint = pagePt
-            lastStylusMoveTime = CACurrentMediaTime()
             if !didSnapCurrentStroke {
                 scheduleHoldToSnapCheck()
             }
@@ -1104,7 +1129,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     private func finishActiveStroke(cancelled: Bool, touch: UITouch, event: UIEvent?) {
-        cancelHoldToSnapTimer()
+        holdSnapTimer.cancel()
         activeStylusTouch = nil
         eraserContact = nil
         _ = bridge.strokeSetPredicted([])
@@ -1234,40 +1259,28 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     private func scheduleHoldToSnapCheck() {
-        cancelHoldToSnapTimer()
-        guard toolSettings.holdToSnapEnabled,
-              toolSettings.activeTool == .pen ||
-              toolSettings.activeTool == .pencil ||
-              (toolSettings.activeTool == .highlighter && toolSettings.highlighterStraightLineSnap)
-        else { return }
-
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
-                let idleDuration = CACurrentMediaTime() - self.lastStylusMoveTime
-                guard idleDuration >= 0.34 else { return }
-                let spacingPt = self.currentPage.template.spacingPoints
-                let snapToGrid = self.toolSettings.snapShapesToGrid && spacingPt > 1
-                let res = self.bridge.strokeHoldSnapEx(
-                    snapAngles: true,
-                    snapToGrid: snapToGrid,
-                    gridSpacingPt: spacingPt
-                )
-                if res.snapped_shape != NOTATOR_SHAPE_NONE {
-                    self.didSnapCurrentStroke = true
-                    self.lightImpact.impactOccurred(intensity: 0.7)
-                    self.store?.handleWritingStripStrokeMoved()
-                    self.requestRedraw()
-                }
-            }
+        guard toolSettings.canHoldToSnap else {
+            holdSnapTimer.cancel()
+            return
         }
-        holdSnapWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        holdSnapTimer.restart()
     }
 
-    private func cancelHoldToSnapTimer() {
-        holdSnapWorkItem?.cancel()
-        holdSnapWorkItem = nil
+    private func snapHeldStroke() {
+        guard activeStylusTouch != nil, !didSnapCurrentStroke else { return }
+        let spacingPt = currentPage.template.spacingPoints
+        let snapToGrid = toolSettings.snapShapesToGrid && spacingPt > 1
+        let res = bridge.strokeHoldSnapEx(
+            snapAngles: true,
+            snapToGrid: snapToGrid,
+            gridSpacingPt: spacingPt
+        )
+        if res.snapped_shape != NOTATOR_SHAPE_NONE {
+            didSnapCurrentStroke = true
+            lightImpact.impactOccurred(intensity: 0.7)
+            store?.handleWritingStripStrokeMoved()
+            requestRedraw()
+        }
     }
 
     private func cancelAutoAdvanceTimer() {
@@ -1276,7 +1289,7 @@ final class WritingStripCanvasUIView: UIView {
     }
 
     private func cancelTimers() {
-        cancelHoldToSnapTimer()
+        holdSnapTimer.cancel()
         cancelAutoAdvanceTimer()
     }
 

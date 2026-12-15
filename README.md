@@ -72,7 +72,7 @@ Tap the page counter to open **Pages & Paper**. Choose **This Page** or **All Pa
 
 ## Replay handwriting
 
-Select **Pen** or **Pencil** in a note and choose **More Options → Replay Handwriting**. Watch a right-handed pass on top and a left-handed pass below it. Each writes “hello” and an equation, then shades with a lower grip. **Stop** returns to the original note. **Run Again** repeats the same input. To compare brushes, close the results, change your settings and replay. For automation, launch with `--replay-handwriting`.
+Select **Pen** or **Pencil** in a note and choose **More Options → Diagnostics → Replay Handwriting**. Watch a right-handed pass on top and a left-handed pass below it. Each writes “hello” and an equation, then shades with a lower grip. **Stop** returns to the original note. **Run Again** repeats the same input. To compare brushes, close the results, change your settings and replay. For automation, launch with `--replay-handwriting`.
 
 The replay uses a temporary dotted page and disables Scribble to Erase for hatching. The seeded 240 Hz traces vary speed, tremor, pressure, tilt, azimuth, barrel roll and lift timing. The display loop batches samples, delivers delayed pressure and angle corrections, and occasionally omits a prediction to exercise the fallback. **Copy JSON** includes the seed, per-hand rendering data and checks for resting palms, short accidental pans, finger taps and pinches. These checks run the canvas gesture rules with synthetic contacts. Hardware palm classification and physical contact latency require a real Pencil.
 
@@ -84,11 +84,11 @@ The command prints a directory under `ios/build/InkSimulator/` containing the XC
 
 ## Measure canvas performance
 
-From an open note, choose **More Options → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.
+From an open note, choose **More Options → Diagnostics → Run 120Hz Benchmark**. The suite creates a temporary 200-stroke page, zooms to width and back, then draws the same 50-, 200-, 600-, and 1,500-sample paths with Pen, Pencil, and Highlighter. It starts on the same type of background as the open page. In the results, **Run Again** lets you choose dotted paper or a generated vector PDF. **Copy JSON** exports all workload rows. The app also writes the report to its Documents directory as `notator-bench-latest.json`.
 
 For automated Release runs, launch with `--perf-bench --perf-bench-iterations=5`. Add `--perf-bench-pdf` for the PDF fixture. Compare matching workload versions, page types, input loops, display rates and thermal conditions. Check `validationFailures`, frame counts, and missing or failed presentations before interpreting percentiles. Each workload reports CPU render wall time (including in-flight waits), GPU time, bytes copied into Metal vertex buffers, and the portion spent restoring committed ink over a live highlighter. Hardware reports include intervals between presented frames and frame-start-to-presentation latency.
 
-Use the physical Pencil latency recorder with a real Pencil for contact-to-presentation measurements. It reports first contact separately from continuous writing, and splits continuous results by the update phase that rendered the frame. The synthetic suite feeds the ink engine directly.
+On an iPad with Apple Pencil, choose **More Options → Diagnostics → Record Pencil Latency**, write normally for 15 seconds and tap **Finish**. The recorder measures physical touch timestamps through Metal presentation. It reports first contact separately from continuous writing, and splits continuous results by the update phase that rendered the frame. The synthetic suite feeds the ink engine directly.
 
 ## TestFlight
 

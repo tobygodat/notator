@@ -26,7 +26,12 @@ struct DockPlacement {
     static let sharedRowWidth: CGFloat = 1140
 
     static func topInset(width: CGFloat) -> CGFloat {
-        width >= sharedRowWidth ? 8 : NotatorTokens.Layout.topPillHeight + 12
+        let inset = NotatorTokens.Layout.chromeInset
+        let title = NotatorTokens.Layout.topPillHeight
+        if width >= sharedRowWidth {
+            return inset + (title - NotatorTokens.Layout.penDockHeight) / 2
+        }
+        return inset + title + 6
     }
 
     init(container: CGSize, strip: CGFloat, preferred: DockEdge, fraction: CGPoint, shortcuts: Int) {

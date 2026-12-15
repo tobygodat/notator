@@ -234,7 +234,7 @@ public final class NotatorStore {
     public var isBenchmarkRunning: Bool = false
     public var benchmarkProgressText: String? = nil
     public var latestBenchmarkReport: InkBenchmarkReport? = nil
-    public var inputLoopMode: CanvasInputLoopMode = .metalDisplayLink
+    public var inputLoopMode: CanvasInputLoopMode
     private(set) var inputLoopCanvasGeneration: Int = 0
     public var isPencilLatencyRecording: Bool = false
     public var isPencilLatencyFinalizing: Bool = false
@@ -290,12 +290,19 @@ public final class NotatorStore {
         preferencesSync: PreferencesSyncController? = nil
     ) {
         self.defaults = defaults
+        inputLoopMode = CanvasInputLoopMode.startupMode(
+            override: CanvasInputLoopMode.launchOverride,
+            saved: defaults.string(forKey: Self.inputLoopModeDefaultsKey),
+            isPad: UIDevice.current.userInterfaceIdiom == .pad,
+            supportsUIUpdateLink: CanvasInputLoopMode.isUIUpdateLinkSupportedByOS
+        )
         self.bridge = bridge
         self.coordinator = coordinator ?? (
             bridge.usesDefaultDatabase ? .shared : NotatorLibraryCoordinator(pdfStore: nil)
         )
         self.preferencesSync = preferencesSync ?? (
-            bridge.usesDefaultDatabase ? PreferencesSyncController() : nil
+            bridge.usesDefaultDatabase && CloudKitSyncCoordinator.systemSyncEnabled
+                ? PreferencesSyncController() : nil
         )
         self.renderer = MetalInkRenderer()
         newNoteStyles = NewNoteStyles(defaults: defaults)
@@ -314,12 +321,6 @@ public final class NotatorStore {
         if let rawMode = defaults.string(forKey: Self.preferredFitModeDefaultsKey),
            let savedMode = PreferredFitMode(rawValue: rawMode) {
             self.preferredFitMode = savedMode
-        }
-        if let overrideMode = CanvasInputLoopMode.launchOverride {
-            self.inputLoopMode = Self.resolveInputLoopMode(overrideMode)
-        } else if let rawInputMode = defaults.string(forKey: Self.inputLoopModeDefaultsKey),
-                  let savedInputMode = CanvasInputLoopMode(rawValue: rawInputMode) {
-            self.inputLoopMode = Self.resolveInputLoopMode(savedInputMode)
         }
         renderer?.pdfTextureCache.onTextureReady = { [weak self] in
             self?.canvasView?.requestRedraw()
@@ -367,8 +368,8 @@ public final class NotatorStore {
         preferencesSync = nil
         renderer = owner.renderer
         scratchOwner = owner
-        toolSettings = owner.toolSettings
         inputLoopMode = owner.inputLoopMode
+        toolSettings = owner.toolSettings
         preferredFitMode = .fitWidth
         guard bridge.isReady else { return }
         registerLifecycleSaveObservers()
@@ -1010,6 +1011,11 @@ public final class NotatorStore {
         }
     }
 
+    func finishPaperReveal() {
+        canvasView?.finishPaperReveal()
+        writingStripView?.finishPaperReveal()
+    }
+
     public func updateActivePageAppearance(
         surface: NotatorTokens.PaperSurface? = nil,
         template: NotatorTokens.PaperTemplate? = nil,
@@ -1027,14 +1033,24 @@ public final class NotatorStore {
             return
         }
 
+        if let surface, !isWritingStripStrokeActive, !isMainCanvasStrokeActive {
+            let now = CACurrentMediaTime()
+            canvasView?.beginPaperReveal(to: surface, allPages: allPages, at: now)
+            writingStripView?.beginPaperReveal(to: surface, at: now)
+        } else {
+            finishPaperReveal()
+        }
         for index in nb.pages.indices where allPages || index == activePageIndex {
             if let surface { nb.pages[index].paperSurface = surface }
             if let template { nb.pages[index].template = template }
         }
         activeNotebook = nb
         syncBrush()
-        if let page = activePage { canvasView?.updateDocument(pages: nb.pages, activePage: page) }
-        writingStripView?.requestRedraw()
+        if let page = activePage {
+            canvasView?.updateDocument(pages: nb.pages, activePage: page)
+            writingStripView?.syncFromStore(page: page, toolSettings: toolSettings,
+                                            isAutoAdvanceEnabled: writingStripAutoAdvance, targetZoom: writingStripZoom)
+        }
         markThumbnailsDirty(pageId: allPages ? nil : current.id)
         reloadLibrary()
         if !isScratchPaper {
@@ -1263,6 +1279,13 @@ public final class NotatorStore {
         selectTool(toolSettings.previousDrawingTool)
     }
 
+    func chooseSqueezeTool(_ tool: ToolKind) {
+        isSqueezePaletteVisible = false
+        if toolSettings.activeTool != tool || spaceInsertionPageID != nil {
+            selectTool(tool)
+        }
+    }
+
     public func selectTool(_ tool: ToolKind) {
         guard !isUsingTemporaryEraser else { return }
         if spaceInsertionPageID != nil {
@@ -1311,10 +1334,10 @@ public final class NotatorStore {
         syncBrush()
     }
 
-    public func selectQuickColorSlot(_ slot: Int) {
+    public func selectQuickColorSlot(_ slot: Int, opensPalette: Bool = true) {
         guard !isUsingTemporaryEraser, (0..<3).contains(slot) else { return }
         let isAlreadySelected = toolSettings.selectedQuickColorSlot == slot
-        if isAlreadySelected && toolSettings.activeTool != .eraser && toolSettings.activeTool != .lasso {
+        if opensPalette && isAlreadySelected && toolSettings.activeTool != .eraser && toolSettings.activeTool != .lasso {
             if case .colorPalette(let openSlot) = activePopover, openSlot == slot {
                 activePopover = .none
             } else {
@@ -2206,7 +2229,7 @@ public final class NotatorStore {
             rememberCanvasPosition()
             if let currentCanvas = canvasView, currentCanvas.isSwappedOnInputModeChange {
                 tornDownSwappedCanvas = currentCanvas
-                currentCanvas.tearDownInputLoops()
+                currentCanvas.tearDownInputLoops(retiringCanvas: true)
             }
             inputLoopMode = resolved
             inputLoopCanvasGeneration &+= 1
@@ -2232,6 +2255,7 @@ public final class NotatorStore {
     }
 
     private func detachPencilLatencyRecorderFromCanvas() {
+        renderer?.onPencilGPUCompleted = nil
         let boundCanvas = pencilLatencyRecorderCanvasView
         pencilLatencyRecorderCanvasView = nil
         boundCanvas?.attachPencilLatencyRecorder(nil)

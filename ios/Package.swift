@@ -28,6 +28,8 @@ let package = Package(
             path: "Sources/NotatorApp",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
+                // The xtool device profile lacks the iCloud capabilities in NotatorApp.entitlements.
+                .define("NOTATOR_LOCAL_ONLY"),
             ],
             linkerSettings: [
                 .unsafeFlags(["-L\(vendorDir)"]),

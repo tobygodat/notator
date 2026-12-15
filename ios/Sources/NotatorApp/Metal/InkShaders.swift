@@ -129,6 +129,7 @@ final class InkShaderLibrary {
     let paperShadowPipeline: MTLRenderPipelineState
     let inkPipeline: MTLRenderPipelineState
     let highlighterAccumPipeline: MTLRenderPipelineState
+    let paperRevealPipeline: MTLRenderPipelineState
     let tileBlitPipeline: MTLRenderPipelineState
     let opaqueTileBlitPipeline: MTLRenderPipelineState
     let premulBlitPipeline: MTLRenderPipelineState
@@ -245,6 +246,14 @@ final class InkShaderLibrary {
         blitDesc.binaryArchives = archives
         self.tileBlitPipeline = try device.makeRenderPipelineState(descriptor: blitDesc)
 
+        let revealDesc = MTLRenderPipelineDescriptor()
+        revealDesc.colorAttachments[0] = blitDesc.colorAttachments[0]
+        revealDesc.binaryArchives = archives
+        revealDesc.label = "Notator.PaperReveal"
+        revealDesc.vertexFunction = library.makeFunction(name: "fullscreen_quad_vert")
+        revealDesc.fragmentFunction = library.makeFunction(name: "paper_reveal_frag")
+        self.paperRevealPipeline = try device.makeRenderPipelineState(descriptor: revealDesc)
+
         // 4a-opaque. Opaque Tile Blit pipeline (non-blending copy for Layer 1 & PDF background underlay with .dontCare)
         let opaqueBlitDesc = MTLRenderPipelineDescriptor()
         opaqueBlitDesc.label = "Notator.OpaqueTileBlit"
@@ -360,7 +369,7 @@ final class InkShaderLibrary {
         if let archive {
             for desc in [
                 paperDesc, pdfPaperDesc, shadowDesc, inkDesc, hlAccumDesc,
-                blitDesc, premulBlitDesc, screenDesc, pdfHlBlitDesc,
+                blitDesc, revealDesc, premulBlitDesc, screenDesc, pdfHlBlitDesc,
                 lassoDesc, lassoHandleDesc, hoverDesc, rulerDesc,
             ] {
                 try? archive.addRenderPipelineFunctions(descriptor: desc)
@@ -734,6 +743,51 @@ final class InkShaderLibrary {
         }
 
         return color;
+    }
+
+    // Sample the fibres in fixed directions so they stay put as the wet edge passes.
+    inline float sheetFibre(float2 p) {
+        float2 a = float2(p.x * 0.5 - p.y * 0.866, p.x * 0.866 + p.y * 0.5);
+        float2 b = float2(p.x * 0.5 + p.y * 0.866, p.y * 0.5 - p.x * 0.866);
+        return valueNoise(a * float2(0.27, 0.11)) + valueNoise(b * float2(0.38, 0.086)) - 1.0;
+    }
+
+    fragment float4 paper_reveal_frag(QuadOut in [[stage_in]],
+                                      texture2d<float> previous [[texture(0)]],
+                                      constant float4& timing [[buffer(0)]],
+                                      constant float4& sheet [[buffer(1)]]) {
+        constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+        float t = timing.x;
+        if (t >= 1.0) return float4(0.0);
+        float3 old = previous.sample(linearSampler, in.uv).rgb;
+        if (timing.y > 0.5) return float4(old, 1.0 - t);
+        if (t <= 0.0) return float4(old, 1.0);
+
+        // Start just left of the paper menu. Reserve the last bit of travel for
+        // clearing the feathered edge at the far corner, even on a clipped page.
+        float2 point = in.position.xy / timing.w - sheet.xy;
+        float2 origin = sheet.zw * float2(0.46, 0.27);
+        float reach = length(max(origin, sheet.zw - origin));
+        float width = clamp(reach * 0.065, 14.0, 68.0);
+        float radius = reach * t * (1.10 - 0.10 * t) + width * 1.5 * t * t * t;
+        float lead = distance(point, origin) - radius;
+        if (lead >= width * 1.25) return float4(old, 1.0);
+        if (lead <= -width * 1.5) return float4(0.0);
+
+        float grown = smoothstep(0.0, 2.5 * width, radius);
+        float swell = valueNoise(point / (width * 3.1) + float2(7.1, 3.4)) - 0.5;
+        float grain = valueNoise(point / (width * 0.55)) - 0.5;
+        float edge = lead / width + swell * 0.78 * grown + grain * 0.15 + sheetFibre(point) * 0.085;
+        float born = smoothstep(0.0, 0.045, t);
+        float coverage = (1.0 - smoothstep(-0.42, 0.08, edge)) * born;
+
+        // A narrow contact shadow and a soft outer wash distinguish two pale
+        // stocks. Keep the writing in register on both sides of the boundary.
+        float ahead = max(0.0, edge + 0.17);
+        float contact = exp(-ahead * 12.0);
+        float wash = 1.0 - smoothstep(0.0, 0.70, ahead);
+        float shade = (0.095 * contact + 0.048 * wash) * timing.z * born;
+        return float4(old * (1.0 - shade * float3(0.84, 0.95, 1.08)), 1.0 - coverage);
     }
 
     fragment float4 paper_template_frag(QuadOut in [[stage_in]],

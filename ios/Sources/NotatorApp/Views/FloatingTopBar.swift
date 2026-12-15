@@ -12,6 +12,7 @@ struct FloatingTopBar: View {
     @State private var editingNotebookID: String?
     @State private var draftTitle: String = ""
     @FocusState private var titleFieldFocused: Bool
+    @State private var didHoldToRedo = false
 
     private var isCompactWidth: Bool { availableWidth < 520 }
     private var isEditingTitle: Bool { editingNotebookID != nil }
@@ -25,14 +26,13 @@ struct FloatingTopBar: View {
         let shared = topDock && availableWidth >= DockPlacement.sharedRowWidth
         HStack(spacing: isCompactWidth ? 4 : 12) {
             leftCapsule
-                .modifier(WorkspaceTitleReveal())
                 .frame(maxWidth: shared ? 246 : nil, alignment: .leading)
             Spacer(minLength: 8)
             rightCapsule
                 .frame(maxWidth: shared ? 246 : nil, alignment: .trailing)
         }
         .padding(.horizontal, NotatorTokens.Layout.chromeInset)
-        .padding(.top, topDock ? (shared ? 13 : 6) : NotatorTokens.Layout.chromeInset)
+        .padding(.top, NotatorTokens.Layout.chromeInset)
         .onChange(of: store.activeNotebook?.id) { _, _ in editingNotebookID = nil }
     }
 
@@ -122,36 +122,41 @@ struct FloatingTopBar: View {
         HStack(spacing: 0) {
             // Undo (long-press = Redo when in compact Slide Over width)
             Button {
-                store.performUndo()
-            } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(store.canUndo ? NotatorTokens.inkPrimary : NotatorTokens.inkMuted.opacity(0.35))
-                    .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(NotatorPressButtonStyle())
-            .disabled(!store.canUndo)
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.4).onEnded { _ in
-                    if isCompactWidth && store.canRedo {
-                        store.performRedo()
-                    }
+                // Releasing a completed hold also fires the button, which would undo the redo.
+                if didHoldToRedo {
+                    didHoldToRedo = false
+                } else if store.canUndo {
+                    store.performUndo()
                 }
+            } label: {
+                HistoryGlyph(redo: false, available: store.canUndo)
+            }
+            .buttonStyle(InstrumentPressStyle())
+            .disabled(!store.canUndo && !(isCompactWidth && store.canRedo))
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.4)
+                    .onChanged { _ in didHoldToRedo = false }
+                    .onEnded { _ in
+                        if isCompactWidth && store.canRedo {
+                            didHoldToRedo = true
+                            store.performRedo()
+                        }
+                    }
             )
             .accessibilityLabel("Undo")
+            .accessibilityActions {
+                if isCompactWidth && store.canRedo {
+                    Button("Redo") { store.performRedo() }
+                }
+            }
 
             if !isCompactWidth {
                 Button {
                     store.performRedo()
                 } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(store.canRedo ? NotatorTokens.inkPrimary : NotatorTokens.inkMuted.opacity(0.35))
-                        .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
-                        .contentShape(Rectangle())
+                    HistoryGlyph(redo: true, available: store.canRedo)
                 }
-                .buttonStyle(NotatorPressButtonStyle())
+                .buttonStyle(InstrumentPressStyle())
                 .disabled(!store.canRedo)
                 .accessibilityLabel("Redo")
 
@@ -235,9 +240,14 @@ struct FloatingTopBar: View {
                             .fill(NotatorTokens.accentSubtle)
                             .frame(width: 36, height: 36)
                     }
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(isOverflowHighlightActive ? NotatorTokens.accentPrimary : NotatorTokens.inkPrimary)
+                    HStack(spacing: 3) {
+                        ForEach(-1...1, id: \.self) { index in
+                            Circle().frame(width: 3.5, height: 3.5)
+                                .offset(x: isOverflowHighlightActive && !reduceMotion ? CGFloat(index) : 0)
+                        }
+                    }
+                    .foregroundStyle(isOverflowHighlightActive ? NotatorTokens.accentPrimary : NotatorTokens.inkPrimary)
+                    .accessibilityHidden(true)
                 }
                 .frame(width: NotatorTokens.Layout.minTouchTarget, height: NotatorTokens.Layout.topPillHeight)
                 .contentShape(Rectangle())

@@ -158,7 +158,7 @@ final class NotebookSwitchingTests: XCTestCase {
                 XCTAssertEqual(store.notebooks.count, expected)
                 XCTAssertEqual(store.notebooks.first?.id, id)
                 store.searchQuery = "  untitled  "
-                store.applyCurrentFilter()
+                store.notebookZoom.closeToLibrary(store: store, reduceMotion: false)
                 XCTAssertEqual(store.notebooks.count, expected - 1)
                 store.openNotebook(id: id)
                 XCTAssertNil(store.sidebarSelection)

@@ -7,8 +7,7 @@ use serde::Serialize;
 use crate::autosave::{BackgroundPageWriter, PageSaveJob};
 use crate::codec::{SnapshotStroke, StoredStroke, decode_page_strokes, encode_page_snapshot};
 use crate::filter::{
-    StrokeFilter, catch_up_at_zoom, corrected_dynamics, patch_estimated_point,
-    smooth_window_at_zoom, trim_hooks_at_zoom,
+    StrokeFilter, catch_up_at_zoom, corrected_dynamics, smooth_window_at_zoom, trim_hooks_at_zoom,
 };
 use crate::scribble::ScribblePath;
 use crate::shape::{
@@ -1678,8 +1677,6 @@ impl NotatorEngine {
         }
 
         let mut dirty = NotatorRect::EMPTY;
-        let mut active_changed = false;
-        let mut committed_changed = false;
         let mut min_active_patched_idx: Option<usize> = None;
         let mut patched_last_active = false;
         let mut committed_patched_mask = 0u8;
@@ -1695,10 +1692,25 @@ impl NotatorEngine {
             }
             // 1. Check active in-progress stroke first.
             if let Some(ref mut active) = self.active_ink
-                && let Some(idx) = patch_estimated_point(&mut active.points, sample)
+                && let Some(idx) = active
+                    .points
+                    .iter()
+                    .rposition(|p| p.estimation_id == sample.estimation_id)
             {
-                let _ = patch_estimated_point(&mut active.raw_points, sample);
-                active_changed = true;
+                let point = active.points[idx];
+                let corrected = corrected_dynamics(point, sample);
+                if corrected == point {
+                    continue;
+                }
+                active.points[idx] = corrected;
+                // Smoothing moves displayed positions but keeps both buffers in sample order.
+                let raw = &mut active.raw_points[idx];
+                debug_assert_eq!(raw.estimation_id, point.estimation_id);
+                *raw = StrokePoint {
+                    x: raw.x,
+                    y: raw.y,
+                    ..corrected
+                };
                 if idx + 1 == active.points.len() {
                     patched_last_active = true;
                 }
@@ -1728,7 +1740,6 @@ impl NotatorEngine {
                             break;
                         }
                         st.points[idx] = corrected;
-                        committed_changed = true;
                         committed_patched_mask |= 1u8 << offset;
                         dirty = dirty.union(PageDocument::stroke_bounds_for_window(
                             &st.points,
@@ -1788,8 +1799,8 @@ impl NotatorEngine {
 
         NotatorEstimationUpdateResult {
             dirty_rect: dirty,
-            committed_changed: u8::from(committed_changed),
-            active_changed: u8::from(active_changed),
+            committed_changed: u8::from(committed_patched_mask != 0),
+            active_changed: u8::from(min_active_patched_idx.is_some()),
             _pad: [0; 6],
         }
     }
@@ -3935,6 +3946,65 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_active_estimates_preserve_smoothed_ink_and_mesh_revision() {
+        let mut engine = NotatorEngine::new(":memory:").unwrap();
+        let samples: Vec<_> = (0..40)
+            .map(|i| NotatorInputSample {
+                x: i as f32 * 1.5,
+                y: if i == 8 { 50.5 } else { 50.0 },
+                timestamp: i as f64 / 240.0,
+                estimation_id: i + 1,
+                ..Default::default()
+            })
+            .collect();
+        engine.stroke_begin(samples[0]);
+        engine.stroke_append(&samples[1..]);
+        let active = engine.active_ink.as_ref().unwrap();
+        let (displayed, raw) = (active.points[8], active.raw_points[8]);
+        assert_ne!(displayed.y, raw.y);
+
+        let patch = NotatorInputSample {
+            estimation_id: displayed.estimation_id,
+            force: 0.8,
+            altitude: 0.6,
+            azimuth_x: 3.0,
+            azimuth_y: 4.0,
+            ..Default::default()
+        };
+        assert_eq!(engine.update_estimated_samples(&[patch]).active_changed, 1);
+        let active = engine.active_ink.as_ref().unwrap();
+        assert_eq!(active.points[8], corrected_dynamics(displayed, patch));
+        assert_eq!(active.raw_points[8], corrected_dynamics(raw, patch));
+        let revision = engine.active_prefix(0).0;
+        let vertices = engine.active_vertices().to_vec();
+        let duplicate = NotatorInputSample {
+            azimuth_x: 6.0,
+            azimuth_y: 8.0,
+            ..patch
+        };
+        let result = engine.update_estimated_samples(&[duplicate, patch]);
+        assert_eq!((result.active_changed, result.committed_changed), (0, 0));
+        assert!(result.dirty_rect.is_empty());
+        assert_eq!(engine.active_prefix(revision), (revision, vertices.len()));
+        assert_eq!(engine.active_vertices(), vertices);
+
+        let roll = NotatorInputSample {
+            roll_angle: 0.7,
+            ..samples[39]
+        };
+        let mixed = engine.update_estimated_samples(&[duplicate, roll]);
+        assert_eq!(mixed.active_changed, 1);
+        let active = engine.active_ink.as_ref().unwrap();
+        assert_eq!(active.points[39].roll_angle, roll.roll_angle);
+        assert_eq!(
+            mixed.dirty_rect,
+            PageDocument::stroke_bounds_for_window(&active.points, 39, active.style.width_pt)
+        );
+        let fresh = tessellate_stroke(&active.points, active.style, false);
+        assert_eq!(engine.active_vertices(), fresh.vertices);
+    }
+
+    #[test]
     fn batched_estimation_distinguishes_active_vs_committed_and_preserves_parity() {
         let mut engine = NotatorEngine::new(":memory:").unwrap();
         let nb = engine
@@ -4017,14 +4087,15 @@ mod tests {
         assert!(!res_committed.dirty_rect.is_empty());
 
         // 3. Start a new stroke and send a mixed batch patching BOTH committed + active!
-        engine.stroke_begin(NotatorInputSample {
+        let reused = NotatorInputSample {
             x: 10.0,
             y: 120.0,
             timestamp: 1.0,
             force: 0.3,
-            estimation_id: 9101,
+            estimation_id: 9005,
             ..Default::default()
-        });
+        };
+        engine.stroke_begin(reused);
         engine.stroke_append(&[NotatorInputSample {
             x: 35.0,
             y: 120.0,
@@ -4047,6 +4118,19 @@ mod tests {
         ]);
         assert_eq!(res_mixed.active_changed, 1);
         assert_eq!(res_mixed.committed_changed, 1);
+
+        // A matching active ID takes priority even when the packet is a duplicate.
+        let correction = NotatorInputSample {
+            estimation_id: 9007,
+            force: 0.8,
+            ..Default::default()
+        };
+        let result = engine.update_estimated_samples(&[reused, correction]);
+        assert_eq!((result.active_changed, result.committed_changed), (0, 1));
+        let points = &engine.page.as_ref().unwrap().strokes[0].points;
+        let force = |id| points.iter().find(|p| p.estimation_id == id).unwrap().force;
+        assert_eq!(force(9005), 0.95);
+        assert_eq!(force(9007), 0.8);
     }
 
     #[test]

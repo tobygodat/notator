@@ -10,7 +10,9 @@ public struct RootWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPortraitDrawerOpen: Bool = false
     @State private var drawerDragTranslation: CGFloat = 0
-    @State private var isDraggingDrawer: Bool = false
+    @State private var drawerMounted = false
+    @GestureState private var drawerDragActive = false
+    @State private var horizontalDrag: Bool?
 
     public init(store: NotatorStore) {
         self.store = store
@@ -19,6 +21,9 @@ public struct RootWorkspaceView: View {
     public var body: some View {
         GeometryReader { geo in
             let isLandscapeSplit = geo.size.width >= 900
+            let drawerWidth = min(NotatorTokens.Layout.sidebarWidth, geo.size.width * 0.82)
+            let rawX = (isPortraitDrawerOpen ? 0 : -drawerWidth) + drawerDragTranslation
+            let progress = min(max(1 + rawX / max(drawerWidth, 1), 0), 1)
 
             ZStack {
                 if isLandscapeSplit {
@@ -43,17 +48,11 @@ public struct RootWorkspaceView: View {
                     .navigationSplitViewStyle(.balanced)
                 } else {
                     // Portrait / Split View / Slide Over: 1:1 interactive finger-only edge drawer
-                    let drawerWidth = min(NotatorTokens.Layout.sidebarWidth, geo.size.width * 0.82)
-                    let baseX: CGFloat = isPortraitDrawerOpen ? 0 : -drawerWidth
-                    let rawX = baseX + drawerDragTranslation
                     let drawerOffsetX: CGFloat = if rawX > 0 {
                         NotatorTokens.Motion.rubberband(offset: rawX, dimension: drawerWidth)
                     } else {
                         max(-drawerWidth, rawX)
                     }
-                    let progress = min(max((drawerOffsetX + drawerWidth) / max(drawerWidth, 1), 0), 1)
-                    let showDrawerLayer = isPortraitDrawerOpen || isDraggingDrawer || progress > 0.001
-
                     ZStack(alignment: .leading) {
                         detailContent(reservesSidebarToggle: true)
 
@@ -62,7 +61,7 @@ public struct RootWorkspaceView: View {
                             DirectTouchEdgePanOverlay(
                                 edgeWidth: 24,
                                 onDragChanged: { tx in
-                                    isDraggingDrawer = true
+                                    drawerMounted = true
                                     drawerDragTranslation = max(0, tx)
                                 },
                                 onDragEnded: { tx, vx in
@@ -76,7 +75,7 @@ public struct RootWorkspaceView: View {
                             .ignoresSafeArea()
                         }
 
-                        if showDrawerLayer {
+                        if isPortraitDrawerOpen || drawerMounted {
                             NotatorTokens.scrimModal
                                 .opacity(Double(progress))
                                 .ignoresSafeArea()
@@ -100,13 +99,22 @@ public struct RootWorkspaceView: View {
                             }
                             .offset(x: reduceMotion ? 0 : drawerOffsetX)
                             .opacity(reduceMotion ? Double(progress) : 1.0)
-                            .gesture(
+                            .allowsHitTesting(isPortraitDrawerOpen)
+                            .accessibilityHidden(!isPortraitDrawerOpen)
+                            .transition(reduceMotion ? .opacity : .move(edge: .leading))
+                            .simultaneousGesture(
                                 DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                                    .updating($drawerDragActive) { _, active, _ in active = true }
                                     .onChanged { value in
-                                        isDraggingDrawer = true
+                                        if horizontalDrag == nil {
+                                            horizontalDrag = abs(value.translation.width) > abs(value.translation.height) * 1.2
+                                        }
+                                        guard horizontalDrag == true else { return }
                                         drawerDragTranslation = value.translation.width
                                     }
                                     .onEnded { value in
+                                        defer { horizontalDrag = nil }
+                                        guard horizontalDrag == true else { return }
                                         finishPortraitDrawerDrag(
                                             translationX: value.translation.width,
                                             velocityX: value.velocity.width,
@@ -120,7 +128,15 @@ public struct RootWorkspaceView: View {
             }
             // Keep one hit target outside the moving split columns and drawer.
             .overlay(alignment: .topLeading) {
-                sidebarToggle(isSplit: isLandscapeSplit)
+                sidebarToggle(isSplit: isLandscapeSplit, progress: progress)
+            }
+            .onChange(of: drawerDragActive) { _, active in
+                // GestureState also resets when a scroll or a system gesture cancels the drag.
+                guard !active else { return }
+                horizontalDrag = nil
+                if isPortraitDrawerOpen && drawerDragTranslation != 0 {
+                    settleDrawer(open: true)
+                }
             }
             .allowsHitTesting(!store.isBenchmarkRunning)
             .accessibilityHidden(store.isBenchmarkRunning)
@@ -206,25 +222,22 @@ public struct RootWorkspaceView: View {
         .tint(NotatorTokens.accentPrimary)
     }
 
-    private func sidebarToggle(isSplit: Bool) -> some View {
+    private func sidebarToggle(isSplit: Bool, progress: CGFloat) -> some View {
         let isOpen = isSplit ? store.columnVisibility != .detailOnly : isPortraitDrawerOpen
         let followsEditor = !isOpen && store.activeNotebook != nil
         let hidden = followsEditor && store.focusMode
         let faded = followsEditor && store.isChromeAutoFaded
         return Button {
             store.dismissPopoverIfNeeded()
-            withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-                if isSplit {
+            if isSplit {
+                withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
                     store.columnVisibility = isOpen ? .detailOnly : .all
-                } else {
-                    isPortraitDrawerOpen.toggle()
-                    drawerDragTranslation = 0
                 }
+            } else {
+                settleDrawer(open: !isOpen)
             }
         } label: {
-            Image(systemName: "sidebar.left")
-                .font(.body.weight(.medium))
-                .foregroundStyle(NotatorTokens.inkPrimary)
+            SidebarGlyph(progress: isSplit ? (isOpen ? 1 : 0) : progress)
                 .frame(width: NotatorTokens.Layout.topPillHeight, height: NotatorTokens.Layout.topPillHeight)
                 .background {
                     if !isOpen && store.activeNotebook == nil {
@@ -247,8 +260,18 @@ public struct RootWorkspaceView: View {
     private func closeSidebar() {
         withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
             store.columnVisibility = .detailOnly
-            isPortraitDrawerOpen = false
+        }
+        settleDrawer(open: false)
+    }
+
+    private func settleDrawer(open: Bool) {
+        // Keep the outgoing view alive while its offset settles, including a cancelled edge swipe.
+        drawerMounted = drawerMounted || isPortraitDrawerOpen
+        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion), completionCriteria: .removed) {
+            isPortraitDrawerOpen = open
             drawerDragTranslation = 0
+        } completion: {
+            if !isPortraitDrawerOpen && drawerDragTranslation == 0 { drawerMounted = false }
         }
     }
 
@@ -256,11 +279,7 @@ public struct RootWorkspaceView: View {
         let baseX: CGFloat = isPortraitDrawerOpen ? 0 : -drawerWidth
         let projectedEndX = baseX + translationX + NotatorTokens.Motion.project(velocity: velocityX)
         let shouldOpen = projectedEndX > -drawerWidth * 0.48
-        withAnimation(NotatorTokens.Motion.drawer(reduceMotion: reduceMotion)) {
-            isPortraitDrawerOpen = shouldOpen
-            drawerDragTranslation = 0
-            isDraggingDrawer = false
-        }
+        settleDrawer(open: shouldOpen)
     }
 
     @ViewBuilder
@@ -280,12 +299,37 @@ public struct RootWorkspaceView: View {
                         guard store.activeNotebook?.id == id else { return }
                         store.notebookZoom.prepareOpen(id, frame: frame, reduceMotion: reduceMotion)
                         store.columnVisibility = .detailOnly
+                        drawerMounted = false
                         isPortraitDrawerOpen = false
                         drawerDragTranslation = 0
                     }
                 }
             )
         }
+    }
+}
+
+struct SidebarGlyph: View {
+    let progress: CGFloat
+
+    var body: some View {
+        let outline = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        outline
+            .fill(NotatorTokens.accentPrimary.opacity(0.22 * progress))
+            .mask(alignment: .leading) { Rectangle().frame(width: 8) }
+            .overlay(alignment: .leading) {
+                Rectangle().frame(width: 1.5).offset(x: 7)
+                VStack(spacing: 2) {
+                    Capsule().frame(width: 3.5, height: 1.25)
+                    Capsule().frame(width: 3.5, height: 1.25)
+                }
+                .offset(x: 2.5)
+                .opacity(0.25 + 0.75 * progress)
+            }
+            .overlay(outline.strokeBorder(lineWidth: 1.65))
+            .foregroundStyle(NotatorTokens.inkPrimary)
+            .frame(width: 22, height: 18)
+            .accessibilityHidden(true)
     }
 }
 
@@ -361,8 +405,10 @@ private final class EdgePanPassThroughView: UIView, UIGestureRecognizerDelegate 
         switch recognizer.state {
         case .began, .changed:
             onDragChanged?(tx)
-        case .ended, .cancelled, .failed:
+        case .ended:
             onDragEnded?(tx, vx)
+        case .cancelled, .failed:
+            onDragEnded?(0, 0)
         default:
             break
         }

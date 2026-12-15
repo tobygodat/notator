@@ -407,4 +407,141 @@ final class WritingStripTests: XCTestCase {
         XCTAssertFalse(store.isWritingStripVisible)
         XCTAssertFalse(store.isWritingStripStrokeActive)
     }
+
+    // MARK: - Overlay Ergonomics (Small Widths, 44pt Targets, Hand Movements)
+
+    func testRailLayoutPreservesControlsAnd44ptBudgetAcrossWidthsAndDynamicType() {
+        let slideOver = WritingStripRailLayout.resolve(containerWidth: 320, isAccessibilityDynamicType: false)
+        XCTAssertTrue(slideOver.showsZoomButton, "320pt Slide Over should keep the zoom cycle button")
+        XCTAssertEqual(slideOver.horizontalInset, 8)
+        XCTAssertGreaterThanOrEqual(slideOver.zoomPillMinWidth, NotatorTokens.Layout.minTouchTarget)
+
+        let splitThird = WritingStripRailLayout.resolve(containerWidth: 375, isAccessibilityDynamicType: false)
+        XCTAssertTrue(splitThird.showsZoomButton)
+
+        let wide = WritingStripRailLayout.resolve(containerWidth: 1024, isAccessibilityDynamicType: false)
+        XCTAssertTrue(wide.showsZoomButton)
+        XCTAssertEqual(wide.horizontalInset, NotatorTokens.Layout.chromeInset)
+        XCTAssertEqual(wide.itemSpacing, 4)
+
+        // Slide Over + Accessibility Dynamic Type drops the zoom pill before compressing 44pt buttons.
+        let slideOverAX = WritingStripRailLayout.resolve(containerWidth: 320, isAccessibilityDynamicType: true)
+        XCTAssertFalse(slideOverAX.showsZoomButton)
+
+        let splitThirdAX = WritingStripRailLayout.resolve(containerWidth: 375, isAccessibilityDynamicType: true)
+        XCTAssertTrue(splitThirdAX.showsZoomButton)
+
+        // Ultra-narrow width drops the zoom pill while keeping all five 44pt buttons within budget.
+        let ultraNarrow = WritingStripRailLayout.resolve(containerWidth: 270, isAccessibilityDynamicType: false)
+        XCTAssertFalse(ultraNarrow.showsZoomButton)
+
+        for width in [CGFloat(270), 320, 375, 438, 520, 768, 1024] {
+            for isAX in [false, true] {
+                let layout = WritingStripRailLayout.resolve(containerWidth: width, isAccessibilityDynamicType: isAX)
+                let innerWidth = width - layout.horizontalInset * 2 - layout.railPadding * 2
+                let buttonCount: CGFloat = 5
+                let zoomW: CGFloat = layout.showsZoomButton ? layout.zoomPillMinWidth : 0
+                let gapCount: CGFloat = layout.showsZoomButton ? 7 : 6
+                let minRequired = buttonCount * NotatorTokens.Layout.minTouchTarget
+                    + zoomW + 1 + layout.dividerPadding * 2 + layout.itemSpacing * gapCount + 2
+                XCTAssertLessThanOrEqual(minRequired, innerWidth, "Overflow at width=\(width), isAX=\(isAX)")
+            }
+        }
+    }
+
+    func testTargetOverlayHitRectAndGrabHandleMetrics() {
+        let normalRect = CGRect(x: 120, y: 200, width: 240, height: 72)
+
+        // Draw-with-Finger OFF: generous hit rect covering the entire target box (>= 44pt).
+        let standardHit = WritingStripTargetOverlayView.hitRect(for: normalRect, isDrawWithFingerEnabled: false)
+        XCTAssertTrue(standardHit.contains(normalRect))
+        XCTAssertGreaterThanOrEqual(standardHit.width, NotatorTokens.Layout.minTouchTarget)
+        XCTAssertGreaterThanOrEqual(standardHit.height, NotatorTokens.Layout.minTouchTarget)
+
+        // Tiny zoomed-out target rect still meets 44×44pt minimum touch target.
+        let tinyRect = CGRect(x: 100, y: 100, width: 12, height: 10)
+        let tinyHit = WritingStripTargetOverlayView.hitRect(for: tinyRect, isDrawWithFingerEnabled: false)
+        XCTAssertGreaterThanOrEqual(tinyHit.width, NotatorTokens.Layout.minTouchTarget)
+        XCTAssertGreaterThanOrEqual(tinyHit.height, NotatorTokens.Layout.minTouchTarget)
+
+        // Draw-with-Finger ON: top grab handle is >= 44×44pt while leaving lower writing interior open.
+        let fingerDrawHit = WritingStripTargetOverlayView.hitRect(for: normalRect, isDrawWithFingerEnabled: true)
+        XCTAssertGreaterThanOrEqual(fingerDrawHit.width, NotatorTokens.Layout.minTouchTarget)
+        XCTAssertGreaterThanOrEqual(fingerDrawHit.height, NotatorTokens.Layout.minTouchTarget)
+        XCTAssertTrue(fingerDrawHit.contains(CGPoint(x: normalRect.midX, y: normalRect.minY)))
+        XCTAssertFalse(fingerDrawHit.contains(CGPoint(x: normalRect.midX, y: normalRect.maxY - 8)))
+
+        // Grab handle expands subtly while dragging unless Reduce Motion is enabled, and never exceeds box width.
+        let restingHandle = WritingStripTargetOverlayView.grabHandleRect(
+            for: normalRect, isDragging: false, reduceMotion: false
+        )
+        let draggingHandle = WritingStripTargetOverlayView.grabHandleRect(
+            for: normalRect, isDragging: true, reduceMotion: false
+        )
+        let reduceMotionHandle = WritingStripTargetOverlayView.grabHandleRect(
+            for: normalRect, isDragging: true, reduceMotion: true
+        )
+        XCTAssertGreaterThan(draggingHandle.width, restingHandle.width)
+        XCTAssertGreaterThan(draggingHandle.height, restingHandle.height)
+        XCTAssertEqual(reduceMotionHandle, restingHandle)
+
+        let tinyHandle = WritingStripTargetOverlayView.grabHandleRect(
+            for: tinyRect, isDragging: false, reduceMotion: false
+        )
+        XCTAssertLessThanOrEqual(tinyHandle.width, tinyRect.width)
+    }
+
+    private final class Contact: UITouch {
+        var kind = TouchType.direct
+        var contactPhase = Phase.began
+        var radius: CGFloat = 18
+        override var type: TouchType { kind }
+        override var phase: Phase { contactPhase }
+        override var majorRadius: CGFloat { radius }
+    }
+
+    @MainActor
+    func testTargetOverlayTouchPolicyRejectsPalmsPencilAndMultiTouch() {
+        let finger = Contact()
+        let secondFinger = Contact()
+        let departingFinger = Contact()
+        departingFinger.contactPhase = .ended
+        let palm = Contact()
+        palm.radius = 46
+        let pencil = Contact()
+        pencil.kind = .pencil
+
+        XCTAssertTrue(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [finger]))
+        // Departing touch from a rapid lift-and-regrab must not block a single active finger.
+        XCTAssertTrue(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [finger, departingFinger]))
+        // All touches lifted (e.g. .ended event) must still pass through so panGesture can finish cleanly.
+        XCTAssertTrue(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [departingFinger]))
+
+        XCTAssertFalse(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [finger, secondFinger]))
+        XCTAssertFalse(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [palm]))
+        XCTAssertFalse(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [pencil]))
+        XCTAssertFalse(WritingStripTargetTouchPolicy.allowsSingleFingerDrag(touches: [finger, pencil]))
+    }
+
+    @MainActor
+    func testTargetOverlayHitTestAndHideBehavior() {
+        let overlay = WritingStripTargetOverlayView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        XCTAssertTrue(overlay.isHidden)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: 200, y: 200), with: nil))
+
+        let target = CGRect(x: 150, y: 200, width: 220, height: 80)
+        overlay.updateTarget(screenRect: target, isAutoAdvanceEnabled: true)
+        XCTAssertFalse(overlay.isHidden)
+        XCTAssertTrue(overlay.hitTest(CGPoint(x: 260, y: 240), with: nil) === overlay)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: 40, y: 40), with: nil))
+
+        overlay.isDrawWithFingerEnabled = true
+        XCTAssertTrue(overlay.hitTest(CGPoint(x: target.midX, y: target.minY), with: nil) === overlay)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: target.midX, y: target.maxY - 6), with: nil))
+
+        overlay.updateTarget(screenRect: nil, isAutoAdvanceEnabled: false)
+        XCTAssertTrue(overlay.isHidden)
+        XCTAssertFalse(overlay.isDraggingTarget)
+        XCTAssertNil(overlay.hitTest(CGPoint(x: target.midX, y: target.minY), with: nil))
+    }
 }

@@ -23,6 +23,23 @@ private final class MockKVBacking: KeyValueSyncBacking {
 
 @MainActor
 final class CloudKitSyncTests: XCTestCase {
+    func testLocalLaunchAndForegroundSkipSystemAccountLookup() throws {
+        let dir = try makeTempDir("local-launch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bridge = NotatorBridge(databaseURL: dir.appendingPathComponent("library.sqlite"))
+        let coordinator = NotatorLibraryCoordinator(pdfStore: nil)
+        let sync = CloudKitSyncCoordinator(replayTestBatches: false)
+        XCTAssertFalse(CloudKitSyncCoordinator.systemSyncEnabled)
+        sync.accountFingerprintProvider = {
+            XCTFail("A local build must not query the iCloud account")
+            return nil
+        }
+        sync.attach(bridge: bridge, libraryCoordinator: coordinator)
+        sync.fetchChangesOnForeground()
+        XCTAssertEqual(sync.status, .disabled)
+        XCTAssertTrue(bridge.isReady)
+    }
+
     private func makeTempDir(_ name: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("notator-ck-\(name)-\(UUID().uuidString)", isDirectory: true)
@@ -550,6 +567,14 @@ final class CloudKitSyncTests: XCTestCase {
         store1.isWritingStripStrokeActive = false
         XCTAssertTrue(store1.closeScratchPaper())
         store1.bridge.close()
+
+        // An intervening local-only launch must leave the pending batch for its owner.
+        let local = CloudKitSyncCoordinator(replayTestBatches: false)
+        let localBridge = NotatorBridge(databaseURL: dbURL)
+        local.attach(bridge: localBridge, libraryCoordinator: coord1)
+        local.flushBufferedRemoteChangesIfIdle()
+        XCTAssertFalse(localBridge.listNotebooks().contains { $0.id == "nb_staged_crash" })
+        localBridge.close()
 
         // Restart with a fresh coordinator and store on the same DB -> staged batch must replay automatically!
         let coord2 = NotatorLibraryCoordinator(pdfStore: nil)

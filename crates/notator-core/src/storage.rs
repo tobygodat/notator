@@ -1236,12 +1236,21 @@ impl Storage {
         pinned_only: bool,
         search_query: Option<&str>,
     ) -> Result<Vec<NotebookSummary>, String> {
+        // Compute the indexed page count once per matching notebook, before joining
+        // its tags. Filtering by one tag must still return all the notebook's tags.
         let mut sql = String::from(
-            "SELECT n.id, n.title, n.folder_id, n.is_pinned, n.created_at, n.updated_at
-             FROM notebooks n",
+            "WITH summaries AS MATERIALIZED (
+                SELECT n.rowid AS notebook_rowid, n.id, n.title, n.folder_id, n.is_pinned,
+                       n.created_at, n.updated_at, n.updated_at_ms,
+                       (SELECT COUNT(*) FROM pages WHERE notebook_id = n.id AND is_deleted = 0) AS page_count,
+                       (SELECT rowid FROM pages WHERE notebook_id = n.id AND is_deleted = 0
+                        ORDER BY order_rank, id LIMIT 1) AS first_page
+                FROM notebooks n",
         );
         if tag_id.is_some() {
-            sql.push_str(" INNER JOIN notebook_tags nt ON nt.notebook_id = n.id AND nt.is_deleted = 0");
+            sql.push_str(
+                " INNER JOIN notebook_tags nt ON nt.notebook_id = n.id AND nt.is_deleted = 0",
+            );
         }
         let mut conditions: Vec<&str> = vec!["n.is_deleted = 0"];
         if folder_id.is_some() {
@@ -1258,7 +1267,18 @@ impl Storage {
         }
         sql.push_str(" WHERE ");
         sql.push_str(&conditions.join(" AND "));
-        sql.push_str(" ORDER BY n.is_pinned DESC, n.updated_at DESC, n.updated_at_ms DESC");
+        // Keep rows for each notebook together even when timestamps tie.
+        sql.push_str(
+            ")
+             SELECT n.id, n.title, n.folder_id, n.is_pinned, n.created_at, n.updated_at,
+                    n.page_count, p.id, p.surface, p.template, p.width_pt, p.height_pt, t.id, t.name
+             FROM summaries n
+             LEFT JOIN pages p ON p.rowid = n.first_page
+             LEFT JOIN notebook_tags links ON links.notebook_id = n.id AND links.is_deleted = 0
+             LEFT JOIN tags t ON t.id = links.tag_id AND t.is_deleted = 0
+             ORDER BY n.is_pinned DESC, n.updated_at DESC, n.updated_at_ms DESC,
+                      n.notebook_rowid, t.name COLLATE NOCASE",
+        );
 
         let mut stmt = self.db.prepare(&sql)?;
         if let Some(fid) = folder_id {
@@ -1272,38 +1292,42 @@ impl Storage {
             stmt.bind_text(3, &pattern)?;
         }
 
-        let mut rows = Vec::new();
+        let mut out: Vec<NotebookSummary> = Vec::new();
         while stmt.step()? {
-            rows.push((
-                stmt.col_text(0),
-                stmt.col_text(1),
-                stmt.col_opt_text(2),
-                stmt.col_i64(3) != 0,
-                stmt.col_i64(4),
-                stmt.col_i64(5),
-            ));
-        }
-        drop(stmt);
-
-        let mut out = Vec::with_capacity(rows.len());
-        for (id, title, fid, is_pinned, created_at, updated_at) in rows {
-            let pages = self.list_pages(&id)?;
-            let first = pages.first();
-            let tags = self.tags_for_notebook(&id)?;
+            let id = stmt.col_text(0);
+            let tag = stmt.col_opt_text(12).map(|id| TagRef {
+                id,
+                name: stmt.col_text(13),
+            });
+            if let Some(last) = out.last_mut()
+                && last.id == id
+            {
+                last.tags.extend(tag);
+                continue;
+            }
+            let page_count = stmt.col_i64(6) as u32;
             out.push(NotebookSummary {
                 id,
-                title,
-                folder_id: fid,
-                is_pinned,
-                created_at,
-                updated_at,
-                page_count: pages.len() as u32,
-                first_page_id: first.map_or_else(String::new, |p| p.id.clone()),
-                first_page_surface: first.map_or(0, |p| p.surface),
-                first_page_template: first.map_or(0, |p| p.template),
-                first_page_width_pt: first.map_or(DEFAULT_PAGE_WIDTH_PT, |p| p.width_pt),
-                first_page_height_pt: first.map_or(DEFAULT_PAGE_HEIGHT_PT, |p| p.height_pt),
-                tags,
+                title: stmt.col_text(1),
+                folder_id: stmt.col_opt_text(2),
+                is_pinned: stmt.col_i64(3) != 0,
+                created_at: stmt.col_i64(4),
+                updated_at: stmt.col_i64(5),
+                page_count,
+                first_page_id: stmt.col_text(7),
+                first_page_surface: stmt.col_i64(8).max(0) as u32,
+                first_page_template: stmt.col_i64(9).max(0) as u32,
+                first_page_width_pt: if page_count == 0 {
+                    DEFAULT_PAGE_WIDTH_PT
+                } else {
+                    stmt.col_f64(10) as f32
+                },
+                first_page_height_pt: if page_count == 0 {
+                    DEFAULT_PAGE_HEIGHT_PT
+                } else {
+                    stmt.col_f64(11) as f32
+                },
+                tags: tag.into_iter().collect(),
             });
         }
         Ok(out)
@@ -1946,6 +1970,56 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_summaries_match_page_order_and_keep_all_live_tags_when_filtered() {
+        let store = Storage::open(":memory:").unwrap();
+        store.db.exec(
+            "INSERT INTO notebooks(id, title, is_pinned, created_at, updated_at, updated_at_ms) VALUES
+                ('a', 'Lecture A', 1, 1, 1, 1000),
+                ('b', 'Lecture B', 0, 1, 2, 2000),
+                ('c', 'Other', 0, 1, 2, 2001),
+                ('d', 'Tied', 0, 1, 2, 2001);
+             INSERT INTO pages(id, notebook_id, page_index, order_rank, updated_at, is_deleted,
+                               surface, template, width_pt, height_pt) VALUES
+                ('old', 'a', 0, 'A', 1, 1, 0, 0, 100, 200),
+                ('last', 'a', 1, 'C', 1, 0, 0, 0, 200, 300),
+                ('second', 'a', 2, 'B', 1, 0, 0, 0, 300, 400),
+                ('first', 'a', 3, 'B', 1, 0, 2, 3, 800, 600),
+                ('gone', 'b', 0, 'A', 1, 1, 0, 0, 500, 600);
+             INSERT INTO tags(id, name, is_deleted) VALUES
+                ('1', 'Zoo', 0), ('2', 'art', 0), ('3', 'Gone', 1), ('4', 'Removed', 0);
+             INSERT INTO notebook_tags(notebook_id, tag_id, is_deleted) VALUES
+                ('a', '1', 0), ('a', '2', 0), ('a', '3', 0), ('a', '4', 1), ('b', '1', 1),
+                ('c', '1', 0), ('c', '2', 0), ('d', '2', 0);",
+        ).unwrap();
+
+        let all = store.list_notebooks(None, None, false, None).unwrap();
+        assert_eq!(
+            all.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "d", "b"]
+        );
+        for summary in &all {
+            let detail = store.get_notebook(&summary.id).unwrap().unwrap();
+            let mut expected = serde_json::to_value(detail).unwrap();
+            expected.as_object_mut().unwrap().remove("pages");
+            assert_eq!(serde_json::to_value(summary).unwrap(), expected);
+        }
+        let filtered = store
+            .list_notebooks(None, Some("1"), false, Some(" LECTURE "))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        let note = &filtered[0];
+        assert_eq!(note.page_count, 3);
+        assert_eq!(note.first_page_id, "first");
+        assert_eq!(
+            note.tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["art", "Zoo"]
+        );
+    }
 
     #[test]
     fn sqlite_wal_persistence_and_library_crud_roundtrip() {

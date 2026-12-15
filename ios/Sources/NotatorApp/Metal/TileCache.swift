@@ -79,7 +79,7 @@ final class TileCache {
 
     func isEmptyAnnotation(_ key: TileKey) -> Bool { emptyAnnotations.contains(key) }
 
-    // Blank regions on an annotated PDF have no texture to cache. Remember the
+    // Empty ink layers on paper and PDFs have no texture to cache. Remember the
     // negative spatial query only until the next edit or cache change.
     func noteEmptyAnnotation(_ key: TileKey) {
         if emptyAnnotations.count >= 512 { emptyAnnotations.removeAll(keepingCapacity: true) }
@@ -237,10 +237,12 @@ final class TileCache {
     }
 
     /// Marks every cached tile for `pageId` dirty (e.g. paper surface/template switch or undo/redo).
-    func invalidatePage(_ pageId: String) {
+    func invalidatePage(_ pageId: String, requiresImmediateRefresh: Bool = false) {
         emptyAnnotations.removeAll(keepingCapacity: true)
         for (_, tile) in tiles where tile.key.pageId == pageId {
             tile.isDirty = true
+            // A Pencil interruption can remove the reveal before its first frame.
+            if requiresImmediateRefresh { tile.requiresImmediateRefresh = true }
         }
     }
 
