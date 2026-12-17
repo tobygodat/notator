@@ -2,7 +2,7 @@
 
 An iPadOS Apple Pencil note-taking app built with a Rust ink and storage core and a native Swift 6, SwiftUI, UIKit, and Metal shell.
 
-- Linear: team `TOB`, project `Notator` (pending MCP or CLI connection). Planned and multi-session work starts from an issue there.
+- Linear: [Notator](https://linear.app/tobygodat/project/notator-ba922772d2da), team `TOB`. Planned and multi-session work starts from an issue there.
 - Notion: `eudaimonia/projects/notator` (pending MCP or CLI connection).
 
 ## Read first
