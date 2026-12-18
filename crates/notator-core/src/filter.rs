@@ -54,10 +54,15 @@ pub struct OneEuro2D {
     y_filter: LowPass,
     dx_filter: LowPass,
     dy_filter: LowPass,
+    tan_x_filter: LowPass,
+    tan_y_filter: LowPass,
+    slow_dx_filter: LowPass,
+    slow_dy_filter: LowPass,
     last_pos: Option<(f32, f32)>,
     last_step_dir: Option<(f32, f32)>,
     dir_anchor: Option<(f32, f32)>,
     prev_dir: Option<(f32, f32)>,
+    straight_run: u8,
     corner_boost: f32,
     pen_follow: f32,
 }
@@ -72,10 +77,15 @@ impl OneEuro2D {
             y_filter: LowPass::new(),
             dx_filter: LowPass::new(),
             dy_filter: LowPass::new(),
+            tan_x_filter: LowPass::new(),
+            tan_y_filter: LowPass::new(),
+            slow_dx_filter: LowPass::new(),
+            slow_dy_filter: LowPass::new(),
             last_pos: None,
             last_step_dir: None,
             dir_anchor: None,
             prev_dir: None,
+            straight_run: 0,
             corner_boost: 0.0,
             pen_follow: 0.0,
         }
@@ -92,9 +102,14 @@ impl OneEuro2D {
             self.dir_anchor = Some((x, y));
             self.last_step_dir = None;
             self.prev_dir = None;
+            self.straight_run = 0;
             self.corner_boost = 0.0;
             self.dx_filter.filter(0.0, 1.0);
             self.dy_filter.filter(0.0, 1.0);
+            self.tan_x_filter.reset();
+            self.tan_y_filter.reset();
+            self.slow_dx_filter.filter(0.0, 1.0);
+            self.slow_dy_filter.filter(0.0, 1.0);
             return (self.x_filter.filter(x, 1.0), self.y_filter.filter(y, 1.0), false);
         };
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
@@ -107,20 +122,52 @@ impl OneEuro2D {
         let edx = self.dx_filter.filter(dx, a_d);
         let edy = self.dy_filter.filter(dy, a_d);
         let speed = (edx * edx + edy * edy).sqrt();
+        let a_sd = smoothing_factor(dt, 1.0);
+        let sdx = self.slow_dx_filter.filter(dx, a_sd);
+        let sdy = self.slow_dy_filter.filter(dy, a_sd);
+        let slow_speed = (sdx * sdx + sdy * sdy).sqrt();
         let cutoff = self.min_cutoff + self.beta * speed;
         let mut a = smoothing_factor(dt, cutoff);
 
         // Smooth decaying corner-release envelope: prevents a sudden 1-sample knee when exiting
         // sharp letter corners (`w`, `v`, `z`, `L`) while eliminating post-corner leg bowing.
         let previous_step = self.last_step_dir;
-        self.corner_boost *= 0.62;
+        self.corner_boost *= 0.58;
         let moving = step_d >= 0.25;
         if moving {
             let cur_step = (step_dx / step_d, step_dy / step_d);
-            let step_consistent = self
+            let step_dot = self
                 .last_step_dir
-                .is_some_and(|p| p.0 * cur_step.0 + p.1 * cur_step.1 > 0.55);
+                .map(|p| (p.0 * cur_step.0 + p.1 * cur_step.1).clamp(-1.0, 1.0));
+            let step_consistent = step_dot.is_some_and(|d| d > 0.55);
             self.last_step_dir = Some(cur_step);
+
+            let prev_straight = self.straight_run;
+            if step_consistent {
+                self.straight_run = self.straight_run.saturating_add(1);
+            } else {
+                self.straight_run = 0;
+            }
+
+            // Immediate sharp-vertex release: when the nib snaps decisively across a corner
+            // out of a steady incoming leg (immune to back-and-forth glass tremor), drop lag
+            // on the turn sample itself instead of waiting for two consistent exit steps.
+            if prev_straight >= 1
+                && step_d >= 0.50
+                && speed >= 55.0
+                && let Some(d) = step_dot
+                && d < 0.65
+            {
+                let turn = ((0.65 - d) / 1.65).clamp(0.0, 1.0);
+                let boost = turn.sqrt();
+                self.corner_boost = self.corner_boost.max(boost);
+                let _ = self.dx_filter.filter(dx, 0.80 * boost);
+                let _ = self.dy_filter.filter(dy, 0.80 * boost);
+                self.tan_x_filter.initialized = true;
+                self.tan_x_filter.y = cur_step.0;
+                self.tan_y_filter.initialized = true;
+                self.tan_y_filter.y = cur_step.1;
+            }
 
             if let Some((ax, ay)) = self.dir_anchor {
                 let cdx = x - ax;
@@ -151,29 +198,72 @@ impl OneEuro2D {
             }
         }
         if self.corner_boost > 0.02 {
-            a = a + (0.76 - a).max(0.0) * self.corner_boost;
+            a = a + (0.94 - a).max(0.0) * self.corner_boost;
         }
 
         self.last_pos = Some((x, y));
         let fx = self.x_filter.filter(x, a);
         let fy = self.y_filter.filter(y, a);
-        // Release only forward lag, along the bisector of two consistent steps.
-        // Feed the correction back so a sudden stop cannot snap the tip backward.
-        if self.pen_follow > 0.0 && moving
-            && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
-        {
-            let agreement = ((px * cx + py * cy - 0.75) * 4.0).clamp(0.0, 1.0);
-            // The velocity EMA lags at takeoff and can cancel out on tight loops.
-            // Preserve fast strokes there and ease in earlier on sustained motion.
-            let instant = step_d / dt;
-            let brisk = (instant - 108.0) / 252.0;
-            let sustained = (instant.min(0.5 * (instant + speed)) - 90.0) / 180.0;
-            let travel = brisk.max(sustained).clamp(0.0, 1.0);
-            let (tx, ty) = (0.5 * (px + cx), 0.5 * (py + cy));
-            let lag = (x - fx) * tx + (y - fy) * ty;
-            let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
-            self.x_filter.y += advance * tx;
-            self.y_filter.y += advance * ty;
+        // Release only forward causal lag along an adaptive unit motion tangent so straight
+        // runs stay free of cross-track tremor leakage, curves/loops track instantaneously, and
+        // a sudden stop can never overshoot or snap backward.
+        if self.pen_follow > 0.0 {
+            if moving
+                && let (Some((px, py)), Some((cx, cy))) = (previous_step, self.last_step_dir)
+                && speed >= 42.0
+            {
+                let step_dot = (px * cx + py * cy).clamp(-1.0, 1.0);
+                let agreement = ((step_dot - 0.25) / 0.50).clamp(0.0, 1.0);
+                let bx = px + cx;
+                let by = py + cy;
+                let blen = (bx * bx + by * by).sqrt();
+                if blen > 1e-4 && agreement > 0.0 {
+                    let (bux, buy) = (bx / blen, by / blen);
+                    let (tx_f, ty_f) = if !self.tan_x_filter.initialized {
+                        (self.tan_x_filter.filter(bux, 1.0), self.tan_y_filter.filter(buy, 1.0))
+                    } else {
+                        let tlen = (self.tan_x_filter.y * self.tan_x_filter.y
+                            + self.tan_y_filter.y * self.tan_y_filter.y)
+                            .sqrt();
+                        if tlen > 1e-4 {
+                            let (tux, tuy) = (self.tan_x_filter.y / tlen, self.tan_y_filter.y / tlen);
+                            let mis = 1.0 - (tux * bux + tuy * buy).clamp(-1.0, 1.0);
+                            // Calm 1.5 Hz on straight runs (kills 9.4 Hz tremor cross-leakage);
+                            // opens instantly when the bisector rotates around a curve or loop.
+                            let t_cutoff = 1.5 + 2400.0 * (mis - 0.005).max(0.0);
+                            let a_t = smoothing_factor(dt, t_cutoff);
+                            (
+                                self.tan_x_filter.filter(bux, a_t),
+                                self.tan_y_filter.filter(buy, a_t),
+                            )
+                        } else {
+                            (self.tan_x_filter.filter(bux, 1.0), self.tan_y_filter.filter(buy, 1.0))
+                        }
+                    };
+                    let tlen = (tx_f * tx_f + ty_f * ty_f).sqrt();
+                    if tlen > 1e-4 {
+                        let (utx, uty) = (tx_f / tlen, ty_f / tlen);
+                        let travel = ((speed - 42.0) / 38.0).clamp(0.0, 1.0);
+                        let lag = (x - fx) * utx + (y - fy) * uty;
+                        let advance = lag.max(0.0) * self.pen_follow * agreement * travel;
+                        self.x_filter.y += advance * utx;
+                        self.y_filter.y += advance * uty;
+                    }
+                }
+            } else if !moving
+                && slow_speed > 20.0
+                && step_d > 0.02
+                && (step_dx * sdx + step_dy * sdy) > 0.12 * step_d * slow_speed
+            {
+                // Slow precision writing: advance lag strictly along the calm 1.0 Hz velocity
+                // direction while the nib is still advancing forward (zero overshoot on stops).
+                let travel = ((slow_speed - 20.0) / 18.0).clamp(0.0, 1.0);
+                let (utx, uty) = (sdx / slow_speed, sdy / slow_speed);
+                let lag = (x - fx) * utx + (y - fy) * uty;
+                let advance = lag.max(0.0) * (self.pen_follow * 0.78) * travel;
+                self.x_filter.y += advance * utx;
+                self.y_filter.y += advance * uty;
+            }
         }
         (self.x_filter.y, self.y_filter.y, moving)
     }
@@ -183,10 +273,15 @@ impl OneEuro2D {
         self.y_filter.reset();
         self.dx_filter.reset();
         self.dy_filter.reset();
+        self.tan_x_filter.reset();
+        self.tan_y_filter.reset();
+        self.slow_dx_filter.reset();
+        self.slow_dy_filter.reset();
         self.last_pos = None;
         self.last_step_dir = None;
         self.dir_anchor = None;
         self.prev_dir = None;
+        self.straight_run = 0;
         self.corner_boost = 0.0;
     }
 }
@@ -199,6 +294,7 @@ pub struct StrokeFilter {
     smoothing: f32,
     pos_filter: OneEuro2D,
     force_ema: LowPass,
+    dforce_ema: LowPass,
     altitude_ema: LowPass,
     az_x_ema: LowPass,
     az_y_ema: LowPass,
@@ -224,6 +320,7 @@ impl StrokeFilter {
             smoothing: s,
             pos_filter: OneEuro2D::new(min_cutoff, beta, 8.0),
             force_ema: LowPass::new(),
+            dforce_ema: LowPass::new(),
             altitude_ema: LowPass::new(),
             az_x_ema: LowPass::new(),
             az_y_ema: LowPass::new(),
@@ -236,6 +333,7 @@ impl StrokeFilter {
     pub fn reset(&mut self) {
         self.pos_filter.reset();
         self.force_ema.reset();
+        self.dforce_ema.reset();
         self.altitude_ema.reset();
         self.az_x_ema.reset();
         self.az_y_ema.reset();
@@ -250,6 +348,7 @@ impl StrokeFilter {
     pub fn sync_dynamics(&mut self, force: f32, altitude: f32) {
         self.force_ema.initialized = true;
         self.force_ema.y = force;
+        self.dforce_ema.reset();
         self.altitude_ema.initialized = true;
         self.altitude_ema.y = altitude;
     }
@@ -280,12 +379,12 @@ impl StrokeFilter {
             pt.y = fy / self.zoom;
         }
 
-        self.filter_dynamics_in_place(&mut pt, moving);
+        self.filter_dynamics_in_place(&mut pt, moving, dt);
         pt
     }
 
     pub(crate) fn enable_pen_response(&mut self) {
-        self.pos_filter.pen_follow = 0.80 * (1.0 - self.smoothing * self.smoothing);
+        self.pos_filter.pen_follow = 0.96 * (1.0 - 0.40 * self.smoothing * self.smoothing);
     }
 
     /// Filters a UIKit ephemeral predicted sample on a transient clone of the active filter.
@@ -329,24 +428,36 @@ impl StrokeFilter {
             pt.y = prev_pos.1 + dy * scale;
         }
 
-        self.filter_dynamics_in_place(&mut pt, false);
+        self.filter_dynamics_in_place(&mut pt, false, 1.0 / 240.0);
         pt
     }
 
-    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint, moving: bool) {
-        // Smooth force EMA suppresses Bluetooth packet jitter while tracking fast lift-off drops.
-        let base_force_alpha = 0.42 - 0.16 * self.smoothing;
+    fn filter_dynamics_in_place(&mut self, pt: &mut StrokePoint, moving: bool, dt: f32) {
+        // Rate-sensitive dt-aware 1D pressure filter: crushes high-frequency Bluetooth force
+        // ripple on steady plateaus while snapping open symmetrically for downstroke accents,
+        // upstroke hairlines, and pen lifts.
+        let dt = dt.clamp(1.0 / 480.0, 0.05);
+        let base_force_cutoff = 14.0 - 6.0 * self.smoothing;
+        let base_force_alpha = smoothing_factor(dt, base_force_cutoff);
         let mut force_alpha = if self.force_ema.initialized && pt.force < self.force_ema.y {
-            base_force_alpha.max(0.68)
+            base_force_alpha.max(smoothing_factor(dt, 45.0))
         } else {
             base_force_alpha
         };
-        // Open the filter for a moving accent or lift. Stationary dots retain
-        // peak force, so boosting provisional readings can overfill a tap.
-        if moving && self.pos_filter.pen_follow > 0.0 && self.force_ema.initialized {
+        if self.force_ema.initialized {
             let delta = (pt.force - self.force_ema.y).abs();
-            let accent = ((delta - 0.06) / 0.30).clamp(0.0, 1.0);
-            force_alpha += (0.86 - force_alpha) * accent;
+            let dforce = (pt.force - self.force_ema.y) / dt;
+            let edforce = self.dforce_ema.filter(dforce, smoothing_factor(dt, 18.0));
+            // Open only on moving strokes so stationary dots retain peak force without overfilling.
+            if moving && self.pos_filter.pen_follow > 0.0 {
+                let step_accent = ((delta - 0.04) / 0.14).clamp(0.0, 1.0);
+                let rate_accent = ((edforce.abs() - 1.2) / 6.0).clamp(0.0, 1.0);
+                let accent = step_accent.max(rate_accent);
+                let target_alpha = 0.96;
+                force_alpha += (target_alpha - force_alpha) * accent;
+            }
+        } else {
+            self.dforce_ema.filter(0.0, 1.0);
         }
         let alt_alpha = 0.35 - 0.14 * self.smoothing;
         // Azimuth jitters noticeably when Pencil is held upright; strong vector EMA stabilizes nibs.
@@ -1103,7 +1214,35 @@ pub(crate) fn smooth_window_at_zoom(
         return None;
     }
 
-    let win_start = n.saturating_sub(MAX_WIN);
+    // Bound the active window by actual kernel arc-length support (min 16 pts, max 48 pts)
+    // so fast/brisk strokes avoid re-smoothing dozens of already-settled points behind the nib.
+    let min_win_start = n.saturating_sub(MAX_WIN);
+    let mut win_start = min_win_start;
+    if n > 16 {
+        let passes = if s >= 0.65 {
+            3.0f32
+        } else if s >= 0.22 {
+            2.0
+        } else {
+            1.0
+        };
+        let r_span = 1.6 + 1.5 * s;
+        let needed_arc = (passes + 2.0) * r_span + 16.0;
+        let mut arc_back = 0.0f32;
+        let mut idx = n - 1;
+        while idx > min_win_start {
+            let p1 = raw_anchor[idx];
+            let p0 = raw_anchor[idx - 1];
+            let dx = (p1.x - p0.x) * zoom;
+            let dy = (p1.y - p0.y) * zoom;
+            arc_back += (dx * dx + dy * dy).sqrt();
+            idx -= 1;
+            if (n - idx) >= 16 && arc_back >= needed_arc {
+                break;
+            }
+        }
+        win_start = idx;
+    }
     let win_len = n - win_start;
     if win_len < 7 {
         return None;
@@ -1160,7 +1299,9 @@ pub(crate) fn smooth_window_at_zoom(
         let dx = nx - points[g].x;
         let dy = ny - points[g].y;
         let distance_sq = dx * dx + dy * dy;
-        if distance_sq > 1e-8 {
+        // Screen-space convergence threshold (0.02 screen pt) prevents floating-point drift on
+        // settled points from forcing redundant tail re-tessellation and vertex re-uploads.
+        if distance_sq * zoom * zoom > 0.0004 {
             let gain = if settling { (0.04 / (zoom * distance_sq.sqrt())).min(1.0) } else { 1.0 };
             points[g].x += dx * gain;
             points[g].y += dy * gain;
@@ -1864,5 +2005,140 @@ mod tests {
                 "pen lift popped on live-smoothed 'w' at s={smoothing}: pop={max_lift_pop}"
             );
         }
+    }
+
+    #[test]
+    fn instant_ink_slow_lag_zero_stop_overshoot_and_sharp_corner_release() {
+        let mut pen = StrokeFilter::new(0.30);
+        let mut reference = pen.clone();
+        pen.enable_pen_response();
+
+        // 1. Slow precision stroke (32 pt/s at 240Hz) followed by sudden stop.
+        let mut slow_lag = 0.0f32;
+        let mut ref_lag = 0.0f32;
+        let mut max_stop_overshoot = 0.0f32;
+        let stop_x = 120.0 * (32.0 / 240.0);
+        for i in 0..140 {
+            let x = i.min(120) as f32 * (32.0 / 240.0);
+            let s = NotatorInputSample {
+                x,
+                y: 50.0,
+                timestamp: i as f64 / 240.0,
+                force: 0.4,
+                ..Default::default()
+            };
+            let pt = pen.filter_sample(s);
+            let old = reference.filter_sample(s);
+            if (60..120).contains(&i) {
+                slow_lag += x - pt.x;
+                ref_lag += x - old.x;
+            }
+            if i >= 120 {
+                max_stop_overshoot = max_stop_overshoot.max(pt.x - stop_x);
+            }
+        }
+        assert!(
+            slow_lag < ref_lag * 0.50,
+            "expected slow-writing lag cut by >50%: pen={slow_lag}, ref={ref_lag}"
+        );
+        assert!(
+            max_stop_overshoot <= 1e-4,
+            "unexpected overshoot after sudden stop: {max_stop_overshoot}"
+        );
+
+        // 2. Immediate sharp-corner release on a 90° turn at writing speed.
+        let mut corner_pen = StrokeFilter::new(0.30);
+        corner_pen.enable_pen_response();
+        for i in 0..20 {
+            let s = NotatorInputSample {
+                x: i as f32 * 1.2,
+                y: 0.0,
+                timestamp: i as f64 / 240.0,
+                force: 0.4,
+                ..Default::default()
+            };
+            corner_pen.filter_sample(s);
+        }
+        let turn_pt = corner_pen.filter_sample(NotatorInputSample {
+            x: 19.0 * 1.2,
+            y: 1.5,
+            timestamp: 20.0 / 240.0,
+            force: 0.4,
+            ..Default::default()
+        });
+        assert!(
+            turn_pt.y > 1.0,
+            "sharp corner must release lag immediately on the turn sample: y={}",
+            turn_pt.y
+        );
+    }
+
+    #[test]
+    fn adaptive_pressure_filter_crushes_plateau_ripple_and_tracks_accents() {
+        let mut filter = StrokeFilter::new(0.30);
+        filter.enable_pen_response();
+        let mut raw_ripple_sq = 0.0f32;
+        let mut filt_ripple_sq = 0.0f32;
+        let mut count = 0usize;
+
+        for i in 0..60 {
+            let t = i as f32 / 240.0;
+            let raw_f = 0.45 + 0.025 * (415.0 * t).sin();
+            let out = filter.filter_sample(NotatorInputSample {
+                x: i as f32 * 1.0,
+                y: 20.0,
+                timestamp: t as f64,
+                force: raw_f,
+                ..Default::default()
+            });
+            if i >= 12 {
+                raw_ripple_sq += (raw_f - 0.45).powi(2);
+                filt_ripple_sq += (out.force - 0.45).powi(2);
+                count += 1;
+            }
+        }
+        let raw_rms = (raw_ripple_sq / count as f32).sqrt();
+        let filt_rms = (filt_ripple_sq / count as f32).sqrt();
+        assert!(
+            filt_rms < raw_rms * 0.45,
+            "plateau ripple must be strongly damped: raw={raw_rms}, filt={filt_rms}"
+        );
+
+        // Downstroke accent jump must respond immediately on moving stroke.
+        let accent = filter.filter_sample(NotatorInputSample {
+            x: 61.0,
+            y: 20.0,
+            timestamp: 60.0 / 240.0,
+            force: 0.90,
+            ..Default::default()
+        });
+        assert!(
+            accent.force > 0.82,
+            "rising accent must react within 1 sample: got {}",
+            accent.force
+        );
+
+        // Stationary dot must NOT amplify provisional spikes.
+        let mut dot = StrokeFilter::new(0.30);
+        dot.enable_pen_response();
+        dot.filter_sample(NotatorInputSample {
+            x: 10.0,
+            y: 10.0,
+            timestamp: 0.0,
+            force: 0.20,
+            ..Default::default()
+        });
+        let spike = dot.filter_sample(NotatorInputSample {
+            x: 10.05,
+            y: 10.0,
+            timestamp: 1.0 / 240.0,
+            force: 0.80,
+            ..Default::default()
+        });
+        assert!(
+            spike.force < 0.50,
+            "stationary dot must stay calm on provisional spike: got {}",
+            spike.force
+        );
     }
 }
