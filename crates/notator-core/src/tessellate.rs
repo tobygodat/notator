@@ -277,14 +277,19 @@ fn evaluate_rib(
         | NotatorToolKind::Lasso => (base_r, style.color[3], 0.0, nx, ny),
     };
 
-    // Spatial exponential width smoothing along arc length eliminates pressure/estimation beading
-    // while keeping incremental and full tessellation bit-for-bit identical.
-    let tau = width_smooth_length_pt(style.tool);
-    let base_half_width = if tau > 0.0
+    // Gradient-adaptive spatial exponential width smoothing eliminates quantization/estimation
+    // beading on steady plateaus while collapsing lag on intentional pressure ramps.
+    // Purely depends on `(prev_base_half_width, raw_base_hw, step_arc_len)` so incremental and
+    // full tessellation stay bit-for-bit identical.
+    let base_tau = width_smooth_length_pt(style.tool);
+    let base_half_width = if base_tau > 0.0
         && let Some(prev_hw) = prev_base_half_width
     {
         let ds = step_arc_len.max(0.0) * scale;
-        let alpha_w = 1.0 - (-ds / tau).exp();
+        let rel_grad = (raw_base_hw - prev_hw).abs() / base_r.max(0.2);
+        let ramp = ((rel_grad - 0.03) / 0.14).clamp(0.0, 1.0);
+        let tau = base_tau * (1.0 - 0.90 * ramp * ramp);
+        let alpha_w = 1.0 - (-ds / tau.max(0.08)).exp();
         (prev_hw + alpha_w * (raw_base_hw - prev_hw)).max(0.2)
     } else {
         raw_base_hw
@@ -2347,5 +2352,90 @@ mod tests {
         let committed = inc.finalize_into_committed();
         let full = tessellate_stroke(&pts, style, true);
         assert_vertices_close(&committed.vertices, &full.vertices, "brush pen finalize parity");
+    }
+
+    #[test]
+    fn gradient_adaptive_width_smoothing_tracks_steps_with_incremental_parity() {
+        let style = StrokeStyle {
+            density: 0,
+            pen_v2: true,
+            tool: NotatorToolKind::FountainPen,
+            width_pt: 2.4,
+            color: [0.1, 0.1, 0.1, 1.0],
+            pressure_sensitivity: 0.80,
+            tilt_sensitivity: 0.55,
+        };
+        let pts: Vec<StrokePoint> = (0..32)
+            .map(|i| {
+                let force = if i >= 16 { 0.85 } else { 0.20 };
+                StrokePoint::from_input(NotatorInputSample {
+                    x: 10.0 + i as f32 * 1.0,
+                    y: 20.0,
+                    timestamp: i as f64 / 240.0,
+                    force,
+                    altitude: FRAC_PI_2,
+                    azimuth_x: 1.0,
+                    azimuth_y: 0.0,
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        let mut inc = IncrementalTessellator::new(style, pts[0]);
+        for i in 1..pts.len() {
+            inc.append_points(&pts[..=i], i);
+        }
+        let committed = inc.finalize_into_committed();
+        let full = tessellate_stroke(&pts, style, true);
+        assert_vertices_close(
+            &committed.vertices,
+            &full.vertices,
+            "gradient-adaptive width smoothing incremental parity",
+        );
+
+        let samples = resample_at_scale(&pts, None, style.capture_scale());
+        let mut prev_base_hw = None;
+        let mut prev_arc = 0.0f32;
+        let mut step_rib = None;
+        let mut high_rib = None;
+        for s in samples {
+            let rib = evaluate_rib(s, style, 0.0, false, prev_base_hw, s.arc_len - prev_arc);
+            prev_base_hw = Some(rib.base_half_width);
+            prev_arc = s.arc_len;
+            if s.x >= 26.5 && step_rib.is_none() {
+                step_rib = Some(rib.base_half_width);
+            }
+            if s.x >= 38.0 {
+                high_rib = Some(rib.base_half_width);
+            }
+        }
+        let low_r = evaluate_rib(
+            SplineSample {
+                x: 15.0,
+                y: 20.0,
+                tangent_x: 1.0,
+                tangent_y: 0.0,
+                arc_len: 5.0,
+                force: 0.20,
+                altitude: FRAC_PI_2,
+                azimuth_x: 1.0,
+                azimuth_y: 0.0,
+                roll_angle: 0.0,
+                speed_pt_per_sec: 240.0,
+            },
+            style,
+            0.0,
+            false,
+            None,
+            0.0,
+        )
+        .base_half_width;
+        let high_r = high_rib.unwrap();
+        let step_r = step_rib.unwrap();
+        let progress = (step_r - low_r) / (high_r - low_r);
+        assert!(
+            progress > 0.80,
+            "expected gradient-adaptive width smoothing to reach >80% of pressure step within 1.5pt: progress={progress:.3}"
+        );
     }
 }

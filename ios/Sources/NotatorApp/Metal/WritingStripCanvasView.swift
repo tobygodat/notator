@@ -1060,7 +1060,7 @@ final class WritingStripCanvasUIView: UIView {
         if dist * cam.zoom > 3.5 {
             lastStylusPagePoint = pagePt
             lastStylusMoveTime = CACurrentMediaTime()
-            if !didSnapCurrentStroke {
+            if !didSnapCurrentStroke && holdSnapWorkItem == nil {
                 scheduleHoldToSnapCheck()
             }
         }
@@ -1233,9 +1233,9 @@ final class WritingStripCanvasUIView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func scheduleHoldToSnapCheck() {
-        cancelHoldToSnapTimer()
-        guard toolSettings.holdToSnapEnabled,
+    private func scheduleHoldToSnapCheck(delay: TimeInterval = 0.35) {
+        guard holdSnapWorkItem == nil,
+              toolSettings.holdToSnapEnabled,
               toolSettings.activeTool == .pen ||
               toolSettings.activeTool == .pencil ||
               (toolSettings.activeTool == .highlighter && toolSettings.highlighterStraightLineSnap)
@@ -1243,9 +1243,14 @@ final class WritingStripCanvasUIView: UIView {
 
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
+                guard let self else { return }
+                self.holdSnapWorkItem = nil
+                guard self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
                 let idleDuration = CACurrentMediaTime() - self.lastStylusMoveTime
-                guard idleDuration >= 0.34 else { return }
+                if idleDuration < 0.34 {
+                    self.scheduleHoldToSnapCheck(delay: max(0.02, 0.35 - idleDuration))
+                    return
+                }
                 let spacingPt = self.currentPage.template.spacingPoints
                 let snapToGrid = self.toolSettings.snapShapesToGrid && spacingPt > 1
                 let res = self.bridge.strokeHoldSnapEx(
@@ -1262,7 +1267,7 @@ final class WritingStripCanvasUIView: UIView {
             }
         }
         holdSnapWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func cancelHoldToSnapTimer() {

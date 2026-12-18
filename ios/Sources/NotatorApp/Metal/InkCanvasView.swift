@@ -3654,12 +3654,14 @@ final class MetalInkCanvasUIView: UIView {
         }
         _ = bridge.strokeSetPredicted(predictedScratch)
 
-        // Track movement in screen points for zoom-independent 350ms Hold-to-Snap stationary detector
+        // Track movement in screen points for zoom-independent 350ms Hold-to-Snap stationary detector.
+        // Avoids cancelling/allocating a new DispatchWorkItem on every move; the active timer checks
+        // remaining idle time when it fires.
         let dist = hypot(viewPt.x - lastStylusViewPoint.x, viewPt.y - lastStylusViewPoint.y)
         if dist > 3.5 {
             lastStylusViewPoint = viewPt
             lastStylusMoveTime = CACurrentMediaTime()
-            if !didSnapCurrentStroke {
+            if !didSnapCurrentStroke && holdSnapWorkItem == nil {
                 scheduleHoldToSnapCheck()
             }
         }
@@ -3905,9 +3907,9 @@ final class MetalInkCanvasUIView: UIView {
 
     // MARK: - 350ms Hold-to-Snap Shape Timer (Angles + Grid Snapping)
 
-    private func scheduleHoldToSnapCheck() {
-        cancelHoldToSnapTimer()
-        guard activeRulerSnapEdge == .none,
+    private func scheduleHoldToSnapCheck(delay: TimeInterval = 0.35) {
+        guard holdSnapWorkItem == nil,
+              activeRulerSnapEdge == .none,
               toolSettings.holdToSnapEnabled,
               toolSettings.activeTool == .pen ||
               toolSettings.activeTool == .pencil ||
@@ -3916,9 +3918,14 @@ final class MetalInkCanvasUIView: UIView {
 
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
+                guard let self else { return }
+                self.holdSnapWorkItem = nil
+                guard self.activeStylusTouch != nil, !self.didSnapCurrentStroke else { return }
                 let idleDuration = CACurrentMediaTime() - self.lastStylusMoveTime
-                guard idleDuration >= 0.34 else { return }
+                if idleDuration < 0.34 {
+                    self.scheduleHoldToSnapCheck(delay: max(0.02, 0.35 - idleDuration))
+                    return
+                }
                 let spacingPt = self.currentPage.template.spacingPoints
                 let snapToGrid = self.toolSettings.snapShapesToGrid && spacingPt > 1
                 let res = self.bridge.strokeHoldSnapEx(
@@ -3934,7 +3941,7 @@ final class MetalInkCanvasUIView: UIView {
             }
         }
         holdSnapWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func cancelHoldToSnapTimer() {
