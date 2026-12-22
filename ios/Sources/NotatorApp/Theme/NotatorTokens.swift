@@ -24,7 +24,7 @@ public enum NotatorTokens {
 
     public static let accentPrimary = Color(hex: 0xD97757)
     public static let accentPressed = adaptiveColor(light: 0xC15F3C, dark: 0xE2886A)
-    public static let accentText = adaptiveColor(light: 0xB85A3A, dark: 0xE48B6D)
+    public static let accentText = adaptiveColor(light: 0xA85032, dark: 0xE48B6D)
     public static let accentSubtle = adaptiveColor(light: 0xF6E7DF, dark: 0x3B2922)
 
     public static let semanticDestructive = adaptiveColor(light: 0xC2413B, dark: 0xE56B64)

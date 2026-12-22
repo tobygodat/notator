@@ -3,13 +3,13 @@
 An iPadOS Apple Pencil note-taking app built with a Rust ink and storage core and a native Swift 6, SwiftUI, UIKit, and Metal shell.
 
 - Linear: [Notator](https://linear.app/tobygodat/project/notator-ba922772d2da), team `TOB`. Planned and multi-session work starts from an issue there.
-- Notion: `eudaimonia/projects/notator` (pending MCP or CLI connection).
+- Notion: `eudaimonia/projects/notator`.
 
 ## Read first
 
 1. The Linear issue for this task, if one exists.
-2. `docs/ARCHITECTURE.md` for module ownership, data flow, and storage.
-3. `docs/CONVENTIONS.md` before adding a file, FFI function, or test.
+2. `docs/ARCHITECTURE.md` before changing ink, rendering, storage, sync, or agent sharing.
+3. `docs/CONVENTIONS.md` before changing the FFI, error handling, or tests.
 4. `PRODUCT.md` and `DESIGN.md` before changing anything a user sees.
 5. `docs/adr/0001-rust-core-swift-metal.md` before proposing stack or renderer changes.
 
@@ -31,7 +31,7 @@ Ensure `~/.cargo/bin` is on `PATH` when running Cargo from non-login shells.
 ## Rules
 
 - Ship each TestFlight release to all existing internal and external groups using the README workflow. Only report it shipped once `node scripts/testflight.mjs verify VERSION BUILD` confirms approval and tester coverage.
-- Keep `AGENTS.md` under 80 lines. Move explanations, architecture details, and visual tokens to their owning files.
+- Keep `AGENTS.md` under 80 lines. Document only what the code and app can't show: reasons, constraints, and setup.
 - Never commit compiled static libraries (`ios/Vendor/*.a`), `.xcframework` bundles, `.ipa` files, or `.metallib` caches.
 - Linux has no offline `metal` compiler. Keep MSL shaders runtime-compiled via `MTLDevice.makeLibrary(source:options:)` and cached in an `MTLBinaryArchive`.
 - Link against the system `libsqlite3` library rather than compiling bundled C SQLite sources for `aarch64-apple-ios`.
