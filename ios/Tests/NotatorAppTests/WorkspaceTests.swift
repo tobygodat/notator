@@ -4,6 +4,29 @@ import XCTest
 @testable import NotatorApp
 
 final class WorkspaceTests: XCTestCase {
+    func testAccentTextMeetsAAContrastOnChrome() {
+        func luminance(_ color: UIColor) -> CGFloat {
+            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+            color.getRed(&red, green: &green, blue: &blue, alpha: nil)
+            let linear = [red, green, blue].map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        }
+        let surfaces: [(String, Color)] = [
+            ("desk", NotatorTokens.surfaceDesk), ("sidebar", NotatorTokens.surfaceSidebar),
+            ("popover", NotatorTokens.surfacePopover), ("control", NotatorTokens.surfaceControl),
+            ("selected", NotatorTokens.accentSubtle),
+        ]
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let text = luminance(UIColor(NotatorTokens.accentText).resolvedColor(with: traits))
+            for (name, surface) in surfaces {
+                let background = luminance(UIColor(surface).resolvedColor(with: traits))
+                let ratio = (max(text, background) + 0.05) / (min(text, background) + 0.05)
+                XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name), style \(style.rawValue)")
+            }
+        }
+    }
+
     @MainActor
     func testPenDockFitsSplitViewAndLeavesRoomForTheWritingStrip() throws {
         let id = UUID().uuidString

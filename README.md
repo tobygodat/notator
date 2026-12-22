@@ -2,19 +2,9 @@
 
 # Notator
 
-Notator is an ultra-lightweight, low-latency iPadOS Apple Pencil note-taking app. It combines GoodNotes-grade handwriting responsiveness with Noteful-class memory and battery restraint, wrapped in warm, minimal iPadOS chrome.
+Notator is a lightweight, low-latency iPadOS note-taking app for Apple Pencil, with a Rust ink and storage core and a native Swift and Metal shell.
 
-## Architecture highlights
-
-- **Rust core (`crates/notator-core`)**: Owns deterministic ink math, One-Euro smoothing, centripetal Catmull-Rom spline resampling, brush geometry tessellation, zero-ML Scribble-to-Erase, Hold-to-Snap shape fitting, 2D spatial indexing, compact quantized stroke compression, and SQLite WAL persistence. Exposed over a C ABI (`notator_core.h`).
-- **Native Swift 6 and Metal shell (`ios/`)**: Owns 240Hz `UITouch` capture (`coalescedTouches`, `predictedTouches`, `touchesEstimatedPropertiesUpdated`), Apple Pencil Pro hover, barrel roll, and squeeze interactions, a demand-driven 120Hz `CAMetalLayer` compositor with a 64 MB LRU tile cache, vector PDF export, and SwiftUI floating chrome.
-- **Documentation**: Read [PRODUCT.md](PRODUCT.md) for positioning, [DESIGN.md](DESIGN.md) for the visual system, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module layout and data flow, and [docs/adr/0001-rust-core-swift-metal.md](docs/adr/0001-rust-core-swift-metal.md) for why this stack was chosen.
-
-## Handwritten answers and agent drawing
-
-[Pair a conversation with the open notebook](docs/AGENT_SHARING.md) to check handwritten answers or allow the agent to add undoable drawings. Sharing is off by default. With Bun and Tailscale on your Mac, run `bun plugins/notator/setup.ts` to connect Claude Code, Codex and Claude Desktop.
-
-For hosted chats, see [Cloud chats with Executor](docs/AGENT_SHARING.md#cloud-chats-with-executor).
+[PRODUCT.md](PRODUCT.md) covers positioning, [DESIGN.md](DESIGN.md) the design rules, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) the technical constraints and [docs/AGENT_SHARING.md](docs/AGENT_SHARING.md) how to share a notebook with an agent.
 
 ## Prerequisites
 
@@ -62,19 +52,11 @@ On Linux, Metal shaders compile at first launch via `MTLDevice.makeLibrary(sourc
 ## Running on iPad
 
 - **iPad Simulator**: Build and launch from macOS (or a linked Mac over Tailscale) because Linux does not ship an iPadOS simulator.
-- **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install, or upload to TestFlight via `xtool` without UDID registration.
-
-## Change paper in a note or PDF
-
-Tap the page counter to open **Pages & Paper**. Choose **This Page** or **All Pages**, then tap a paper color or template. Each choice saves immediately. Selecting **Grid** keeps each page’s current color. Selecting **Pure** and **Blank** restores the original PDF appearance.
-
-**Charcoal** inverts PDF content, including images. The original file stays unchanged. PDF exports include the selected paper and your handwriting.
+- **Physical iPad**: Register the iPad UDID on your Apple Developer account to install dev builds via `xtool` or over-the-air Tailscale install. [TestFlight](#testflight) builds need no UDID.
 
 ## Replay handwriting
 
-Select **Pen** or **Pencil** in a note and choose **More Options → Replay Handwriting**. Watch a right-handed pass on top and a left-handed pass below it. Each writes “hello” and an equation, then shades with a lower grip. **Stop** returns to the original note. **Run Again** repeats the same input. To compare brushes, close the results, change your settings and replay. For automation, launch with `--replay-handwriting`.
-
-The replay uses a temporary dotted page and disables Scribble to Erase for hatching. The seeded 240 Hz traces vary speed, tremor, pressure, tilt, azimuth, barrel roll and lift timing. The display loop batches samples, delivers delayed pressure and angle corrections, and occasionally omits a prediction to exercise the fallback. **Copy JSON** includes the seed, per-hand rendering data and checks for resting palms, short accidental pans, finger taps and pinches. These checks run the canvas gesture rules with synthetic contacts. Hardware palm classification and physical contact latency require a real Pencil.
+Choose **More Options → Replay Handwriting** in a note, or launch with `--replay-handwriting`. The replay feeds seeded 240 Hz traces through the ink engine and gesture rules on a temporary page. Hardware palm classification and physical contact latency still need a real Pencil.
 
 ### Run in the background on a Mac
 
